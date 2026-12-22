@@ -19,3 +19,13 @@
 - Tests: temp/in-memory DBs copied from `E:/MediaHub/src-tauri/src/db.rs` schema. `galahub-core`: 15 tests green (was 9; +6). `cargo check --workspace` green. Baseline now 15.
 - Note: Tauri `LibraryItem.favourite` not read yet (U2 parity gap).
 - Next: P3 `posters.rs`.
+
+## 2026-12-22 22:22 — P3 posters.rs core (poster/backdrop cache + TMDB fetch)
+- `crates/core/src/posters.rs` (tauri-free port): `PosterStore` (owns `Mutex<Connection>` + shared blocking `reqwest` client) replaces the global `Inner`; `ensure_schema` creates `poster_cache`/`backdrop_cache`; `tmdb_key` reads `settings.tmdb_api_key` (`NOT_CONNECTED` when unset/blank).
+- Pure/logic parity: `clean_query`, `is_release_tag`, `is_year`, `pick_image_from_body` (skips `person` + empty paths), `lookup`/`lookup_backdrop` (`/search/multi`, w342 / w780), `cache_get`, `cache_is_fresh_miss` (30-day `MISS_TTL`, hits never expire), `cache_put`, `CacheOp` (H2: only `Ok` verdicts persisted — transport/HTTP errors never cached as misses).
+- Commands became blocking methods: `poster_cache_lookup`, `poster_fetch`, `backdrop_cache_lookup`, `backdrop_fetch` (bounded 6-worker `thread::scope`), `title_for_path` (library_items → poster_cache title → honest None).
+- Core deps: `reqwest 0.12` (blocking, json, rustls-tls) + `serde_json`. Note: `CARGO_TARGET_DIR` is globally set to `E:/Perseus/spikes/_target` in this shell; unset it so builds land in `D:/GalaHub-GPUI/target` per AUTOLOOP.
+- Tests: 9 new on in-memory DBs — `cq`, `pick_skips_people_and_empty_paths`, `poster_cache_roundtrip_and_ttl` (incl. exact-TTL edge), `backdrop_cache_roundtrip`, `cache_op_only_persists_decided_verdicts` (H2), `no_key_is_not_connected`, `fresh_miss_skips_fetch`, `cached_hit_skips_fetch`, `backdrop_title_lookup`. Source's `fetch_real` (live TMDB + real hub.db) intentionally NOT ported (would write the real DB; live network tests stay out of the gate).
+- Deferred: NFO sidecar export half of the source file → new queue item **P3b** (needs `organize::parse_episode_info`).
+- `galahub-core`: 24 tests green (was 15; +9). `cargo check --workspace` green. Baseline now 24.
+- Next: P4 `subtitles.rs`.
