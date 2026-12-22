@@ -5,6 +5,8 @@
 //! `E:/MediaHub/src-tauri/src` one at a time, keeping their unit tests; see
 //! `docs/PORT-PLAN.md` for the order and the rules.
 
+pub mod adblock;
+pub mod cinejoy;
 pub mod db;
 pub mod paths;
 pub mod posters;

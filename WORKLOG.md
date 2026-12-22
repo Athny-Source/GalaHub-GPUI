@@ -38,3 +38,11 @@
 - Dep: `flate2 = "1"` added to `galahub-core`.
 - Tests: 26 new (16 ported: 10 sidecar, 3 lang allowlist, sub_ext, 2 write_atomic; 10 new: lang3, parse_title_year, os_hash, slugify/stem, find_cached, search ranking, url_encode, gzip decode, settings roundtrip, cache_dir_under). `galahub-core`: 50 tests green (was 24; +26). `cargo check --workspace` green. Baseline now 50.
 - Next: P5 `cinejoy.rs`.
+
+## 2026-12-22 23:47 — P5 cinejoy.rs core (sealed-gateway resolver)
+- `crates/core/src/cinejoy.rs` (tauri-free port of `E:/MediaHub/src-tauri/src/cinejoy.rs`, HTTP half): shared `OnceLock<Client>` (browser UA, 60s/20s timeouts), 300 s `LANES_CACHE` memo, `build_title_url` (`norm_media_type`, percent-encoded title/year/imdb/tmdb/server, season/episode only for series), `parse_servers` (nameless lanes skipped), `parse_enc` / `parse_dec` (four nesting shapes, empty playlists dropped, captions kept), base64url encode/decode (no padding, ws-tolerant), `mpv_header_fields()` / `referer()`.
+- `fetch_lanes()` and `resolve_query()` are the blocking replacements for the `cinejoy_lanes` / `cinejoy_resolve` commands: resolve defaults an empty lane to the first ok lane, seals via `enc-dec.app/api/enc-cinejoy`, POSTs to `api.wing.st/g`, unseals via `dec-cinejoy`, and refuses any playlist hitting `ad_url_marker`.
+- Side port `crates/core/src/adblock.rs` (pure guard half only): `BLOCKLIST`, `MPV_AD_MARKERS`, `contains_token`, `ad_url_marker` / `is_ad_url` (+ imported `markers_drop_ad_urls` test, blocklist sanity test). WebView2 `blocker_js` / `adblock_stats` wait for SRC1.
+- Deferred: `cinejoy_play` / `cinejoy_download` + `play_resolved` (need mpv + download queue → MP3/P8); UI page → SRC4; the other three Tauri commands need `AppState`/`AppHandle`.
+- Tests: 17 cinejoy tests (14 ported + 3 new: nameless lanes skipped, flatter `dec` nesting, empty-playlist drop) + 1 `#[ignore]` live probe (`live_lanes_and_resolve_inception`, not in the gate) + 2 adblock tests. `galahub-core`: 69 passed, 0 failed, 1 ignored (was 50; +19). `cargo check --workspace` green. Baseline now 69.
+- Next: P6 `movy.rs` pure half.
