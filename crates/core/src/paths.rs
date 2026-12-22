@@ -1,10 +1,24 @@
-//! Path helpers. The GPUI app resolves the same on-disk data the Tauri app
-//! uses (`%APPDATA%/media-hub/hub.db`) so the rework can read a real library
-//! from day one without migrating anything.
+//! Path helpers ported from the Tauri app's `paths.rs`.
 //!
-//! `GALAHUB_DB` overrides the helper database path (tests, probes).
+//! The Tauri app resolves its on-disk data (`%APPDATA%/media-hub/hub.db`) and
+//! its repo-relative resources (`vendor/`, `tools/`) from the repo root.
+//! `default_db_path` keeps the GPUI app pointed at the same real hub.db; the
+//! repo-relative helpers below locate bundled resources.
+//!
+//! Resolution order for the repo root (same as the Tauri app, adapted to the
+//! new workspace layout where the manifest lives at `crates/core`):
+//!   1. `GALAHUB_ROOT` env var, if it points at a directory with `vendor/`.
+//!   2. Walk up from the running executable looking for `vendor/` + `tools/`.
+//!   3. Compile-time fallback: walk up from `<CARGO_MANIFEST_DIR>` to the
+//!      workspace root (the `Cargo.toml` containing `[workspace]`), else
+//!      `<CARGO_MANIFEST_DIR>/..`.
+//!
+//! `vendor/` and `tools/` are not vendored into this repository yet (the
+//! Tauri repo at `E:/MediaHub` still holds `vendor/mpv` and `tools/yt-dlp.exe`);
+//! until they are copied in, callers get a path under the resolved root and
+//! must check existence before launching anything.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Name of the per-user data directory (`%APPDATA%/media-hub`).
 pub const APP_DIR: &str = "media-hub";
@@ -23,9 +37,63 @@ pub fn default_db_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(appdata).join(APP_DIR).join(DB_FILE))
 }
 
+/// Pure root resolution, separated from the environment so it is testable.
+fn resolve_root(env_override: Option<&Path>, exe: Option<&Path>, manifest_dir: &Path) -> PathBuf {
+    if let Some(p) = env_override {
+        if p.join("vendor").is_dir() {
+            return p.to_path_buf();
+        }
+    }
+    if let Some(exe) = exe {
+        for anc in exe.ancestors().skip(1).take(8) {
+            if anc.join("vendor").is_dir() && anc.join("tools").is_dir() {
+                return anc.to_path_buf();
+            }
+        }
+    }
+    for anc in manifest_dir.ancestors() {
+        if let Ok(toml) = std::fs::read_to_string(anc.join("Cargo.toml")) {
+            if toml.contains("[workspace]") {
+                return anc.to_path_buf();
+            }
+        }
+    }
+    manifest_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Locate the repository root (the directory that holds `vendor/` and `tools/`).
+pub fn repo_root() -> PathBuf {
+    let env = std::env::var_os("GALAHUB_ROOT").map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    resolve_root(env.as_deref(), exe.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// `vendor/<name>` inside the repo.
+pub fn vendor_dir(name: &str) -> PathBuf {
+    repo_root().join("vendor").join(name)
+}
+
+/// The bundled yt-dlp executable (`tools/yt-dlp.exe`).
+pub fn ytdlp_bin() -> PathBuf {
+    repo_root().join("tools").join("yt-dlp.exe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "galahub-paths-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
 
     #[test]
     fn db_file_name_is_stable() {
@@ -40,5 +108,49 @@ mod tests {
         unsafe { std::env::set_var("GALAHUB_DB", "C:/tmp/probe.db") };
         assert_eq!(default_db_path().unwrap(), PathBuf::from("C:/tmp/probe.db"));
         unsafe { std::env::remove_var("GALAHUB_DB") };
+    }
+
+    #[test]
+    fn env_override_used_only_when_it_has_vendor() {
+        let root = temp_dir("env");
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let manifest = root.join("crates/core");
+        assert_eq!(resolve_root(Some(&root), None, &manifest), root);
+
+        let bare = temp_dir("bare");
+        // Bare dir has no vendor/ → ignored, falls through to manifest walk.
+        assert_ne!(resolve_root(Some(&bare), None, &manifest), bare);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn exe_ancestor_walk_finds_vendor_and_tools() {
+        let root = temp_dir("exe");
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        let exe = root.join("build/target/debug/galahub-gpui.exe");
+        let other_manifest = temp_dir("other");
+        assert_eq!(resolve_root(None, Some(&exe), &other_manifest), root);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other_manifest);
+    }
+
+    #[test]
+    fn fallback_is_workspace_root() {
+        let ws = temp_dir("ws");
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
+        let manifest = ws.join("crates/core");
+        std::fs::create_dir_all(&manifest).unwrap();
+        assert_eq!(resolve_root(None, None, &manifest), ws);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn vendor_dir_and_ytdlp_bin_join_under_repo_root() {
+        let root = repo_root();
+        assert_eq!(vendor_dir("mpv"), root.join("vendor").join("mpv"));
+        assert_eq!(ytdlp_bin(), root.join("tools").join("yt-dlp.exe"));
+        assert!(ytdlp_bin().ends_with("yt-dlp.exe"));
     }
 }
