@@ -5,9 +5,10 @@
 //! real library while the two apps coexist (see `docs/PORT-PLAN.md` — a write
 //! story is a later, explicit milestone with a backup step).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +28,19 @@ pub struct LibraryItem {
     pub kind: String,
     pub added_at: i64,
     pub last_played_at: Option<i64>,
+}
+
+/// One `watch_history` row (same columns as the Tauri `db.rs` HistoryEntry).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub source: String,
+    pub title: String,
+    pub path: String,
+    pub duration_sec: f64,
+    pub position_sec: f64,
+    pub watched_at: i64,
+    pub completed: bool,
 }
 
 /// Open `path` read-only. Fails honestly when the file does not exist.
@@ -71,6 +85,113 @@ pub fn list_library(conn: &Connection) -> Result<Vec<LibraryItem>, DbError> {
     Ok(out)
 }
 
+/// Look up one `settings` row. `Ok(None)` when the key is absent; a missing
+/// `settings` table is an honest error (the Tauri app always creates it).
+pub fn settings_get(conn: &Connection, key: &str) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| DbError::Query(e.to_string()))
+}
+
+/// Every `settings` row as a key-sorted map (raw stored values, unparsed).
+pub fn settings_all(conn: &Connection) -> Result<BTreeMap<String, String>, DbError> {
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM settings ORDER BY key")
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (k, v) = row.map_err(|e| DbError::Query(e.to_string()))?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+/// The most recent `limit` `watch_history` rows, newest first (Tauri
+/// `Db::list_history` parity: `watched_at DESC, id DESC`).
+pub fn list_history(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, source, title, path, duration_sec, position_sec, watched_at, completed                FROM watch_history               ORDER BY watched_at DESC, id DESC               LIMIT ?1",
+        )
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(HistoryEntry {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                title: r.get(2)?,
+                path: r.get(3)?,
+                duration_sec: r.get(4)?,
+                position_sec: r.get(5)?,
+                watched_at: r.get(6)?,
+                completed: r.get::<_, i64>(7)? != 0,
+            })
+        })
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DbError::Query(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+/// Number of rows in `library_items`.
+pub fn count_library(conn: &Connection) -> Result<i64, DbError> {
+    conn.query_row("SELECT COUNT(*) FROM library_items", [], |r| r.get(0))
+        .map_err(|e| DbError::Query(e.to_string()))
+}
+
+/// Paged library query. `search` is a case-insensitive substring matched
+/// against `title` OR `path` (empty/whitespace = no filter). Order matches
+/// [`list_library`]: newest added first.
+pub fn list_library_page(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+    search: Option<&str>,
+) -> Result<Vec<LibraryItem>, DbError> {
+    let needle = search.map(str::trim).filter(|s| !s.is_empty());
+    let sql = match needle {
+        Some(_) => {
+            "SELECT id, path, title, kind, added_at, last_played_at                FROM library_items               WHERE instr(lower(title), lower(?1)) > 0 OR instr(lower(path), lower(?1)) > 0               ORDER BY added_at DESC, id DESC               LIMIT ?2 OFFSET ?3"
+        }
+        None => {
+            "SELECT id, path, title, kind, added_at, last_played_at                FROM library_items               ORDER BY added_at DESC, id DESC               LIMIT ?1 OFFSET ?2"
+        }
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| DbError::Query(e.to_string()))?;
+    let map = |r: &rusqlite::Row<'_>| {
+        Ok(LibraryItem {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            title: r.get(2)?,
+            kind: r.get(3)?,
+            added_at: r.get(4)?,
+            last_played_at: r.get(5)?,
+        })
+    };
+    let rows = match needle {
+        Some(n) => stmt
+            .query_map(params![n, limit, offset], map)
+            .map_err(|e| DbError::Query(e.to_string()))?,
+        None => stmt
+            .query_map(params![limit, offset], map)
+            .map_err(|e| DbError::Query(e.to_string()))?,
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DbError::Query(e.to_string()))?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +225,117 @@ mod tests {
         assert_eq!(rows[1].title, "NEPU row");
         assert_eq!(rows[2].title, "Older");
         assert_eq!(rows[0].last_played_at, None);
+    }
+
+    fn fixture_full() -> Connection {
+        // Schema copied from E:/MediaHub/src-tauri/src/db.rs + connectors.rs
+        // (`settings`), only the tables P2 reads.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings (key, value) VALUES
+               ('theme', 'ember'), ('autodl_cap_gb', '25'), ('alpha', 'raw-value');
+             CREATE TABLE watch_history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 source TEXT NOT NULL DEFAULT 'local',
+                 title TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 duration_sec REAL NOT NULL DEFAULT 0,
+                 position_sec REAL NOT NULL DEFAULT 0,
+                 watched_at INTEGER NOT NULL,
+                 completed INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO watch_history (source, title, path, duration_sec, position_sec, watched_at, completed) VALUES
+               ('local', 'Old Film', 'a.mp4', 100.0, 20.0, 1000, 0),
+               ('nepu', 'Ep 1', 'https://nepu/1', 1440.0, 1440.0, 3000, 1),
+               ('local', 'Tie A', 'tie-a.mp4', 60.0, 5.0, 2000, 0),
+               ('local', 'Tie B', 'tie-b.mp4', 60.0, 0.0, 2000, 0);",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn settings_get_present_and_absent() {
+        let c = fixture_full();
+        assert_eq!(settings_get(&c, "theme").unwrap().as_deref(), Some("ember"));
+        assert_eq!(settings_get(&c, "autodl_cap_gb").unwrap().as_deref(), Some("25"));
+        assert_eq!(settings_get(&c, "nope").unwrap(), None);
+    }
+
+    #[test]
+    fn settings_all_is_key_sorted_raw_map() {
+        let c = fixture_full();
+        let all = settings_all(&c).unwrap();
+        let keys: Vec<&str> = all.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["alpha", "autodl_cap_gb", "theme"]);
+        assert_eq!(all["alpha"], "raw-value");
+    }
+
+    #[test]
+    fn missing_settings_table_is_an_honest_error() {
+        let c = fixture(); // library_items only
+        assert!(matches!(settings_get(&c, "x"), Err(DbError::Query(_))));
+        assert!(matches!(settings_all(&c), Err(DbError::Query(_))));
+    }
+
+    #[test]
+    fn history_is_newest_first_with_limit_and_id_tiebreak() {
+        let c = fixture_full();
+        let rows = list_history(&c, 10).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].title, "Ep 1");
+        assert_eq!(rows[1].title, "Tie B");
+        assert_eq!(rows[2].title, "Tie A");
+        assert_eq!(rows[3].title, "Old Film");
+        assert!(rows[0].completed);
+        assert_eq!(rows[0].duration_sec, 1440.0);
+        assert_eq!(rows[0].position_sec, 1440.0);
+        assert_eq!(rows[0].source, "nepu");
+        assert!(!rows[3].completed);
+
+        let top2 = list_history(&c, 2).unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].title, "Ep 1");
+        assert_eq!(top2[1].title, "Tie B");
+    }
+
+    #[test]
+    fn count_library_matches_rows() {
+        let c = fixture();
+        assert_eq!(count_library(&c).unwrap(), 3);
+        let empty = Connection::open_in_memory().unwrap();
+        empty
+            .execute_batch(
+                "CREATE TABLE library_items (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL, kind TEXT NOT NULL, added_at INTEGER NOT NULL, last_played_at INTEGER);",
+            )
+            .unwrap();
+        assert_eq!(count_library(&empty).unwrap(), 0);
+    }
+
+    #[test]
+    fn library_page_paging_and_search() {
+        let c = fixture();
+        // Newest-first: Newer (200), NEPU row (150), Older (100).
+        let p1 = list_library_page(&c, 2, 0, None).unwrap();
+        assert_eq!(p1.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), vec!["Newer", "NEPU row"]);
+        let p2 = list_library_page(&c, 2, 2, None).unwrap();
+        assert_eq!(p2.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), vec!["Older"]);
+        let past_end = list_library_page(&c, 10, 10, None).unwrap();
+        assert!(past_end.is_empty());
+
+        // Case-insensitive title substring.
+        let hit = list_library_page(&c, 10, 0, Some("nepu")).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "NEPU row");
+        // Matches path too.
+        let by_path = list_library_page(&c, 10, 0, Some("B.MKV")).unwrap();
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0].title, "Newer");
+        // Whitespace/empty search = no filter; wildcard chars are literal.
+        assert_eq!(list_library_page(&c, 10, 0, Some("   ")).unwrap().len(), 3);
+        assert!(list_library_page(&c, 10, 0, Some("%")).unwrap().is_empty());
     }
 
     #[test]
