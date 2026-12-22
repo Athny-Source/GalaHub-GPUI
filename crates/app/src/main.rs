@@ -1,0 +1,30 @@
+//! galahub-gpui — native GPUI rework of GalaHub (M0 shell).
+
+mod shell;
+mod theme;
+
+use gpui_kit::{
+    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    size,
+};
+
+fn main() {
+    gpui_kit::application().run(|cx| {
+        gpui_kit::init(cx);
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(90.), px(70.)),
+                size(px(1440.), px(900.)),
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(shell::TITLE.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let view = cx.new(|_| shell::AppView::new());
+        gpui_kit::open_window(options, cx, move |_, _| view).detach_and_log_err(cx);
+    });
+}
