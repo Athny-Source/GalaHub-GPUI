@@ -1865,6 +1865,7 @@ dependencies = [
 name = "galahub-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "reqwest",
  "rusqlite",
  "serde",

@@ -8,3 +8,4 @@
 pub mod db;
 pub mod paths;
 pub mod posters;
+pub mod subtitles;

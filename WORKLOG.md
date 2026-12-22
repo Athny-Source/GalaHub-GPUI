@@ -29,3 +29,12 @@
 - Deferred: NFO sidecar export half of the source file → new queue item **P3b** (needs `organize::parse_episode_info`).
 - `galahub-core`: 24 tests green (was 15; +9). `cargo check --workspace` green. Baseline now 24.
 - Next: P4 `subtitles.rs`.
+
+## 2026-12-22 23:05 — P4 subtitles.rs core (OpenSubtitles legacy REST + sidecar detection)
+- `crates/core/src/subtitles.rs` (tauri-free port): settings read/write take `&Connection` (`db::settings_get`; `settings_set` validates the `[A-Za-z0-9_-]{1,16}` lang allowlist — traversal rejected, nothing written) — the module never opens hub.db itself. `cache_dir`/`cache_dir_under` are the only filesystem writes (`%APPDATA%/media-hub/subs`).
+- Pure/logic parity: `lang3`, `valid_lang`/`sanitize_lang`, `parse_title_year`, `is_release_tag`, `os_hash` (128 KiB floor), `fnv1a`, `slugify`, `cache_stem`, `find_cached`, `parse_search_rows` (ranking: exact title > partial > year > srt > popularity capped /100, linkless rows dropped), `url_encode`, `sub_ext`, `write_atomic`, `decode_subtitle_body` (gzip magic → gunzip, raw pass-through, empty = error).
+- Network (blocking, shared `OnceLock` reqwest client with `X-User-Agent`): `search_opensubtitles`, `download_and_gunzip`, `fetch_subtitle` → `SubFetch::{Cached, Loaded, NoMatch}` (cache-first dedupe across srt/vtt/ass/ssa). No live-network test in the gate.
+- Deferred to MP1/MP3 (mpv): `subtitle_state`, `subtitle_toggle`, `load_into_mpv`, `auto_load_sidecar` — the source's command wrappers all need `AppState.mpv`.
+- Dep: `flate2 = "1"` added to `galahub-core`.
+- Tests: 26 new (16 ported: 10 sidecar, 3 lang allowlist, sub_ext, 2 write_atomic; 10 new: lang3, parse_title_year, os_hash, slugify/stem, find_cached, search ranking, url_encode, gzip decode, settings roundtrip, cache_dir_under). `galahub-core`: 50 tests green (was 24; +26). `cargo check --workspace` green. Baseline now 50.
+- Next: P5 `cinejoy.rs`.
