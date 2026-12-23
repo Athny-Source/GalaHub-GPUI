@@ -406,6 +406,58 @@ pub fn source_speeds(conn: &Connection) -> Result<Vec<SpeedRow>, DbError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| DbError::Query(e.to_string()))
 }
 
+/// One `releases_watchlist` row (the Tauri `releases::WatchItem` shape): a
+/// followed/upcoming release. `kind` is `movie` | `tv` (the reference also
+/// accepts `anime`); `release_date` is `YYYY-MM-DD` or empty ("TBA").
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WatchItem {
+    pub kind: String,
+    pub id: i64,
+    pub title: String,
+    pub poster_path: Option<String>,
+    pub release_date: String,
+    /// Reference `watched` flag: true when the row is on the user's watchlist.
+    pub watched: bool,
+    pub added_at: i64,
+    pub notify: bool,
+    pub notified: bool,
+}
+
+/// Rows of `releases_watchlist`, newest-added first (reference
+/// `watchlist_list`). A hub.db whose releases feature was never opened has no
+/// such table -> empty list (honest "nothing tracked yet"); the additive
+/// `notify`/`notified` columns are tolerated when absent.
+pub fn watchlist_rows(conn: &Connection) -> Result<Vec<WatchItem>, DbError> {
+    let notify = if has_column(conn, "releases_watchlist", "notify") { "notify" } else { "0" };
+    let notified = if has_column(conn, "releases_watchlist", "notified") { "notified" } else { "0" };
+    let sql = format!(
+        "SELECT kind, id, title, poster_path, release_date, watched, added_at, {notify}, {notified}
+           FROM releases_watchlist
+          ORDER BY added_at DESC, kind ASC, id ASC"
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(e) => return Err(DbError::Query(e.to_string())),
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(WatchItem {
+                kind: r.get(0)?,
+                id: r.get(1)?,
+                title: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                poster_path: r.get(3)?,
+                release_date: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                watched: r.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
+                added_at: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                notify: r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
+                notified: r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+            })
+        })
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| DbError::Query(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,5 +848,52 @@ mod tests {
         let rows = source_speeds(&c).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].fail_until, 0);
+    }
+
+    #[test]
+    fn watchlist_rows_reads_rows_or_is_empty_without_table() {
+        let c = Connection::open_in_memory().unwrap();
+        assert!(watchlist_rows(&c).unwrap().is_empty());
+        c.execute_batch(
+            "CREATE TABLE releases_watchlist (
+                 kind TEXT NOT NULL, id INTEGER NOT NULL, title TEXT NOT NULL,
+                 poster_path TEXT, release_date TEXT NOT NULL DEFAULT '',
+                 watched INTEGER NOT NULL DEFAULT 1, added_at INTEGER NOT NULL,
+                 notify INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (kind, id)
+             );
+             INSERT INTO releases_watchlist VALUES
+               ('movie', 10, 'Old Film', '/a.jpg', '2026-12-25', 1, 100, 1, 0),
+               ('tv', 20, 'Show S5', NULL, '2026-12-31', 0, 300, 0, 0),
+               ('movie', 30, 'New Film', '/c.jpg', '', 1, 200, 1, 1);",
+        )
+        .unwrap();
+        let rows = watchlist_rows(&c).unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![20, 30, 10]);
+        let tv = &rows[0];
+        assert_eq!((tv.kind.as_str(), tv.title.as_str(), tv.release_date.as_str()), ("tv", "Show S5", "2026-12-31"));
+        assert!(!tv.watched && !tv.notify && tv.poster_path.is_none());
+        let new = &rows[1];
+        assert!(new.watched && new.notify && new.notified && new.release_date.is_empty());
+        assert_eq!(rows[2].poster_path.as_deref(), Some("/a.jpg"));
+    }
+
+    #[test]
+    fn watchlist_rows_tolerates_missing_notify_columns() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE releases_watchlist (
+                 kind TEXT NOT NULL, id INTEGER NOT NULL, title TEXT NOT NULL,
+                 poster_path TEXT, release_date TEXT NOT NULL DEFAULT '',
+                 watched INTEGER NOT NULL DEFAULT 1, added_at INTEGER NOT NULL,
+                 PRIMARY KEY (kind, id)
+             );
+             INSERT INTO releases_watchlist VALUES ('movie', 7, 'Bare', NULL, '2027-01-08', 1, 5);",
+        )
+        .unwrap();
+        let rows = watchlist_rows(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Bare");
+        assert!(!rows[0].notify && !rows[0].notified);
     }
 }

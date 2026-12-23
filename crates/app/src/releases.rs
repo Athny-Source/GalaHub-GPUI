@@ -1,0 +1,456 @@
+//! Calendar page model (U5, I6 concept): the real `releases_watchlist` rows
+//! grouped by release day, the month grid, and the filter chips.
+//!
+//! Pure civil-date math (no chrono dependency, same approach as
+//! `library::fmt_date`). Dates are UTC `YYYY-MM-DD`; a row without a valid
+//! date goes to an honest "No date confirmed" (TBA) group at the bottom — the
+//! calendar never invents a date.
+
+use galahub_core::db::WatchItem;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarChip {
+    All,
+    Movies,
+    Tv,
+    Anime,
+    Tracked,
+}
+
+/// Chips in I6 concept order. "In Cinemas" / "Streaming" (release medium) is
+/// not stored in `releases_watchlist`, so it is not offered as a fake filter;
+/// Tracked = `watched = 1` (the reference heart/track flag).
+pub const CAL_CHIPS: [CalendarChip; 5] = [
+    CalendarChip::All,
+    CalendarChip::Movies,
+    CalendarChip::Tv,
+    CalendarChip::Anime,
+    CalendarChip::Tracked,
+];
+
+impl CalendarChip {
+    pub fn label(self) -> &'static str {
+        match self {
+            CalendarChip::All => "All",
+            CalendarChip::Movies => "Movies",
+            CalendarChip::Tv => "TV",
+            CalendarChip::Anime => "Anime",
+            CalendarChip::Tracked => "Tracked",
+        }
+    }
+
+    pub fn matches(self, w: &WatchItem) -> bool {
+        match self {
+            CalendarChip::All => true,
+            CalendarChip::Movies => w.kind.eq_ignore_ascii_case("movie"),
+            CalendarChip::Tv => w.kind.eq_ignore_ascii_case("tv"),
+            CalendarChip::Anime => w.kind.eq_ignore_ascii_case("anime"),
+            CalendarChip::Tracked => w.watched,
+        }
+    }
+}
+
+/// Pill label for a row's `kind` (`movie` -> `Movie`, `tv` -> `TV`, ...).
+pub fn kind_label(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "movie" => "Movie".to_string(),
+        "tv" => "TV".to_string(),
+        "anime" => "Anime".to_string(),
+        "" => "Release".to_string(),
+        other => {
+            let mut c = other.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => "Release".to_string(),
+            }
+        }
+    }
+}
+
+/// `YYYY-MM-DD` (optionally followed by a time) -> `(y, m, d)`; `None` for
+/// blank or malformed strings and impossible days (2026-02-30).
+pub fn parse_ymd(s: &str) -> Option<(i32, u32, u32)> {
+    let s = s.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let date = &s[..10];
+    let mut parts = date.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+pub fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+pub fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap(y) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let m = m as i64;
+    let d = d as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32)
+}
+
+/// Weekday with Monday = 0 ... Sunday = 6.
+pub fn weekday_mon0(y: i32, m: u32, d: u32) -> usize {
+    (days_from_civil(y, m, d) + 3).rem_euclid(7) as usize
+}
+
+pub const WEEKDAYS: [&str; 7] = [
+    "MONDAY",
+    "TUESDAY",
+    "WEDNESDAY",
+    "THURSDAY",
+    "FRIDAY",
+    "SATURDAY",
+    "SUNDAY",
+];
+
+pub const MONTHS: [&str; 12] = [
+    "JANUARY",
+    "FEBRUARY",
+    "MARCH",
+    "APRIL",
+    "MAY",
+    "JUNE",
+    "JULY",
+    "AUGUST",
+    "SEPTEMBER",
+    "OCTOBER",
+    "NOVEMBER",
+    "DECEMBER",
+];
+
+/// "December 2026" (month pill / panel title).
+pub fn month_label(y: i32, m: u32) -> String {
+    let title = match m {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        _ => "December",
+    };
+    format!("{title} {y}")
+}
+
+/// "FRIDAY · 25 DECEMBER 2026" (group header).
+pub fn day_header(y: i32, m: u32, d: u32) -> String {
+    let m = m.clamp(1, 12) as usize;
+    format!("{} · {} {} {}", WEEKDAYS[weekday_mon0(y, m as u32, d)], d, MONTHS[m - 1], y)
+}
+
+/// "25 DEC" (date block on a release row).
+pub fn date_block(_y: i32, m: u32, d: u32) -> String {
+    let m = m.clamp(1, 12) as usize;
+    let short = &MONTHS[m - 1][..3];
+    format!("{d} {short}")
+}
+
+/// `(year, month)` shifted by `delta` months (wraps across years).
+pub fn shift_month(y: i32, m: u32, delta: i32) -> (i32, u32) {
+    let idx = y * 12 + (m.clamp(1, 12) as i32 - 1) + delta;
+    (idx.div_euclid(12), (idx.rem_euclid(12) + 1) as u32)
+}
+
+/// Today's UTC date from a unix timestamp (seconds).
+pub fn ymd_from_unix(secs: i64) -> (i32, u32, u32) {
+    civil_from_days(secs.div_euclid(86_400))
+}
+
+/// Normalize a `YYYY-MM-DD` string to zero-padded canonical form.
+pub fn norm_date(s: &str) -> Option<String> {
+    let (y, m, d) = parse_ymd(s)?;
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// One cell of the month grid (Monday first). `day == None` is a leading or
+/// trailing blank; `has_release` marks days with a real watchlist release;
+/// `is_today` marks the real current UTC day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayCell {
+    pub day: Option<u32>,
+    pub has_release: bool,
+    pub is_today: bool,
+}
+
+/// Always 42 cells (6 weeks x 7 days) so the panel height is stable.
+pub fn month_cells(
+    y: i32,
+    m: u32,
+    items: &[WatchItem],
+    today: (i32, u32, u32),
+) -> Vec<DayCell> {
+    let m = m.clamp(1, 12);
+    let lead = weekday_mon0(y, m, 1);
+    let total = days_in_month(y, m);
+    let mut marked = vec![false; total as usize + 1];
+    for w in items {
+        if let Some((dy, dm, dd)) = parse_ymd(&w.release_date) {
+            if dy == y && dm == m {
+                marked[dd as usize] = true;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(42);
+    for _ in 0..lead {
+        out.push(DayCell { day: None, has_release: false, is_today: false });
+    }
+    for d in 1..=total {
+        out.push(DayCell {
+            day: Some(d),
+            has_release: marked[d as usize],
+            is_today: today == (y, m, d),
+        });
+    }
+    while out.len() < 42 {
+        out.push(DayCell { day: None, has_release: false, is_today: false });
+    }
+    out
+}
+
+/// One day group of release rows. `tba` groups rows with no confirmed date
+/// (blank or malformed `release_date`) — always last, never given a fake date.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayGroup {
+    pub date: String,
+    pub header: String,
+    pub rows: Vec<WatchItem>,
+    pub tba: bool,
+}
+
+/// Group real watchlist rows by release day: dated groups ascending by date
+/// (soonest first), rows inside a group by title, then the TBA group.
+pub fn group(items: &[WatchItem]) -> Vec<DayGroup> {
+    let mut dated: Vec<(String, WatchItem)> = Vec::new();
+    let mut tba: Vec<WatchItem> = Vec::new();
+    for w in items {
+        match norm_date(&w.release_date) {
+            Some(d) => dated.push((d, w.clone())),
+            None => tba.push(w.clone()),
+        }
+    }
+    if dated.is_empty() && tba.is_empty() {
+        return Vec::new();
+    }
+    dated.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+            .then_with(|| a.1.kind.cmp(&b.1.kind))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let mut out: Vec<DayGroup> = Vec::new();
+    for (d, w) in dated {
+        let same = out.last().map(|g| g.date == d).unwrap_or(false);
+        if !same {
+            let header = parse_ymd(&d)
+                .map(|(y, m, dd)| day_header(y, m, dd))
+                .unwrap_or_else(|| d.clone());
+            out.push(DayGroup { date: d.clone(), header, rows: Vec::new(), tba: false });
+        }
+        if let Some(g) = out.last_mut() {
+            g.rows.push(w);
+        }
+    }
+    if !tba.is_empty() {
+        tba.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out.push(DayGroup {
+            date: String::new(),
+            header: "TBA · NO DATE CONFIRMED".to_string(),
+            rows: tba,
+            tba: true,
+        });
+    }
+    out
+}
+
+/// Filter rows by chip and a case-insensitive title substring (search box).
+pub fn filter(items: &[WatchItem], chip: CalendarChip, query: &str) -> Vec<WatchItem> {
+    let q = query.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|w| chip.matches(w))
+        .filter(|w| q.is_empty() || w.title.to_lowercase().contains(&q))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(kind: &str, id: i64, title: &str, date: &str, watched: bool) -> WatchItem {
+        WatchItem {
+            kind: kind.into(),
+            id,
+            title: title.into(),
+            poster_path: None,
+            release_date: date.into(),
+            watched,
+            added_at: 1,
+            notify: false,
+            notified: false,
+        }
+    }
+
+    #[test]
+    fn parse_ymd_is_strict() {
+        assert_eq!(parse_ymd("2026-12-25"), Some((2026, 12, 25)));
+        assert_eq!(parse_ymd(" 2027-01-08 10:00"), Some((2027, 1, 8)));
+        assert_eq!(parse_ymd("2024-02-29"), Some((2024, 2, 29)));
+        for bad in ["", "soon", "2026-13-01", "2026-02-29", "2026-02-30", "2026-12", "2026-00-10", "2026-12-00"] {
+            assert_eq!(parse_ymd(bad), None, "{bad:?} must be rejected");
+        }
+        assert_eq!(norm_date("2026-1-5"), None);
+        assert_eq!(norm_date("2026-12-25"), Some("2026-12-25".into()));
+    }
+
+    #[test]
+    fn civil_roundtrip_and_weekdays() {
+        for (y, m, d) in [(1970, 1, 1), (2024, 2, 29), (2026, 12, 23), (2026, 12, 25), (2027, 1, 8)] {
+            let z = days_from_civil(y, m, d);
+            assert_eq!(civil_from_days(z), (y, m, d));
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(weekday_mon0(1970, 1, 1), 3); // Thursday
+        assert_eq!(weekday_mon0(2026, 12, 25), 4); // Friday
+        assert_eq!(weekday_mon0(2026, 12, 23), 2); // Wednesday
+        assert_eq!(ymd_from_unix(0), (1970, 1, 1));
+        assert_eq!(ymd_from_unix(days_from_civil(2026, 12, 23) * 86_400 + 3600), (2026, 12, 23));
+    }
+
+    #[test]
+    fn labels_match_the_concept() {
+        assert_eq!(month_label(2026, 12), "December 2026");
+        assert_eq!(day_header(2026, 12, 25), "FRIDAY · 25 DECEMBER 2026");
+        assert_eq!(day_header(2026, 12, 31), "THURSDAY · 31 DECEMBER 2026");
+        assert_eq!(day_header(2027, 1, 8), "FRIDAY · 8 JANUARY 2027");
+        assert_eq!(date_block(2026, 12, 25), "25 DEC");
+        assert_eq!(shift_month(2026, 12, 1), (2027, 1));
+        assert_eq!(shift_month(2026, 1, -1), (2025, 12));
+        assert_eq!(shift_month(2026, 6, -13), (2025, 5));
+        assert_eq!(kind_label("movie"), "Movie");
+        assert_eq!(kind_label("tv"), "TV");
+        assert_eq!(kind_label("anime"), "Anime");
+        assert_eq!(kind_label(""), "Release");
+        assert_eq!(kind_label("special"), "Special");
+    }
+
+    #[test]
+    fn month_cells_marks_real_release_days_and_today() {
+        let rows = vec![
+            w("movie", 1, "A", "2026-12-25", true),
+            w("tv", 2, "B", "2027-01-08", true),
+            w("anime", 3, "C", "", false),
+            w("movie", 4, "D", "2026-12-25", false),
+        ];
+        let cells = month_cells(2026, 12, &rows, (2026, 12, 23));
+        assert_eq!(cells.len(), 42);
+        assert_eq!(cells[0].day, None);
+        assert_eq!(cells[1].day, Some(1)); // 1 Dec 2026 is a Tuesday
+        assert_eq!(cells[1].has_release, false);
+        let day = |n: u32| *cells.iter().find(|c| c.day == Some(n)).unwrap();
+        assert!(day(25).has_release);
+        assert!(!day(24).has_release);
+        assert!(day(23).is_today);
+        assert!(!day(25).is_today);
+        assert_eq!(cells[31].day, Some(31));
+        assert!(cells[32..].iter().all(|c| c.day.is_none()));
+        // A month not shown in December does not leak marks.
+        assert!(!cells.iter().any(|c| c.day == Some(8) && c.has_release));
+    }
+
+    #[test]
+    fn group_sorts_by_date_and_puts_tba_last() {
+        assert!(group(&[]).is_empty());
+        let rows = vec![
+            w("tv", 5, "Stranger Things S5", "2026-12-31", true),
+            w("movie", 2, "The Bride!", "", false),
+            w("movie", 1, "Jumanji: Open World", "2026-12-25", true),
+            w("anime", 9, "Aura: Genesis", "2027-01-08", true),
+        ];
+        let g = group(&rows);
+        assert_eq!(g.len(), 4);
+        assert_eq!(g[0].header, "FRIDAY · 25 DECEMBER 2026");
+        assert_eq!(g[1].header, "THURSDAY · 31 DECEMBER 2026");
+        assert_eq!(g[2].header, "FRIDAY · 8 JANUARY 2027");
+        assert!(g[3].tba);
+        assert_eq!(g[3].header, "TBA · NO DATE CONFIRMED");
+        assert_eq!(g[3].rows[0].title, "The Bride!");
+        assert!(!g[0].tba && g[0].date == "2026-12-25");
+
+        let same_day = group(&[
+            w("tv", 2, "zeta", "2026-12-25", false),
+            w("movie", 1, "Alpha", "2026-12-25", false),
+        ]);
+        assert_eq!(same_day.len(), 1);
+        assert_eq!(same_day[0].rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Alpha", "zeta"]);
+    }
+
+    #[test]
+    fn chips_and_search_filter_real_rows() {
+        let rows = vec![
+            w("movie", 1, "Jumanji", "2026-12-25", true),
+            w("tv", 2, "Stranger Things S5", "2026-12-31", false),
+            w("anime", 3, "Aura: Genesis", "2027-01-08", true),
+        ];
+        let labels: Vec<&str> = CAL_CHIPS.iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["All", "Movies", "TV", "Anime", "Tracked"]);
+        let ids = |c: CalendarChip, q: &str| -> Vec<i64> {
+            filter(&rows, c, q).iter().map(|w| w.id).collect()
+        };
+        assert_eq!(ids(CalendarChip::All, ""), vec![1, 2, 3]);
+        assert_eq!(ids(CalendarChip::Movies, ""), vec![1]);
+        assert_eq!(ids(CalendarChip::Tv, ""), vec![2]);
+        assert_eq!(ids(CalendarChip::Anime, ""), vec![3]);
+        assert_eq!(ids(CalendarChip::Tracked, ""), vec![1, 3]);
+        assert_eq!(ids(CalendarChip::All, "  STRANGER "), vec![2]);
+        assert!(filter(&rows, CalendarChip::All, "nothing").is_empty());
+    }
+}

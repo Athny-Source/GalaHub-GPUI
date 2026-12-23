@@ -15,7 +15,9 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use galahub_core::db::{self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchProgress};
+use galahub_core::db::{
+    self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
+};
 use galahub_core::paths;
 use galahub_core::system::{self, SystemSnapshot};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,7 +27,9 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, relative,
 };
 
+use crate::browse::{self, AnimeChip, TvChip};
 use crate::discover::{self, DiscoverChip, Sort};
+use crate::releases::{self, CalendarChip};
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::theme::{self, Theme};
@@ -104,6 +108,16 @@ pub struct AppView {
     /// Honest note from clicking PLAY / bookmark / download on a Discover card
     /// (those actions wait for MP3 / U7 / MP4 — nothing is faked).
     discover_note: Option<String>,
+    /// TV / Anime tab chip + sort state (U5).
+    tv_chip: TvChip,
+    tv_sort: Sort,
+    anime_chip: AnimeChip,
+    anime_sort: Sort,
+    /// Calendar chip, `releases_watchlist` rows, and the month shown relative
+    /// to the current UTC month (0 = this month).
+    cal_chip: CalendarChip,
+    watchlist: Result<Vec<WatchItem>, String>,
+    cal_month_offset: i32,
     /// Live CPU/RAM snapshot from Win32 (`None` = API unavailable).
     sys: Option<SystemSnapshot>,
     /// Now-playing state owned by MP3; nothing plays yet, so the floating
@@ -134,6 +148,13 @@ impl AppView {
             discover_sort: Sort::RecentlyAdded,
             discover_hover: None,
             discover_note: None,
+            tv_chip: TvChip::Series,
+            tv_sort: Sort::RecentlyAdded,
+            anime_chip: AnimeChip::All,
+            anime_sort: Sort::RecentlyAdded,
+            cal_chip: CalendarChip::All,
+            watchlist: Ok(Vec::new()),
+            cal_month_offset: 0,
             sys: None,
             player_playing: false,
             player_idle_secs: 0.0,
@@ -175,13 +196,15 @@ impl AppView {
                 self.rec = db::top_recommendation(&conn).map_err(|e| e.to_string());
                 self.continue_rows = db::continue_watching(&conn, 12).map_err(|e| e.to_string());
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
+                self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
             }
             Err(e) => {
                 self.library = Err(e.clone());
                 self.progress.clear();
                 self.rec = Err(e.clone());
                 self.continue_rows = Err(e.clone());
-                self.speeds = Err(e);
+                self.speeds = Err(e.clone());
+                self.watchlist = Err(e);
             }
         }
         self.sys = system::system_snapshot();
@@ -1274,11 +1297,16 @@ impl AppView {
     /// top-right and the gold PLAY bar across the bottom of the poster. The
     /// three actions are honest: each says which milestone wires it instead of
     /// pretending to play / bookmark / download.
-    fn render_discover_card(&self, item: &LibraryItem, hovered: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_discover_card(
+        &self,
+        item: &LibraryItem,
+        hovered: bool,
+        pill: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme.clone();
         let id = item.id;
         let title = item.title.clone();
-        let pill = discover::quality_pill(item);
         let badge = library::badge(item);
         let added = library::fmt_date(item.added_at);
         let sub = if added.is_empty() {
@@ -1588,7 +1616,7 @@ impl AppView {
                 let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
                 for it in &row {
                     let hov = self.discover_hover == Some(it.id);
-                    r = r.child(self.render_discover_card(it, hov, cx));
+                    r = r.child(self.render_discover_card(it, hov, discover::quality_pill(it), cx));
                 }
                 wall = wall.child(r);
             }
@@ -1621,6 +1649,622 @@ impl AppView {
             .into_any_element()
     }
 
+    /// TV (I1) and Anime (I2) pages: the Discover wall pattern scoped to real
+    /// library rows (`is_tv` / `is_anime`), tab-specific chips + honest sort,
+    /// tab-specific corner badge, hover actions that name their milestone. No
+    /// right sidebar.
+    fn render_tab_page(&mut self, cx: &mut Context<Self>, tv: bool) -> AnyElement {
+        let t = self.theme.clone();
+        let items: Vec<LibraryItem> = match &self.library {
+            Ok(v) => v.clone(),
+            Err(msg) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
+                    .into_any_element();
+            }
+        };
+        let scoped: Vec<LibraryItem> = items
+            .iter()
+            .filter(|i| if tv { library::is_tv(i) } else { library::is_anime(i) })
+            .cloned()
+            .collect();
+        let total = scoped.len();
+        let filtered: Vec<LibraryItem> = scoped
+            .iter()
+            .filter(|i| {
+                if tv {
+                    self.tv_chip.matches(i, self.progress.get(&i.path))
+                } else {
+                    self.anime_chip.matches(i)
+                }
+            })
+            .cloned()
+            .collect();
+        let sort = if tv { self.tv_sort } else { self.anime_sort };
+        let sorted = sort.apply(&filtered);
+        let shown_n = sorted.len();
+        let chip_label = if tv { self.tv_chip.label() } else { self.anime_chip.label() };
+        let tab_label = if tv { "TV" } else { "Anime" };
+        let searching = !self.search.trim().is_empty();
+        let search_text = self.search.trim().to_string();
+
+        let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        let n_chips = if tv { browse::TV_CHIPS.len() } else { browse::ANIME_CHIPS.len() };
+        for i in 0..n_chips {
+            let active = if tv {
+                self.tv_chip == browse::TV_CHIPS[i]
+            } else {
+                self.anime_chip == browse::ANIME_CHIPS[i]
+            };
+            let label = if tv { browse::TV_CHIPS[i].label() } else { browse::ANIME_CHIPS[i].label() };
+            chip_row = chip_row.child(
+                div()
+                    .id(("tabchip", i))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if tv {
+                            this.tv_chip = browse::TV_CHIPS[i];
+                        } else {
+                            this.anime_chip = browse::ANIME_CHIPS[i];
+                        }
+                        this.discover_note = None;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        let sort_label = format!("Sort: {} ▾", sort.label());
+        let chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(chip_row)
+            .child(
+                div()
+                    .id("tab-sort")
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if tv {
+                            this.tv_sort = this.tv_sort.next();
+                        } else {
+                            this.anime_sort = this.anime_sort.next();
+                        }
+                        cx.notify();
+                    }))
+                    .child(sort_label),
+            );
+
+        let mut col = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(10.)).child(chips);
+        if let Some(note) = &self.discover_note {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        let mut wall = div()
+            .id("tab-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        if sorted.is_empty() {
+            let msg = if searching {
+                format!("No items match “{search_text}”.")
+            } else if total == 0 {
+                format!(
+                    "No {tab_label} rows in your library yet. Source search (NEPU / Cinejoy / Movy) is not wired yet (M4) — this page filters your real library rows only."
+                )
+            } else {
+                format!("No {chip_label} rows in your {tab_label} rows.")
+            };
+            wall = wall.child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.text_dim)
+                    .child(msg),
+            );
+        } else {
+            let cols = if tv { browse::TV_COLS } else { browse::ANIME_COLS };
+            for row in library::card_rows(sorted, cols) {
+                let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
+                for it in &row {
+                    let hov = self.discover_hover == Some(it.id);
+                    let pill = if tv { browse::tv_badge(it) } else { browse::anime_badge(it) };
+                    r = r.child(self.render_discover_card(it, hov, pill, cx));
+                }
+                wall = wall.child(r);
+            }
+        }
+        col = col.child(wall);
+        let sub = format!(
+            "{shown_n} shown · {total} in library · {chip_label} filter · sort: {}",
+            sort.label()
+        );
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(self.page_heading(tab_label, Some(sub)))
+            .child(col)
+            .into_any_element()
+    }
+
+    /// Calendar page (I6): left month panel + right release list grouped by
+    /// day, both from the real `releases_watchlist` rows (read-only; Track
+    /// toggles write in U7).
+    fn render_calendar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let rows: Vec<WatchItem> = match &self.watchlist {
+            Ok(v) => v.clone(),
+            Err(msg) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read releases_watchlist"))
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
+                    .into_any_element();
+            }
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let today = releases::ymd_from_unix(now_secs);
+        let (my, mm) = releases::shift_month(today.0, today.1, self.cal_month_offset);
+        let total = rows.len();
+        let tracked = rows.iter().filter(|w| w.watched).count();
+        let shown = releases::filter(&rows, self.cal_chip, &self.search);
+        let cells = releases::month_cells(my, mm, &rows, today);
+        let searching = !self.search.trim().is_empty();
+        let search_text = self.search.trim().to_string();
+
+        // Chips row: All, Movies, TV, Anime, Tracked + month pill on the right.
+        let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, chip) in releases::CAL_CHIPS.iter().enumerate() {
+            let chip = *chip;
+            let active = self.cal_chip == chip;
+            chip_row = chip_row.child(
+                div()
+                    .id(("calchip", i))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cal_chip = chip;
+                        this.discover_note = None;
+                        cx.notify();
+                    }))
+                    .child(chip.label()),
+            );
+        }
+        let month_pill = releases::month_label(my, mm);
+        let chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(chip_row)
+            .child(
+                div()
+                    .id("cal-month-pill")
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cal_month_offset = 0;
+                        cx.notify();
+                    }))
+                    .child(format!("{month_pill} ▾")),
+            );
+
+        // Left: month panel (280px).
+        let mut grid = div().flex().flex_col().gap(px(4.));
+        let mut wk = div().flex().flex_row().gap(px(2.));
+        for d in ["M", "T", "W", "T", "F", "S", "S"] {
+            wk = wk.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(10.))
+                    .text_color(t.text_faint)
+                    .child(d),
+            );
+        }
+        grid = grid.child(wk);
+        for week in cells.chunks(7) {
+            let mut r = div().flex().flex_row().gap(px(2.));
+            for c in week {
+                let mut cell = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .flex_1()
+                    .h(px(30.))
+                    .rounded(px(8.));
+                if let Some(d) = c.day {
+                    cell = cell
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(if c.is_today { t.accent } else { t.text })
+                                .font_weight(if c.is_today { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .child(d.to_string()),
+                        )
+                        .when(c.is_today, |e| {
+                            e.bg(t.accent_soft).border_1().border_color(t.accent)
+                        });
+                    if c.has_release {
+                        cell = cell.child(div().w(px(4.)).h(px(4.)).rounded(px(2.)).bg(t.accent));
+                    }
+                }
+                r = r.child(cell);
+            }
+            grid = grid.child(r);
+        }
+        // Month nav lives in the panel header; ‹ › shift the shown month.
+        let nav = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("cal-prev")
+                    .w(px(26.))
+                    .h(px(26.))
+                    .rounded(px(13.))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cal_month_offset -= 1;
+                        cx.notify();
+                    }))
+                    .child("‹"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(month_pill.clone()),
+            )
+            .child(
+                div()
+                    .id("cal-next")
+                    .w(px(26.))
+                    .h(px(26.))
+                    .rounded(px(13.))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cal_month_offset += 1;
+                        cx.notify();
+                    }))
+                    .child("›"),
+            );
+        let panel = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(280.))
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_PANEL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(nav)
+            .child(grid)
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_dim)
+                            .child(format!("{total} tracked rows · {tracked} on the watchlist")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_faint)
+                            .child("Gold dot = a watchlist release on that day · gold ring = today (UTC). Track toggles write to hub.db in U7 — this build only reads."),
+                    ),
+            );
+
+        // Right: release list grouped by day.
+        let mut right_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(chips);
+        if let Some(note) = &self.discover_note {
+            right_col = right_col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        let mut list = div()
+            .id("cal-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        let groups = releases::group(&shown);
+        if groups.is_empty() {
+            let msg = if searching {
+                format!("No releases match “{search_text}”.")
+            } else if total == 0 {
+                "No rows in releases_watchlist yet — Track a title in the Tauri app (or wait for U7 writes) and it shows up here.".to_string()
+            } else {
+                format!("No {} rows in your watchlist.", self.cal_chip.label())
+            };
+            list = list.child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.text_dim)
+                    .child(msg),
+            );
+        }
+        for g in groups {
+            let mut gcol = div().flex().flex_col().gap(px(6.)).child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.accent)
+                    .child(g.header.clone()),
+            );
+            for w in &g.rows {
+                let id = w.id;
+                let title = w.title.clone();
+                let kind = releases::kind_label(&w.kind);
+                let block = if g.tba {
+                    "TBA".to_string()
+                } else {
+                    releases::parse_ymd(&g.date)
+                        .map(|(y, m, d)| releases::date_block(y, m, d))
+                        .unwrap_or_else(|| "TBA".to_string())
+                };
+                let tracked_row = w.watched;
+                let track = div()
+                    .id(("cal-track", id as usize))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .when(tracked_row, |d| {
+                        d.bg(t.accent_soft).border_1().border_color(t.accent).text_color(t.accent)
+                    })
+                    .when(!tracked_row, |d| {
+                        d.bg(t.bg)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                    })
+                    .text_size(px(10.5))
+                    .cursor_pointer()
+                    .child(if tracked_row { "✓ Tracked" } else { "+ Track" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.discover_note = Some(
+                            "Tracking writes to hub.db and lands with the write milestone (U7) — nothing was written.".to_string(),
+                        );
+                        cx.notify();
+                    }));
+                gcol = gcol.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(10.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .flex_none()
+                                .w(px(40.))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.accent)
+                                .child(block),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(34.))
+                                .h(px(50.))
+                                .rounded(px(6.))
+                                .bg(linear_gradient(
+                                    160.,
+                                    linear_color_stop(t.bg3, 0.),
+                                    linear_color_stop(t.bg2, 1.),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .overflow_hidden()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_PILL))
+                                                .bg(t.bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(px(10.))
+                                                .text_color(t.text_dim)
+                                                .child(kind),
+                                        ),
+                                ),
+                        )
+                        .child(track),
+                );
+            }
+            list = list.child(gcol);
+        }
+        right_col = right_col.child(list);
+        let sub = format!("{total} watchlist rows · {} shown · {} filter", shown.len(), self.cal_chip.label());
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(14.))
+            .flex_1()
+            .min_h(px(0.))
+            .child(panel)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .gap(px(10.))
+                    .child(self.page_heading("Calendar", Some(sub)))
+                    .child(right_col),
+            )
+            .into_any_element()
+    }
+
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let page = self.page;
@@ -1630,10 +2274,14 @@ impl AppView {
             self.render_home(cx)
         } else if page == "movies" {
             self.render_discover(cx)
+        } else if page == "tv" {
+            self.render_tab_page(cx, true)
+        } else if page == "anime" {
+            self.render_tab_page(cx, false)
+        } else if page == "calendar" {
+            self.render_calendar(cx)
         } else {
             let (title, note) = match page {
-                "calendar" => ("Calendar", "The airing/release calendar is not ported yet."),
-                "tv" | "anime" => ("Discover", "Source resolution lives behind WebView2 (M4); not ported yet."),
                 "sources" => ("Sources", "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4."),
                 "downloads" => ("Downloads", "The download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view."),
                 "settings" => ("Settings", "Settings pages are not ported yet."),
@@ -1740,5 +2388,17 @@ mod tests {
         assert_eq!(Chip::All.label(), "All");
         assert_eq!(CHIPS[0], Chip::All);
         assert_eq!(POSTER_COLS, 5);
+    }
+
+    #[test]
+    fn tv_anime_and_calendar_pages_open_on_their_first_chip() {
+        // I1: TV opens on Series; I2: Anime opens on All; I6: Calendar on All.
+        assert_eq!(browse::TV_CHIPS[0], TvChip::Series);
+        assert_eq!(browse::ANIME_CHIPS[0], AnimeChip::All);
+        assert_eq!(releases::CAL_CHIPS[0], CalendarChip::All);
+        // Sort control is the honest Discover one (no fake "Popular"/"Trending").
+        assert_eq!(discover::SORTS[0], Sort::RecentlyAdded);
+        assert!(!discover::SORTS.iter().any(|s| s.label().contains("Popular")));
+        assert!(!discover::SORTS.iter().any(|s| s.label().contains("Trending")));
     }
 }
