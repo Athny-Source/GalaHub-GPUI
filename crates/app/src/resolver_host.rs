@@ -15,7 +15,8 @@
 //! * [`galahub_core::cinejoy`] is HTTP-only (`resolve_query`) — it needs no page.
 //!
 //! This module supplies the real page transport over [`crate::webview::WebviewHost`]
-//! ([`WebviewPageHost`]) behind a single small, object-safe [`PageHost`] trait,
+//! ([`PageBridge`] + [`ResolverPump`]) behind a single small, object-safe
+//! [`PageHost`] trait,
 //! adapts that trait to the two core seams ([`NepuHost`], [`MovySeed`] /
 //! [`MovyLaneFetcher`]), and adds [`ResolverService`] — the high-level,
 //! **async-free** orchestration that attempts Cinejoy, then Movy, then NEPU,
@@ -33,18 +34,28 @@
 //! independent page stacks. NEPU gets its own host (`nepu_host`). Cinejoy needs
 //! none.
 //!
-//! ## Main-thread constraint (WebView2)
+//! ## Threading — the UI thread never blocks (A2-01/A2-02)
 //!
 //! [`crate::webview::WebviewHost`] wraps a single-owner `wry::WebView`, which on
-//! Windows is `!Send`/`!Sync` and **must be created on the GPUI main thread**
-//! (it shares the window message pump). [`WebviewPageHost::eval`] returns a JS
-//! value by injecting a wrapper that `window.ipc.postMessage(...)`es the result
-//! back and draining an [`IpcInbox`] the shell wired into `WebviewOpts::ipc`.
-//! Because the WebView2 IPC callback is delivered on the message pump, the eval
-//! wait can only make progress while that pump runs — drive resolvers from a
-//! context where the pump is serviced (never block the pump loop itself). The
-//! wait is bounded by the caller's `timeout` and returns an honest error on
-//! timeout. This one piece is **untested-live** (there is no WebView2 in tests).
+//! Windows is `!Send`/`!Sync` and **must be created on the GPUI main thread**.
+//! Rather than block that thread while a page eval waits (the old design froze
+//! the window for the whole resolve), the transport is split in two:
+//!
+//! * [`ResolverPump`] owns the hidden hosts on the main thread and drains a
+//!   request queue **without blocking**, issuing each eval through
+//!   [`crate::webview::WebviewHost::eval_with_callback`] (WebView2's async
+//!   `evaluate_script_with_callback`). WebView2 invokes the reply closure on that
+//!   same thread when its message loop next dispatches.
+//! * [`PageBridge`] is the `Send` half a resolver **worker thread** drives: it
+//!   sends a request to the pump and blocks *the worker* (never the UI) on a
+//!   one-shot reply channel, bounded by the caller's `timeout` (an honest error
+//!   on timeout).
+//!
+//! The shell drains the pump from a short GPUI timer while a resolve is in flight,
+//! so the main thread keeps repainting and processing input throughout. The
+//! `evaluate_script_with_callback` reply path is **untested-live** (there is no
+//! WebView2 in tests); the bridge/pump queueing, timeout and tag logic are unit
+//! tested with a fake pump.
 //!
 //! ## Speed recording seam
 //!
@@ -59,10 +70,12 @@
 
 #![allow(dead_code)] // API completed ahead of its shell caller (W2 shell batch).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use galahub_core::arbitration::{self, Candidate, Quality, SourceKind, SourceSpeed};
 use galahub_core::cinejoy;
@@ -76,7 +89,7 @@ use galahub_core::nepu::{self, ResolverHost, Timeouts};
 /// The minimal browser-page transport the resolvers need: navigate the hidden
 /// resolver page and evaluate JS in it. Object-safe so the [`ResolverService`]
 /// can hold `Box<dyn PageHost>`.
-pub trait PageHost {
+pub trait PageHost: Send {
     /// Navigate the hosted page to `url` (a no-op is acceptable when already
     /// there, so a re-resolve never reloads onto a Cloudflare challenge).
     fn navigate(&mut self, url: &str) -> Result<(), String>;
@@ -99,12 +112,15 @@ fn decode_json_string(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// IpcInbox + WebviewPageHost — the real WebView2 transport
+// IpcInbox — retained page→host message collector
 // ---------------------------------------------------------------------------
 
-/// Shared channel from the page back to the host. The shell wires
-/// [`IpcInbox::handler`] into [`crate::webview::WebviewOpts::ipc`];
-/// [`WebviewPageHost::eval`] tags each eval and drains the matching reply here.
+/// Shared channel for page→host messages sent by a page with
+/// `window.ipc.postMessage(...)`. The shell wires [`IpcInbox::handler`] into
+/// [`crate::webview::WebviewOpts::ipc`]. It is **no longer on the eval path**
+/// (evals reply through [`ResolverPump`]'s `evaluate_script_with_callback`
+/// closure, not IPC); it remains as a bounded collector for any page-initiated
+/// IPC and for its tests.
 #[derive(Clone, Default)]
 pub struct IpcInbox {
     queue: Rc<RefCell<VecDeque<String>>>,
@@ -169,188 +185,282 @@ fn tag_of(msg: &str) -> Option<String> {
         .and_then(|v| v.get("r").and_then(|r| r.as_str()).map(|s| s.to_string()))
 }
 
-/// A [`PageHost`] over the real GPUI WebView2 child host. Thin; **untested-live**
-/// (there is no WebView2 in tests). See the module note on the main-thread /
-/// message-pump constraint.
-///
-/// The host is held behind an [`Rc`] so the shell can keep one long-lived,
-/// hidden WebView2 per resolver while building a fresh [`ResolverService`] (and
-/// thus a fresh [`WebviewPageHost`]) on every resolve.
-pub struct WebviewPageHost {
-    host: Rc<crate::webview::WebviewHost>,
-    inbox: IpcInbox,
-    seq: Cell<u64>,
-    /// Poll interval while waiting for an eval reply.
-    poll: Duration,
-    /// The webview's own child HWND, captured at construction. The eval message
-    /// pump is restricted to this window tree so it never steals GPUI's own
-    /// queued input/paint (A2-02). `0` = no webview HWND (pump is then a no-op).
-    pump_hwnd: isize,
+// ---------------------------------------------------------------------------
+// PageBridge + ResolverPump — the non-blocking transport (A2-01/A2-02)
+// ---------------------------------------------------------------------------
+
+/// Which hidden resolver page a request targets. NEPU gets one host; Movy needs
+/// two (seed + lane) by design; Cinejoy needs none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostId {
+    Nepu,
+    MovySeed,
+    MovyLane,
 }
 
-impl WebviewPageHost {
-    /// Wrap a built WebView host plus the inbox its IPC handler feeds. The shell
-    /// must have passed `Box::new(inbox.handler())` to `WebviewOpts::ipc` when it
-    /// built `host`.
-    pub fn new(host: crate::webview::WebviewHost, inbox: IpcInbox) -> Self {
-        Self::shared(Rc::new(host), inbox)
-    }
+/// A request from a resolver worker thread to the main-thread [`ResolverPump`].
+/// The `reply` sender is a one-shot channel that carries the page result back to
+/// the (blocked) worker; the pump never blocks on it.
+pub(crate) enum HostRequest {
+    Navigate {
+        host: HostId,
+        url: String,
+        reply: Sender<Result<(), String>>,
+    },
+    Eval {
+        host: HostId,
+        tag: u64,
+        js: String,
+        reply: Sender<EvalReply>,
+    },
+}
 
-    /// Wrap a host already held behind an [`Rc`] (the shell's long-lived, hidden
-    /// resolver host) plus its inbox.
-    pub fn shared(host: Rc<crate::webview::WebviewHost>, inbox: IpcInbox) -> Self {
-        let pump_hwnd = host.child_hwnd();
+/// A tagged eval reply. The tag correlates a reply with the request that made
+/// it (a mismatched reply is an honest error, never a wrong value).
+#[derive(Debug, Clone)]
+pub struct EvalReply {
+    pub tag: u64,
+    pub result: Result<String, String>,
+}
+
+/// The `Send` half of the page transport (A2-01): the resolvers drive this from
+/// a worker thread, which blocks on a one-shot reply channel — **never the UI
+/// thread**. Built from a [`ResolverPump`]; holds only channel senders plus a tag
+/// counter, so `Box<dyn PageHost>` (= `Box<PageBridge>`) is `Send`.
+pub struct PageBridge {
+    host: HostId,
+    tx: Sender<HostRequest>,
+    seq: AtomicU64,
+    /// Timeout for a `navigate` (there is no per-call timeout on that seam).
+    nav_timeout: Duration,
+}
+
+impl PageBridge {
+    /// A bridge over `tx` targeting `host`.
+    pub fn new(host: HostId, tx: Sender<HostRequest>) -> Self {
         Self {
             host,
-            inbox,
-            seq: Cell::new(0),
-            poll: Duration::from_millis(20),
-            pump_hwnd,
+            tx,
+            seq: AtomicU64::new(1),
+            nav_timeout: Duration::from_secs(15),
         }
     }
-}
 
-/// Deliver pending messages for **only the resolver webview's window tree**
-/// (A2-02). This is a bounded implied-pump, not a general message loop.
-///
-/// ## Why it exists
-/// WebView2 delivers its IPC callback on the thread's message loop, so when a
-/// resolver blocks the GPUI main thread on [`WebviewPageHost::eval`] the reply
-/// cannot arrive unless the loop is pumped here.
-///
-/// ## Why it is restricted (A2-02)
-/// The original pump used `PeekMessageW(hwnd = 0)` — the **whole thread queue** —
-/// and dispatched those messages mid-resolve, stealing GPUI's own queued input
-/// and paint messages (and risking re-entry into GPUI's window proc). This
-/// version pumps only `root` (the webview's own child HWND from
-/// [`crate::webview::WebviewHost::child_hwnd`]) and that window's descendants,
-/// enumerated with `EnumChildWindows`. A message for any HWND outside that set —
-/// in particular GPUI's own top-level window — is never peeked or dispatched, so
-/// it stays queued for GPUI. Bounded by both a message count and `deadline` so a
-/// stuck resize loop cannot spin; a no-op off Windows.
-///
-/// **Untested-live** (no WebView2 in tests): if WebView2 turns out to route the
-/// IPC reply through a window outside this tree (e.g. a message-only window),
-/// the reply will time out honestly rather than be lost silently, and the fix is
-/// to add that HWND to [`webview_hwnds`].
-#[cfg(target_os = "windows")]
-fn pump_messages(root: isize, deadline: Instant) {
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-    #[repr(C)]
-    struct Msg {
-        hwnd: isize,
-        message: u32,
-        w_param: usize,
-        l_param: isize,
-        time: u32,
-        pt: Point,
-        private: u32,
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
-        fn TranslateMessage(msg: *const Msg) -> i32;
-        fn DispatchMessageW(msg: *const Msg) -> isize;
-    }
-    const PM_REMOVE: u32 = 0x0001;
-    // Never pump the whole thread queue: without a concrete webview HWND there
-    // is no safe filter, so pump nothing rather than steal GPUI's messages.
-    if root == 0 {
-        return;
-    }
-    let mut msg: Msg = unsafe { std::mem::zeroed() };
-    for hwnd in webview_hwnds(root) {
-        let mut guard = 0;
-        while guard < 256
-            && Instant::now() < deadline
-            && unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0
-        {
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            guard += 1;
-        }
+    /// The host this bridge drives.
+    pub fn host(&self) -> HostId {
+        self.host
     }
 }
 
-/// The webview's own child HWND plus every descendant HWND
-/// (`EnumChildWindows` recursively enumerates descendants). This is the set of
-/// windows whose messages the resolver pump is allowed to consume (A2-02).
-#[cfg(target_os = "windows")]
-fn webview_hwnds(root: isize) -> Vec<isize> {
-    unsafe extern "system" fn collect(hwnd: isize, lparam: isize) -> i32 {
-        // SAFETY: `lparam` is the `&mut Vec<isize>` we passed in below.
-        let out = unsafe { &mut *(lparam as *mut Vec<isize>) };
-        out.push(hwnd);
-        1 // continue enumeration
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumChildWindows(
-            hwnd_parent: isize,
-            cb: Option<unsafe extern "system" fn(isize, isize) -> i32>,
-            lparam: isize,
-        ) -> i32;
-    }
-    let mut hwnds = vec![root];
-    unsafe {
-        EnumChildWindows(root, Some(collect), &mut hwnds as *mut Vec<isize> as isize);
-    }
-    hwnds
-}
-
-#[cfg(not(target_os = "windows"))]
-fn pump_messages(_root: isize, _deadline: Instant) {}
-
-impl PageHost for WebviewPageHost {
+impl PageHost for PageBridge {
     fn navigate(&mut self, url: &str) -> Result<(), String> {
-        self.host.load_url(url)
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(HostRequest::Navigate {
+                host: self.host,
+                url: url.to_string(),
+                reply: rtx,
+            })
+            .map_err(|_| "resolver pump is not running".to_string())?;
+        match rrx.recv_timeout(self.nav_timeout) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "resolver navigate timed out after {}ms",
+                self.nav_timeout.as_millis()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("resolver pump dropped the navigate request".to_string())
+            }
+        }
     }
 
     fn eval(&mut self, js: &str, timeout: Duration) -> Result<String, String> {
-        let tag = format!("__rh{}", self.seq.get().wrapping_add(1));
-        self.seq.set(self.seq.get().wrapping_add(1));
-        // Drop any reply left over from a previous eval that already returned or
-        // timed out (plus untagged page chatter) before a new one starts — the
-        // queue can only hold stale messages at this point (A2-05).
-        self.inbox.prune_stale(&tag);
-        let tag_lit = serde_json::to_string(&tag).unwrap_or_else(|_| "\"\"".to_string());
-        // Wrap the expression so the value (or the thrown error) rides back over
-        // the page->host IPC channel, tagged for correlation.
-        let wrapped = format!(
-            "(function(){{try{{var __v=({js});window.ipc.postMessage(JSON.stringify({{r:{tag_lit},v:__v}}));}}\
-catch(__e){{try{{window.ipc.postMessage(JSON.stringify({{r:{tag_lit},e:String(__e)}}));}}catch(__x){{}}}}}})()"
-        );
-        self.host.eval(&wrapped)?;
-
-        let start = Instant::now();
-        loop {
-            if let Some(msg) = self.inbox.take_matching(&tag) {
-                let v: serde_json::Value =
-                    serde_json::from_str(&msg).map_err(|e| format!("eval reply not JSON: {e}"))?;
-                if let Some(err) = v.get("e").and_then(|e| e.as_str()) {
-                    return Err(err.to_string());
-                }
-                let value = v.get("v").cloned().unwrap_or(serde_json::Value::Null);
-                return serde_json::to_string(&value).map_err(|e| format!("eval encode: {e}"));
+        let tag = self.seq.fetch_add(1, Ordering::Relaxed);
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(HostRequest::Eval {
+                host: self.host,
+                tag,
+                js: js.to_string(),
+                reply: rtx,
+            })
+            .map_err(|_| "resolver pump is not running".to_string())?;
+        match rrx.recv_timeout(timeout) {
+            Ok(reply) if reply.tag == tag => reply.result,
+            Ok(_) => Err("resolver eval reply tag mismatch".to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "resolver eval timed out after {}ms (no reply delivered)",
+                timeout.as_millis()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("resolver pump dropped the eval request".to_string())
             }
-            if start.elapsed() >= timeout {
-                return Err(format!(
-                    "webview eval timed out after {}ms (no IPC reply — message pump did not deliver it)",
-                    timeout.as_millis()
-                ));
-            }
-            // Pump ONLY this webview's window tree so the WebView2 IPC reply can
-            // arrive, then yield the CPU briefly. Never GPUI's own messages (A2-02).
-            let deadline = start + timeout;
-            pump_messages(self.pump_hwnd, deadline);
-            std::thread::sleep(self.poll);
         }
+    }
+}
+
+/// The main-thread pump that owns the three hidden resolver WebView2 hosts and
+/// drains the [`HostRequest`] queue **without blocking** (A2-01/A2-02).
+///
+/// The shell calls [`ResolverPump::drain`] from a short GPUI timer while a
+/// resolve is in flight. Each eval is issued with
+/// [`crate::webview::WebviewHost::eval_with_callback`]; WebView2 invokes the
+/// reply closure on this same thread when its message loop next dispatches, and
+/// the closure forwards the parsed result to the waiting worker. Because the
+/// pump never waits, GPUI keeps repainting and processing input throughout.
+///
+/// `!Send` (owns `Rc<WebviewHost>`): keep it in the main-thread view and reach it
+/// only through `cx`/`this.update`.
+pub struct ResolverPump {
+    nepu: Rc<crate::webview::WebviewHost>,
+    movy_seed: Rc<crate::webview::WebviewHost>,
+    movy_lane: Rc<crate::webview::WebviewHost>,
+    // Kept alive so the page→host IPC handlers (wired into `WebviewOpts::ipc`)
+    // stay valid; not otherwise used by the eval path.
+    _nepu_inbox: IpcInbox,
+    _movy_seed_inbox: IpcInbox,
+    _movy_lane_inbox: IpcInbox,
+    tx: Sender<HostRequest>,
+    rx: Receiver<HostRequest>,
+}
+
+impl ResolverPump {
+    /// Assemble the pump from the three hidden hosts (plus their IPC inboxes).
+    pub fn new(
+        nepu: Rc<crate::webview::WebviewHost>,
+        movy_seed: Rc<crate::webview::WebviewHost>,
+        movy_lane: Rc<crate::webview::WebviewHost>,
+        nepu_inbox: IpcInbox,
+        movy_seed_inbox: IpcInbox,
+        movy_lane_inbox: IpcInbox,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            nepu,
+            movy_seed,
+            movy_lane,
+            _nepu_inbox: nepu_inbox,
+            _movy_seed_inbox: movy_seed_inbox,
+            _movy_lane_inbox: movy_lane_inbox,
+            tx,
+            rx,
+        }
+    }
+
+    /// A fresh [`PageBridge`] for `host`, to hand to a [`ResolverService`] on a
+    /// worker thread.
+    pub fn bridge(&self, host: HostId) -> PageBridge {
+        PageBridge::new(host, self.tx.clone())
+    }
+
+    fn host(&self, id: HostId) -> &Rc<crate::webview::WebviewHost> {
+        match id {
+            HostId::Nepu => &self.nepu,
+            HostId::MovySeed => &self.movy_seed,
+            HostId::MovyLane => &self.movy_lane,
+        }
+    }
+
+    /// Handle every queued request **without blocking**, returning how many were
+    /// serviced. An eval is *issued* here; its reply arrives later through the
+    /// WebView2 callback (on this thread), which forwards it to the worker.
+    pub fn drain(&self) -> usize {
+        let mut handled = 0;
+        loop {
+            match self.rx.try_recv() {
+                Ok(req) => {
+                    self.handle(req);
+                    handled += 1;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        handled
+    }
+
+    fn handle(&self, req: HostRequest) {
+        match req {
+            HostRequest::Navigate { host, url, reply } => {
+                let _ = reply.send(self.host(host).load_url(&url));
+            }
+            HostRequest::Eval { host, tag, js, reply } => {
+                // Keep a second sender so a *synchronous* queueing failure can be
+                // surfaced immediately (the callback would otherwise never fire).
+                let fail = reply.clone();
+                let wrapped = eval_wrapper(&js);
+                let result = self.host(host).eval_with_callback(&wrapped, move |raw| {
+                    let _ = reply.send(EvalReply {
+                        tag,
+                        result: decode_eval_reply(&raw),
+                    });
+                });
+                if let Err(e) = result {
+                    let _ = fail.send(EvalReply { tag, result: Err(e) });
+                }
+            }
+        }
+    }
+}
+
+/// Wrap a JS expression so it **returns** (never throws past the webview) a
+/// `{v}` value or `{e}` error object. WebView2's async eval serializes the return
+/// value to JSON; a `try/catch` keeps a thrown exception as a real payload even
+/// on WebView2 versions that drop exceptions.
+fn eval_wrapper(js: &str) -> String {
+    format!("(function(){{try{{return {{v:({js})}};}}catch(__e){{return {{e:String(__e)}};}}}})()")
+}
+
+/// Turn the JSON the webview returns for an [`eval_wrapper`] result into the
+/// `ResolverHost::eval` contract: the JSON of the value, or an honest error. An
+/// empty string means the webview produced no result (an exception it swallowed,
+/// or a page that was not ready) — reported honestly, never as `null`.
+fn decode_eval_reply(raw: &str) -> Result<String, String> {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(v) => {
+            if let Some(err) = v.get("e").and_then(|e| e.as_str()) {
+                return Err(err.to_string());
+            }
+            let value = v.get("v").cloned().unwrap_or(serde_json::Value::Null);
+            serde_json::to_string(&value).map_err(|e| format!("eval encode: {e}"))
+        }
+        Err(_) if raw.is_empty() => Err(
+            "eval produced no result (the webview swallowed a page error, or the page was not ready)"
+                .to_string(),
+        ),
+        Err(_) => Err(format!("eval reply not JSON: {raw}")),
+    }
+}
+
+/// One-resolve-at-a-time gate: the "a second click must not start a duplicate
+/// resolve" guard, pulled out of the UI listener so it is unit-testable. Pure.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResolveGate {
+    running: bool,
+}
+
+impl ResolveGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` and marks running on the first call; `false` while a resolve is
+    /// already in flight (the caller must then do nothing).
+    pub fn begin(&mut self) -> bool {
+        if self.running {
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    /// Clear the gate when a resolve finishes (success or failure).
+    pub fn finish(&mut self) {
+        self.running = false;
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
     }
 }
 
@@ -605,48 +715,28 @@ fn is_imdb(id: Option<&str>) -> bool {
 // ResolverService
 // ---------------------------------------------------------------------------
 
-/// The high-level, async-free resolver orchestration. All methods are blocking;
-/// drive them from a worker thread (Cinejoy is blocking HTTP) or the GPUI pump
-/// context (the page hosts need the WebView2 message pump).
+/// The high-level, async-free resolver orchestration. All methods are blocking —
+/// but they now block a **worker thread**, never the UI thread.
 ///
-/// # KNOWN LIMITATION — the resolve freezes the GPUI UI (A2-01, assessed: not
-/// fixable inside this module)
+/// # Threading model — the UI thread never blocks (A2-01/A2-02)
 ///
-/// `shell.rs::resolve_and_play` calls [`ResolverService::resolve_movie`] /
-/// [`resolve_episode`] **synchronously from a GPUI click/Enter listener**, on the
-/// main thread. Every page step is a blocking [`PageHost::eval`] whose wait loop
-/// is `pump_messages(...)` + `std::thread::sleep(20ms)`; the whole orchestration
-/// therefore holds the main thread for the entire resolve. GPUI cannot repaint or
-/// process input until it returns.
+/// Each page host is a [`PageBridge`]: on a call it sends a request to the
+/// main-thread [`ResolverPump`] and blocks *this* (worker) thread on a one-shot
+/// reply channel with a timeout. The pump is drained from a short GPUI timer on
+/// the main thread and issues each eval through
+/// [`crate::webview::WebviewHost::eval_with_callback`]; WebView2 delivers the
+/// reply on the main thread when its message loop next runs, and the pump
+/// forwards it to the blocked worker. So [`ResolverService::resolve_movie`] /
+/// [`resolve_episode`] are driven from `cx.background_spawn` (Cinejoy's blocking
+/// HTTP included) and the window keeps repainting and answering input throughout.
 ///
-/// ## Why an off-thread resolve is not implemented here
-/// `PageHost` implementations wrap `wry::WebView`, which is `!Send`/`!Sync` (it
-/// shares the window message pump), so a host cannot be moved to a worker thread
-/// — `ResolverService` and its `Box<dyn PageHost>` fields are correspondingly
-/// `!Send`. The eval wait cannot be driven "across frames" from inside this module
-/// either: [`orchestrate`](ResolverService::orchestrate) is a straight-line
-/// synchronous function that consumes a `Result` from each step, and the caller
-/// (shell) also blocks on a single `Result`. There is no safe, non-faked
-/// off-thread path that fits entirely inside `resolver_host.rs` / `webview.rs`
-/// with the current public signatures.
-///
-/// ## Measured / reasoned eval count per resolve
-/// Code-derived (no WebView2 in tests, so **not** live-measured): Cinejoy is
-/// HTTP-only = **0 page evals**. Movy runs a `navigate` plus a **poll loop** of
-/// `window.__movyPoll` evals that repeats until the seed/JSON is ready, plus one
-/// eval per lane walked (each capped at `REQ_TIMEOUT`). NEPU runs `navigate` +
-/// a readiness poll loop + `browse` + `resolve` evals, each capped by the NEPU
-/// `Timeouts`. A Cinejoy→Movy→NEPU resolve is therefore on the order of **dozens
-/// of blocking evals**, each up to `PAGE_EVAL_TIMEOUT` (10 s), before the
-/// arbitration winner is even ranked and played.
-///
-/// ## Recommended fix (requires a shell change — not in this module's allowlist)
-/// Move the HTTP-bound stages (Cinejoy `resolve_query`, and the Movy/NEPU page
-/// steps that do not touch the WebView) to `cx.background_spawn`, and drive the
-/// WebView2-only evals as a small state machine stepped from a GPUI timer so the
-/// main thread returns between evals. Lowering `PAGE_EVAL_TIMEOUT` and surfacing
-/// the existing `resolving` flag as a busy state are the cheap interim mitigations
-/// (shell-side). Tracked here so the freeze is documented rather than hidden.
+/// ## Eval count per resolve (code-derived; not live-measured)
+/// Cinejoy is HTTP-only = **0 page evals**. Movy runs a `navigate` plus a poll
+/// loop of evals until the seed is ready, plus one eval per lane walked (each
+/// capped at `REQ_TIMEOUT`). NEPU runs `navigate` + a readiness poll + `browse` +
+/// `resolve` evals. A Cinejoy→Movy→NEPU resolve is therefore on the order of
+/// dozens of evals — but each now blocks only the worker, bounded by the caller's
+/// `timeout` (an honest error on timeout), never the UI.
 pub struct ResolverService {
     /// A page host for NEPU (its `ResolverHost`). `None` disables NEPU.
     pub nepu_host: Option<Box<dyn PageHost>>,
@@ -1592,5 +1682,169 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    // ---- PageBridge / ResolverPump queueing (A2-01) ------------------------
+
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    /// A "fake pump": a thread that reads `HostRequest`s and answers them with
+    /// `policy`. It stands in for the main-thread [`ResolverPump`] so the bridge
+    /// queueing, timeout and tag logic can be exercised without a WebView2.
+    fn spawn_fake_pump(
+        rx: Receiver<HostRequest>,
+        policy: impl Fn(HostRequest) + Send + 'static,
+    ) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                policy(req);
+            }
+        })
+    }
+
+    #[test]
+    fn bridge_eval_routes_the_pump_reply_back_to_the_worker() {
+        let (tx, rx) = mpsc::channel();
+        let pump = spawn_fake_pump(rx, |req| {
+            if let HostRequest::Eval { tag, reply, js, .. } = req {
+                assert_eq!(js, "1+1", "the expression reaches the pump unchanged");
+                reply.send(EvalReply { tag, result: Ok("2".to_string()) }).unwrap();
+            }
+        });
+        let mut b = PageBridge::new(HostId::Nepu, tx);
+        assert_eq!(b.eval("1+1", Duration::from_secs(2)).unwrap(), "2");
+        drop(b); // closes the queue so the fake pump ends
+        let _ = pump.join();
+    }
+
+    #[test]
+    fn bridge_eval_times_out_when_the_pump_never_replies() {
+        let (tx, rx) = mpsc::channel();
+        // Hold every request (so its reply sender stays open) but never answer.
+        let held: Arc<Mutex<Vec<HostRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let held2 = held.clone();
+        let pump = spawn_fake_pump(rx, move |req| held2.lock().unwrap().push(req));
+        let mut b = PageBridge::new(HostId::MovySeed, tx);
+        let err = b.eval("never", Duration::from_millis(40)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(held.lock().unwrap().len() >= 1, "the request did reach the pump");
+        drop(b);
+        drop(held);
+        let _ = pump.join();
+    }
+
+    #[test]
+    fn bridge_eval_rejects_a_mismatched_tag() {
+        let (tx, rx) = mpsc::channel();
+        let pump = spawn_fake_pump(rx, |req| {
+            if let HostRequest::Eval { tag, reply, .. } = req {
+                // Answer with the WRONG correlation tag: a wrong value must
+                // never be returned as if it were this eval's reply.
+                reply.send(EvalReply { tag: tag.wrapping_add(999), result: Ok("wrong".into()) }).unwrap();
+            }
+        });
+        let mut b = PageBridge::new(HostId::Nepu, tx);
+        let err = b.eval("x", Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("tag mismatch"), "{err}");
+        drop(b);
+        let _ = pump.join();
+    }
+
+    #[test]
+    fn bridge_navigate_returns_the_pump_result() {
+        let (tx, rx) = mpsc::channel();
+        let pump = spawn_fake_pump(rx, |req| {
+            if let HostRequest::Navigate { url, reply, host } = req {
+                assert_eq!(url, "https://nepu.us/movies");
+                assert_eq!(host, HostId::Nepu);
+                reply.send(Ok(())).unwrap();
+            }
+        });
+        let mut b = PageBridge::new(HostId::Nepu, tx);
+        b.navigate("https://nepu.us/movies").unwrap();
+        drop(b);
+        let _ = pump.join();
+    }
+
+    #[test]
+    fn bridge_reports_an_honest_error_when_the_pump_is_gone() {
+        let (tx, rx) = mpsc::channel::<HostRequest>();
+        drop(rx); // the pump exited / was never started
+        let mut b = PageBridge::new(HostId::Nepu, tx);
+        let err = b.eval("x", Duration::from_millis(50)).unwrap_err();
+        assert!(err.contains("not running"), "{err}");
+        let err2 = b.navigate("n").unwrap_err();
+        assert!(err2.contains("not running"), "{err2}");
+    }
+
+    #[test]
+    fn bridge_eval_reports_a_dropped_reply_as_cancelled() {
+        let (tx, rx) = mpsc::channel();
+        // The pump receives the request but drops it (a cancel) without replying.
+        let pump = spawn_fake_pump(rx, |_req| {});
+        let mut b = PageBridge::new(HostId::MovyLane, tx);
+        let err = b.eval("x", Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("dropped"), "{err}");
+        drop(b);
+        let _ = pump.join();
+    }
+
+    #[test]
+    fn bridges_share_one_queue_and_route_by_host() {
+        let (tx, rx) = mpsc::channel();
+        let seen: Arc<Mutex<Vec<HostId>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let pump = spawn_fake_pump(rx, move |req| match req {
+            HostRequest::Eval { host, reply, tag, .. } => {
+                seen2.lock().unwrap().push(host);
+                reply.send(EvalReply { tag, result: Ok("ok".into()) }).unwrap();
+            }
+            HostRequest::Navigate { host, reply, .. } => {
+                seen2.lock().unwrap().push(host);
+                reply.send(Ok(())).unwrap();
+            }
+        });
+        let mut a = PageBridge::new(HostId::Nepu, tx.clone());
+        let mut b = PageBridge::new(HostId::MovySeed, tx.clone());
+        let mut c = PageBridge::new(HostId::MovyLane, tx.clone());
+        a.navigate("n").unwrap();
+        assert_eq!(b.eval("x", Duration::from_secs(2)).unwrap(), "ok");
+        assert_eq!(c.eval("y", Duration::from_secs(2)).unwrap(), "ok");
+        drop((a, b, c, tx));
+        let _ = pump.join();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![HostId::Nepu, HostId::MovySeed, HostId::MovyLane],
+            "three bridges on one queue, each request tagged with its host"
+        );
+    }
+
+    #[test]
+    fn eval_wrapper_and_decode_round_trip_value_and_error() {
+        let w = eval_wrapper("1+1");
+        assert!(w.contains("return {v:(1+1)};"), "value envelope: {w}");
+        assert!(w.contains("catch(__e){return {e:String(__e)};}"), "error envelope: {w}");
+        // The webview returns the JSON of the returned object.
+        assert_eq!(decode_eval_reply("{\"v\":2}").unwrap(), "2");
+        assert_eq!(decode_eval_reply("{\"v\":\"hi\"}").unwrap(), "\"hi\"");
+        assert_eq!(decode_eval_reply("{\"e\":\"boom\"}").unwrap_err(), "boom");
+        // Envelope missing -> Null (matches the old contract), not an error.
+        assert_eq!(decode_eval_reply("2").unwrap(), "null");
+        // Empty (swallowed exception) and non-JSON are honest errors.
+        assert!(decode_eval_reply("").unwrap_err().contains("no result"));
+        assert!(decode_eval_reply("not json").unwrap_err().contains("not JSON"));
+    }
+
+    #[test]
+    fn resolve_gate_blocks_a_second_resolve_until_finished() {
+        let mut g = ResolveGate::new();
+        assert!(!g.is_running());
+        assert!(g.begin(), "the first resolve starts");
+        assert!(g.is_running());
+        assert!(!g.begin(), "a second click must not start a duplicate resolve");
+        g.finish();
+        assert!(!g.is_running());
+        assert!(g.begin(), "after finishing, a new resolve may start");
     }
 }

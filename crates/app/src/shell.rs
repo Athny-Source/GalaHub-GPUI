@@ -53,7 +53,7 @@ use crate::downloads_ui::{
     counts_line, download_action, finished_ticks, DownloadAction, JobCard, QueueView, Section,
 };
 use crate::releases::{self, CalendarChip};
-use crate::resolver_host::{self, IpcInbox, ResolveOutcome, ResolverService, WebviewPageHost};
+use crate::resolver_host::{self, HostId, IpcInbox, ResolveGate, ResolveOutcome, ResolverPump, ResolverService};
 use crate::settings;
 use crate::sources_ui::{self, SpeedSample};
 use crate::titles;
@@ -277,9 +277,10 @@ pub const RESOLVER_USER_AGENT: &str =
 /// The honest live-status line shown under every resolve control: the path is
 /// wired, but whether it can resolve is only knowable against a live WebView2.
 pub const RESOLVER_LIVE_NOTE: &str =
-    "Resolve runs Cinejoy (HTTP) → Movy → NEPU through the hidden wry WebView2 host. \
-     NEPU/Movy sit behind Cloudflare, so a resolve may still fail; every source's real \
-     error is shown. (Live WebView2 behaviour is unverified without a live WebView2 session.)";
+    "Resolve runs Cinejoy (HTTP) → Movy → NEPU off the UI thread, through the hidden wry WebView2 \
+     host (pumped by a short timer, so the window keeps responding). NEPU/Movy sit behind \
+     Cloudflare, so a resolve may still fail; every source's real error is shown. (Live WebView2 \
+     behaviour is unverified without a live WebView2 session.)";
 
 /// A1-12: ticks a loaded player may sit idle (no `idle-active == false` yet)
 /// before the 250 ms poll loop gives up and stops, so it is never immortal.
@@ -462,28 +463,19 @@ pub struct AppView {
     /// Whether the yt-dlp argv disclosure is open (header button).
     downloads_args_open: bool,
     // ── W2-D: the real source resolver (Cinejoy → Movy → NEPU) ──
-    /// The lazily-built, hidden WebView2 resolver hosts (main thread only). Built
-    /// on the first resolve from the GPUI window's HWND and reused after.
-    resolver_webviews: Option<ResolverWebviews>,
-    /// Whether a resolve is currently running (guards re-entrancy).
-    resolving: bool,
+    /// The lazily-built, hidden WebView2 resolver hosts + request pump (main
+    /// thread only). Built on the first resolve from the GPUI window's HWND and
+    /// reused after. Drained by a short timer while a resolve is in flight.
+    resolver_pump: Option<ResolverPump>,
+    /// One-resolve-at-a-time gate (guards against a duplicate resolve from a
+    /// second click while one is still running).
+    resolver_gate: ResolveGate,
+    /// Whether the resolver pump timer is running (started per resolve, stopped
+    /// when the resolve finishes).
+    resolver_pump_tick_started: bool,
     /// The shared resolve query buffer (NEPU/Movy/Cinejoy pages).
     resolver_query: String,
     resolver_focus: FocusHandle,
-}
-
-/// The lazily-built, hidden WebView2 hosts the resolver drives (main thread
-/// only; `wry::WebView` is `!Send`). Each host has its **own** [`IpcInbox`] — the
-/// per-host eval-correlation sequence starts at 1, so two hosts sharing one inbox
-/// could collide on the same `__rhN` tag. Movy needs two hosts (seed + lane) by
-/// design (see `resolver_host`), NEPU one; Cinejoy needs none.
-struct ResolverWebviews {
-    nepu: Rc<WebviewHost>,
-    nepu_inbox: IpcInbox,
-    movy_seed: Rc<WebviewHost>,
-    movy_seed_inbox: IpcInbox,
-    movy_lane: Rc<WebviewHost>,
-    movy_lane_inbox: IpcInbox,
 }
 
 /// Lazy lifecycle of the app-facing [`DownloadsService`].
@@ -587,8 +579,9 @@ impl AppView {
             downloads_queue: QueueView::default(),
             downloads_tick_started: false,
             downloads_args_open: false,
-            resolver_webviews: None,
-            resolving: false,
+            resolver_pump: None,
+            resolver_gate: ResolveGate::new(),
+            resolver_pump_tick_started: false,
             resolver_query: String::new(),
             resolver_focus,
         };
@@ -1225,9 +1218,10 @@ impl AppView {
 
     /// Build the hidden WebView2 resolver hosts once, on the GPUI main thread
     /// (their `!Send` `wry::WebView`s must be created here — same constraint as the
-    /// mpv child window). Reused (still hidden) on later resolves.
+    /// mpv child window), and wrap them in a [`ResolverPump`] drained by
+    /// [`Self::ensure_resolver_pump_tick`]. Reused (still hidden) on later resolves.
     fn ensure_resolver_hosts(&mut self, window: &mut Window) -> Result<(), String> {
-        if self.resolver_webviews.is_some() {
+        if self.resolver_pump.is_some() {
             return Ok(());
         }
         use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -1241,9 +1235,10 @@ impl AppView {
         let size = window.viewport_size();
         let scale = window.scale_factor();
         let rect = webview::content_rect(size.width.as_f32(), size.height.as_f32(), scale);
-        // Build each hidden host with its own inbox (eval tags are per-host, so
-        // two hosts must not share an inbox). `about:blank` is only the initial
-        // page — the resolvers navigate their host themselves.
+        // Build each hidden host with its own inbox. The inbox only collects a
+        // page's *own* `window.ipc` chatter; the eval reply path is the WebView2
+        // `evaluate_script_with_callback` handler, not IPC. `about:blank` is only
+        // the initial page — the resolvers navigate their host themselves.
         let build = |name: &str| -> Result<(Rc<WebviewHost>, IpcInbox), String> {
             let inbox = IpcInbox::new();
             let opts = WebviewOpts {
@@ -1258,49 +1253,68 @@ impl AppView {
         let (nepu, nepu_inbox) = build("nepu")?;
         let (movy_seed, movy_seed_inbox) = build("movy-seed")?;
         let (movy_lane, movy_lane_inbox) = build("movy-lane")?;
-        self.resolver_webviews = Some(ResolverWebviews {
+        self.resolver_pump = Some(ResolverPump::new(
             nepu,
-            nepu_inbox,
             movy_seed,
-            movy_seed_inbox,
             movy_lane,
+            nepu_inbox,
+            movy_seed_inbox,
             movy_lane_inbox,
-        });
+        ));
         Ok(())
     }
 
-    /// Build a fresh [`ResolverService`] over the cached hosts and run it. The
-    /// Movy resolver needs two page hosts (seed + lane), NEPU one; Cinejoy is
-    /// HTTP-only. Returns `None` only if the hosts were never built.
-    fn run_resolver(
-        &self,
-        query: &str,
-        id: Option<&str>,
-        episode: Option<(u32, u32)>,
-    ) -> Option<ResolveOutcome> {
-        let rv = self.resolver_webviews.as_ref()?;
-        let mut svc = ResolverService::default();
-        svc.nepu_host = Some(Box::new(WebviewPageHost::shared(rv.nepu.clone(), rv.nepu_inbox.clone())));
-        svc.movy_seed_host =
-            Some(Box::new(WebviewPageHost::shared(rv.movy_seed.clone(), rv.movy_seed_inbox.clone())));
-        svc.movy_lane_host =
-            Some(Box::new(WebviewPageHost::shared(rv.movy_lane.clone(), rv.movy_lane_inbox.clone())));
-        svc.speeds = Some(Box::new(resolver_host::HubDbSpeeds::new()));
-        Some(match episode {
-            Some((s, e)) => svc.resolve_episode(query, s, e),
-            None => svc.resolve_movie(query, id),
+    /// Start the resolver pump timer once: a ~30 ms loop that drains the pump's
+    /// request queue on the main thread while a resolve is in flight, then stops
+    /// itself when the resolve finishes (see [`Self::resolver_pump_tick`]).
+    fn ensure_resolver_pump_tick(&mut self, cx: &mut Context<Self>) {
+        if self.resolver_pump_tick_started {
+            return;
+        }
+        self.resolver_pump_tick_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                let keep = this
+                    .update(cx, |view, _cx| view.resolver_pump_tick())
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
         })
+        .detach();
+    }
+
+    /// One pump drain on the main thread. Issues any queued eval/navigate
+    /// requests (**never blocking**) and returns whether the loop should keep
+    /// running: it does while a resolve is in flight, and clears
+    /// `resolver_pump_tick_started` when it stops so the next resolve re-arms it.
+    fn resolver_pump_tick(&mut self) -> bool {
+        if let Some(pump) = &self.resolver_pump {
+            pump.drain();
+        }
+        if self.resolver_gate.is_running() {
+            true
+        } else {
+            self.resolver_pump_tick_started = false;
+            false
+        }
     }
 
     /// Resolve a non-direct item through Cinejoy → Movy → NEPU and play the
     /// winner, or set the honest failure note listing every source's real error.
     ///
-    /// Runs **synchronously on the GPUI main thread**: the `!Send` WebView2 hosts
-    /// cannot move to a worker, and `WebviewPageHost::eval` pumps thread messages
-    /// while it waits (see `resolver_host::pump_messages`), so the message pump the
-    /// IPC needs still runs. This is the one piece that is only verifiable against
-    /// a live WebView2. `id` is a TMDB/IMDb id when known (Movy needs a numeric
-    /// TMDB id); `episode` switches to a series resolve.
+    /// **Non-blocking (A2-01/A2-02):** the resolve runs on `cx.background_spawn`
+    /// over [`crate::resolver_host::PageBridge`]s (which are `Send`); each page
+    /// eval is queued to the main-thread [`ResolverPump`] and pumped by
+    /// [`Self::ensure_resolver_pump_tick`], so the UI thread keeps repainting and
+    /// answering input throughout. The "resolving…" note is shown at once, and a
+    /// second click while a resolve is running is ignored. `id` is a TMDB/IMDb id
+    /// when known (Movy needs a numeric TMDB id); `episode` switches to a series
+    /// resolve.
     pub fn resolve_and_play(
         &mut self,
         window: &mut Window,
@@ -1318,33 +1332,71 @@ impl AppView {
             cx.notify();
             return;
         }
-        if self.resolving {
+        if !self.resolver_gate.begin() {
+            // A resolve is already in flight: a second click must not start a
+            // duplicate resolve.
             return;
         }
         if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
             self.set_resolver_note(format!("Resolve unavailable — {e}"));
             cx.notify();
             return;
         }
-        self.resolving = true;
-        self.set_resolver_note(format!("{} [{}]", resolving_note(&q), resolve_route(episode)));
-        cx.notify();
-
-        let outcome = self.run_resolver(&q, id, episode);
-
-        self.resolving = false;
-        match outcome {
-            Some(ResolveOutcome::Playable { url, headers, source, quality, resolved_from }) => {
-                self.set_resolver_note(playable_note(title, &source, quality, &resolved_from, &headers));
-                self.play_path(url, cx);
-            }
-            Some(ResolveOutcome::Failed { attempts }) => {
-                self.set_resolver_note(failed_note(title, &attempts));
-            }
+        let (nepu, movy_seed, movy_lane) = match &self.resolver_pump {
+            Some(pump) => (
+                pump.bridge(HostId::Nepu),
+                pump.bridge(HostId::MovySeed),
+                pump.bridge(HostId::MovyLane),
+            ),
             None => {
+                self.resolver_gate.finish();
                 self.set_resolver_note(
                     "Resolve: the webview hosts were not available — nothing was resolved.".to_string(),
                 );
+                cx.notify();
+                return;
+            }
+        };
+        self.set_resolver_note(format!("{} [{}]", resolving_note(&q), resolve_route(episode)));
+        cx.notify();
+
+        // The bridges are `Send`; the `!Send` hosts stay on the main thread in the
+        // pump. The service is built *inside* the background task so only the
+        // bridges and plain data cross the thread boundary.
+        let title = title.to_string();
+        let id = id.map(|s| s.to_string());
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.nepu_host = Some(Box::new(nepu));
+                svc.movy_seed_host = Some(Box::new(movy_seed));
+                svc.movy_lane_host = Some(Box::new(movy_lane));
+                svc.speeds = Some(Box::new(resolver_host::HubDbSpeeds::new()));
+                match episode {
+                    Some((s, e)) => svc.resolve_episode(&q, s, e),
+                    None => svc.resolve_movie(&q, id.as_deref()),
+                }
+            });
+            let outcome = work.await;
+            let _ = this.update(cx, |view, cx| view.resolve_finished(outcome, &title, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a background resolve (main thread): clears the resolve gate,
+    /// then plays the winner or shows the honest failure note listing every
+    /// source's real error.
+    fn resolve_finished(&mut self, outcome: ResolveOutcome, title: &str, cx: &mut Context<Self>) {
+        self.resolver_gate.finish();
+        match outcome {
+            ResolveOutcome::Playable { url, headers, source, quality, resolved_from } => {
+                self.set_resolver_note(playable_note(title, &source, quality, &resolved_from, &headers));
+                self.play_path(url, cx);
+            }
+            ResolveOutcome::Failed { attempts } => {
+                self.set_resolver_note(failed_note(title, &attempts));
             }
         }
         cx.notify();

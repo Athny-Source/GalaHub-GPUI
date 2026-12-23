@@ -288,6 +288,32 @@ mod platform {
             })
         }
 
+        /// Run `js` in the page and deliver its **JSON-serialized** result to
+        /// `callback` later (WebView2 `evaluate_script_with_callback`).
+        ///
+        /// This is the non-blocking half of the resolver transport (A2-01): the
+        /// call returns as soon as the script is queued; WebView2 invokes
+        /// `callback` on the thread that owns the webview message loop (the GPUI
+        /// main thread) once the pump next dispatches. The caller must therefore
+        /// **not** block that thread waiting for the reply — route the callback
+        /// into a channel and let a worker block instead (see
+        /// [`crate::resolver_host::PageBridge`]).
+        ///
+        /// Exception handling: wry ignores a thrown exception on WebView2 before
+        /// 121.0.2277.86 and delivers an empty string; wrap the expression in a
+        /// `try/catch` that *returns* the value/error so the result survives as a
+        /// real JSON payload.
+        pub fn eval_with_callback(
+            &self,
+            js: &str,
+            callback: impl Fn(String) + Send + 'static,
+        ) -> Result<(), String> {
+            self.with_view(|v| {
+                v.evaluate_script_with_callback(js, callback)
+                    .map_err(|e| format!("evaluate_script_with_callback failed: {e:?}"))
+            })
+        }
+
         /// Navigate the hosted view to `url`.
         pub fn load_url(&self, url: &str) -> Result<(), String> {
             self.with_view(|v| v.load_url(url).map_err(|e| format!("load_url failed: {e:?}")))
@@ -415,6 +441,13 @@ mod platform {
             Err(NOT_WINDOWS.to_string())
         }
         pub fn eval(&self, _js: &str) -> Result<(), String> {
+            Err(NOT_WINDOWS.to_string())
+        }
+        pub fn eval_with_callback(
+            &self,
+            _js: &str,
+            _callback: impl Fn(String) + Send + 'static,
+        ) -> Result<(), String> {
             Err(NOT_WINDOWS.to_string())
         }
         pub fn load_url(&self, _url: &str) -> Result<(), String> {
