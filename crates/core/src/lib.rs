@@ -9,6 +9,7 @@ pub mod adblock;
 pub mod cinejoy;
 pub mod db;
 pub mod downloads;
+pub mod downloads_runner;
 pub mod movy;
 pub mod paths;
 pub mod posters;
