@@ -54,7 +54,18 @@ pub fn display(raw: &str) -> Display {
         if pretty.is_empty() {
             return Display { title: UNTITLED_FILE.to_string(), raw_subtitle: Some(t.to_string()) };
         }
+        // HLS playlist names ("master", "index", "playlist", "chunklist") are
+        // stream plumbing, not titles.
+        if is_stream_plumbing(&pretty) {
+            return Display { title: VIDEO_STREAM.to_string(), raw_subtitle: Some(t.to_string()) };
+        }
         return Display { title: pretty, raw_subtitle: Some(t.to_string()) };
+    }
+
+    // A bare HLS playlist name ("master", "index", "playlist", "chunklist")
+    // stored as a title is stream plumbing, not a title.
+    if is_stream_plumbing(stem) && (has_media_ext(name) || stem.eq_ignore_ascii_case("master")) {
+        return Display { title: VIDEO_STREAM.to_string(), raw_subtitle: Some(t.to_string()) };
     }
 
     // An ordinary title: only the duplicated quality tail is cleaned up.
@@ -159,6 +170,14 @@ fn is_hash_stem(stem: &str) -> bool {
     stem.len() == 32 && stem.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// HLS playlist plumbing names that carry no title information.
+fn is_stream_plumbing(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "master" | "index" | "playlist" | "chunklist" | "stream" | "video" | "mono"
+    )
+}
+
 /// Turn a snake_case / noisy stem into a spaced human label by dropping tokens
 /// that carry no title information (extensions, codec/quality tags, plain
 /// numbers and numeric ranges). The remaining words are kept verbatim.
@@ -261,6 +280,15 @@ mod tests {
         let d = display("Big_Buck_Bunny_mp4_4_100-115_1796177382.mkv");
         assert_eq!(d.title, "Big Buck Bunny");
         assert!(d.raw_subtitle.is_some());
+    }
+
+    #[test]
+    fn l2_master_playlist_filename_is_video_stream() {
+        let d = display("master.m3u8_5-12_1796177536.mp4");
+        assert_eq!(d.title, VIDEO_STREAM);
+        assert!(d.raw_subtitle.is_some());
+        assert_eq!(display_title("master.m3u8"), VIDEO_STREAM);
+        assert_eq!(display_title("master"), VIDEO_STREAM);
     }
 
     #[test]

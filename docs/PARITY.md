@@ -239,10 +239,12 @@ or `crates/app/src/`.
 - **Playlists.** 10 commands not ported either as core or UI.
 - **Recommender.** 5 commands not ported; GPUI's Home *reads* the `recommendations`
   table but nothing writes/refreshes it.
-- **Downloads queue UI.** Core runner + manager are ported (`downloads_runner`,
-  `downloads_glue`, `downloads`, `arbitration`), but `downloads_ui.rs` /
-  `downloads_service.rs` are 1-line stubs; the Downloads tab and Home/Library download
-  rows are honest empty states.
+- ~~**Downloads queue UI.**~~ **Ported (M4b):** `downloads_ui.rs` (QueueView view-model) +
+  `downloads_service.rs` (DownloadsService facade) + the Downloads tab in `shell.rs`
+  (lazy spawn, 500 ms poll, real pause/resume/cancel/retry/prioritize, honest
+  yt-dlp-missing panel); Discover hover download enqueues direct-URL rows. Home's
+  DOWNLOADS card reads the real queue snapshot. Still not ported: the Tauri auto-download
+  watcher (`autodl`) and per-episode season queueing UI.
 - **Stremio catalog/meta/player/subs.** 9 commands not ported (only addon list +
   streams are).
 - **Clip recorder + screenshot.** 11 commands not ported.

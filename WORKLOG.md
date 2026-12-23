@@ -244,3 +244,8 @@ All ten remaining core/app modules landed in one fan-out on disjoint files (cron
 
 ## 2026-12-23 17:05 — W2-D shell half (deleg_373ce999, 44dfefc)
 ResolverWebviews + resolve_and_play wired into Discover PLAY and the NEPU/Movy/Cinejoy/Stremio resolve buttons; resolver_host 129 lines + shell.rs 535 lines changed; app 173 passed, core 461 passed / 3 ignored, zero warnings. Live WebView2 path unverified. PARITY.md rows refreshed.
+
+## 2026-12-23 21:10 — Full audit + fix wave (deleg_62729e25 audits, deleg_bc11cc4f fixes, parent glue)
+- Audit reports: docs/audit/A0-live-walkthrough.md (7 live bugs), A1-shell.md (12), A2-app-modules.md (8), A3-core-modules.md (8), A4-cross-cutting.md (7). No P0. 1 P1 core (organize UTF-8 panic), several P1 UI honesty bugs.
+- Fix wave committed c08f0a9 (core 476/3 ignored, app 203, zero warnings) + parent glue: downloads_runner/preview use build_download_args_for_input (local-only --enable-file-urls); IPTV '+ Add list' wired to iptv_load_url_gated/iptv_load_file_gated with WriteGate + backup; Library spotlight display title; L8 Discover SOURCES pane status clamped/wrapped; 'master' HLS names → 'Video stream'.
+- Still open (documented, not fixed): blocking resolve on UI thread (A2-01/A4 — KNOWN-LIMITATION block in resolver_host.rs); W2-D resolver path live-unverified; vendor/mpv/mpv.exe missing; no clippy for the pinned nightly.

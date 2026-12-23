@@ -1,0 +1,48 @@
+# Audit → fix ledger (2026-12-23)
+
+Audit: `deleg_62729e25` (A1 shell, A2 app modules, A3 core modules, A4 cross-cutting) + A0 live walkthrough by the parent.
+Fix wave: `deleg_bc11cc4f` (F1–F4) + parent glue. Gate after fixes: `galahub-core` **476 passed / 0 failed / 3 ignored**, `galahub-gpui` **204 passed / 0 failed**, `cargo check --workspace --all-targets` **zero warnings**.
+
+## Fixed
+
+| ID | Sev | Fix |
+|----|-----|-----|
+| A3-01 | P1 | `organize.rs` char-index slices → byte offsets (`char_indices`, `byte_end_after`); multibyte tests (é, 日本語, emoji) |
+| A3-05 | P3 | Windows reserved device names + trailing dot/space sanitised |
+| A3-02 | P2 | `plutotv::current_programme` skips empty-title covering slots; bug-pinning test corrected |
+| A3-07 | P3 | `--enable-file-urls` only for local inputs (`build_download_args_for_input`); runner + app `job_argv` use it |
+| A3-08 | P3 | `mpv_ipc` reader thread + 5 s read timeout + 30 s request timeout |
+| A3-04 | P3 | `busy_timeout(5 s)` in `writes::open_rw` and `twitch::open_db` |
+| A3-03 | P2 | All hub.db writes behind `writes.rs` gate + backup: gated variants in `iptv` (`iptv_load_url_gated`, `iptv_load_file_gated`, `iptv_remove_source_gated`, `iptv_toggle_fav_*_gated`), `stremio` (`settings_set_gated`, `addons_set_gated`, `addons_disabled_set_gated`, `addon_set_enabled_gated`), `subtitles` (`settings_set_gated`), `nepu` (`SqliteSettingsStore::open_gated`), `arbitration` (`upsert_sample_gated`, `mark_failure_gated`, `penalize_lane_gated`, `probe_and_record_gated`, `apply_failover_gated`); old ungated doors refuse honestly |
+| A3-06 | P3 | `subtitles::decode_subtitle_body` 16 MiB output cap (gzip + raw) |
+| A2-02 | P2 | Eval pump scoped to the webview's own HWND + children (`WebviewHost::child_hwnd`), bounded; never `hwnd=0` |
+| A2-03 | P3 | UI-path `.expect()` in `resolver_host::rank` → honest `Failed` |
+| A2-04 | P3 | `probe_top` success is success even when persist fails (`probe_top_recorded` exposes the persist note) |
+| A2-05 | P3 | `IpcInbox` cap 256 drop-oldest + `prune_stale` at eval start |
+| A2-06 | P3 | `downloads_service::job_argv` single builder used by preview + enqueue (per-job fragment reduction) |
+| A2-07 | P3 | `art.rs` held()/held_bytes()/texture_stats() read one LRU source |
+| A2-08 / A1-04 | P2 | `movy_status` copy no longer claims "needs the wry resolver host (W2-D)" |
+| A1-01 | P1 | Home DOWNLOADS card derives from the real `DownloadsState`/counts |
+| A1-02 | P2 | per-lane speed rows (`sources_ui::lane_speed_line`) |
+| A1-03 | P2 | `source_note` cleared on rail nav |
+| A1-05 | P2 | watch_history written with real mpv position/duration on start/pause/stop (completed ≥95 %) |
+| A1-06/07 | P3 | player pill glyphs fit the circle; RESOLVER_LIVE_NOTE reworded |
+| A1-08 | P3 | calendar month caret removed (real ‹ › steppers); lists filter to the selected month + "N more … outside" note |
+| A1-12 | P3 | player poll loop exits on no-player/end/idle grace and re-arms on play |
+| L1 | P1 | duplicated quality suffix collapsed (`titles::collapse_quality`) |
+| L2 | P1 | hash stems → "Untitled file", URLs/m3u8/HLS plumbing names → "Video stream", snake-noise filenames prettified (`titles.rs`, 16 tests) |
+| L3 | P1 | titles clamp to 2 lines; Library cards no longer overflow |
+| L4 | P1 | Discover SOURCES pane shows the same real statuses as the Sources tab; status text clamped inside the pane (L8) |
+| L5/L6 | P2/P3 | calendar month scope consistent; chip selected/unselected styling unambiguous |
+| L7 | P3 | `watched` green → theme token `watched` (0x2dd4bf, WCAG ≥4.5:1) |
+| — | — | twitch favourite add/remove backed up through `writes::open_write_session` |
+| — | — | IPTV "+ Add list from URL / from file" enabled through `iptv_load_*_gated` (write gate + backup); honest read-only note when the gate is closed |
+| A4 P2 | P2 | PARITY.md Downloads gap paragraph corrected (no longer "1-line stubs") |
+
+## Open (known, documented)
+
+- **A2-01 / A4 P2 — resolve blocks the UI thread.** `ResolverWebviews` are `!Send` (WebView2 on the UI thread), `ResolverService` is straight-line sync → dozens of blocking evals per resolve. Documented as a KNOWN-LIMITATION block in `resolver_host.rs`; the fix is a shell-side stepped/async resolve state machine (next milestone).
+- **Live WebView2 resolver path unverified** (HWND-scoped pump, Cloudflare walls, mpv gets no source headers — `play_path` takes only a path; needs a header-aware loadfile pass).
+- **`vendor/mpv/mpv.exe` missing** → PLAY shows "mpv not found at D:/GalaHub-GPUI/vendor/mpv/mpv.exe". `tools/` has yt-dlp, ffmpeg, ffprobe.
+- **No clippy** installed for the pinned nightly; afloat.
+- **Concept gaps (intentional):** TV/Anime have no hero banner; Sources has no per-card toggles / "Fastest lanes" panel; Settings has no theme picker (honest read-only).

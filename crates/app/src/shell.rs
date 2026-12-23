@@ -3286,7 +3286,7 @@ impl AppView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.text)
                             .overflow_hidden()
-                            .child(item.title.clone()),
+                            .child(titles::display_title(&item.title)),
                     )
                     .child(pills),
             )
@@ -4139,29 +4139,47 @@ impl AppView {
                     } else {
                         self.source_status_line(&g.id)
                     };
+                    // L8: the status line is clamped to the pane width — an
+                    // unconstrained row let long honest notes draw outside the
+                    // panel over the Discover heading and chips.
                     col = col.child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
+                            .flex_col()
+                            .gap(px(2.))
                             .pt(px(4.))
+                            .w(relative(1.))
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .text_color(if has_lanes { t.accent } else { t.text_faint })
-                                    .child(glyph),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(if has_lanes { t.accent } else { t.text_faint })
+                                            .child(glyph),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_UI))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(label),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_UI))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .child(label),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
+                                    .w(relative(1.))
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .line_clamp(2)
+                                    .text_ellipsis()
                                     .text_size(px(10.5))
                                     .text_color(if has_lanes { t.text_dim } else { t.text_faint })
                                     .child(status),
