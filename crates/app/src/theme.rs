@@ -40,6 +40,10 @@ pub struct Theme {
     pub on_accent: Rgba,
     pub danger: Rgba,
     pub ok: Rgba,
+    /// Semantic "watched / done" marker colour (L7). A cool mint-teal kept in
+    /// the navy family — distinct from the gold `accent` (selection/progress)
+    /// and verified for contrast on the navy surfaces (see the test module).
+    pub watched: Rgba,
     pub input_bg: Rgba,
     pub input_border: Rgba,
 }
@@ -66,6 +70,7 @@ impl Theme {
             on_accent: rgb(0x0a0e17),
             danger: rgb(0xf43f5e),
             ok: rgb(0x10b981),
+            watched: rgb(0x2dd4bf),
             input_bg: rgba(0xffffff0d),
             input_border: rgb(0x1c2740),
         }
@@ -114,7 +119,41 @@ mod tests {
         assert_eq!(hex(t.input_border), hex(t.border));
         assert_eq!(hex(t.danger), 0xf43f5eff);
         assert_eq!(hex(t.ok), 0x10b981ff);
+        assert_eq!(hex(t.watched), 0x2dd4bfff);
         assert_eq!(hex(t.input_bg), 0xffffff0d);
+    }
+
+    /// WCAG relative luminance of an `0xRRGGBBAA` colour.
+    fn rel_luminance(c: u32) -> f64 {
+        let ch = |v: u32| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let r = ch((c >> 24) & 0xff);
+        let g = ch((c >> 16) & 0xff);
+        let b = ch((c >> 8) & 0xff);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (l1, l2) = (rel_luminance(a), rel_luminance(b));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn watched_token_is_palette_teal_with_enough_contrast() {
+        let t = Theme::navy();
+        // L7: the watched marker moved off the lone green to a palette token.
+        assert_ne!(hex(t.watched), hex(t.ok));
+        assert_ne!(hex(t.watched), hex(t.accent));
+        // AA body-text contrast (>= 4.5:1) on both navy surfaces it sits on.
+        assert!(contrast(hex(t.watched), hex(t.bg2)) >= 4.5, "on bg2: {}", contrast(hex(t.watched), hex(t.bg2)));
+        assert!(contrast(hex(t.watched), hex(t.bg4)) >= 4.5, "on bg4: {}", contrast(hex(t.watched), hex(t.bg4)));
     }
 
     #[test]

@@ -24,6 +24,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -303,13 +304,23 @@ pub fn valid_setting_key(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// The hub.db lock wait for every write connection. hub.db is shared with the
+/// app's main connection, so a concurrently-held lock must be waited out rather
+/// than surfaced immediately as SQLITE_BUSY (finding A3-04).
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Open hub.db read-write. A missing file is an honest error — the GPUI app
-/// never creates a fresh hub.db (the Tauri app owns the schema).
+/// never creates a fresh hub.db (the Tauri app owns the schema). A
+/// [`BUSY_TIMEOUT`] is set so a gated write waits for a concurrent writer
+/// instead of failing with SQLITE_BUSY.
 fn open_rw(db: &Path) -> Result<Connection, WriteError> {
     if !db.is_file() {
         return Err(WriteError::DbMissing(db.display().to_string()));
     }
-    Connection::open(db).map_err(|e| WriteError::Db(format!("{}: {e}", db.display())))
+    let conn = Connection::open(db).map_err(|e| WriteError::Db(format!("{}: {e}", db.display())))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| WriteError::Db(format!("set busy_timeout: {e}")))?;
+    Ok(conn)
 }
 
 /// Open hub.db read-write through the gate + backup path for a larger,
@@ -965,6 +976,19 @@ mod tests {
         ));
         assert!(matches!(backup_db(&db, NOW), Err(WriteError::DbMissing(_))));
         assert!(!db.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rw_sets_busy_timeout(/* A3-04 */) {
+        let (dir, db) = temp_db("busy");
+        seed_db(&db, &[]);
+        let conn = open_rw(&db).unwrap();
+        let ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, BUSY_TIMEOUT.as_millis() as i64);
+        assert_eq!(ms, 5000);
         let _ = fs::remove_dir_all(&dir);
     }
 

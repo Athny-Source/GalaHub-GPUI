@@ -106,47 +106,65 @@ fn clean_show(raw: &str) -> String {
     out.join(" ").trim().to_string()
 }
 
-/// Find the first `SxxExx` / `1x02` marker; returns (start, end_exclusive, season, episode).
+/// The byte offset just past `chars[k]`, or the end of the string when `k` is
+/// one past the final char. Used to build exclusive byte ranges that are always
+/// on a UTF-8 char boundary.
+fn byte_end_after(chars: &[(usize, char)], k: usize, base: &str) -> usize {
+    if k < chars.len() {
+        chars[k].0
+    } else {
+        base.len()
+    }
+}
+
+/// Find the first `SxxExx` / `1x02` marker; returns (start, end_exclusive,
+/// season, episode) as **byte** offsets into `base`.
+///
+/// Works over `char_indices` so any non-ASCII byte in the filename (e.g. the
+/// `é` in `CaféS01E02`) cannot make a byte offset land mid-character — the
+/// offsets returned are therefore safe to slice `base` with.
 fn find_serial(base: &str) -> Option<(usize, usize, i32, i32)> {
-    let b: Vec<char> = base.chars().collect();
-    let n = b.len();
+    let chars: Vec<(usize, char)> = base.char_indices().collect();
+    let n = chars.len();
     let mut i = 0;
     while i < n {
-        let c = b[i];
+        let c = chars[i].1;
         if c == 'S' || c == 's' {
             let mut j = i + 1;
             let mut s = String::new();
-            while j < n && b[j].is_ascii_digit() && s.len() < 2 {
-                s.push(b[j]);
+            while j < n && chars[j].1.is_ascii_digit() && s.len() < 2 {
+                s.push(chars[j].1);
                 j += 1;
             }
-            if !s.is_empty() && j < n && (b[j] == 'E' || b[j] == 'e') {
+            if !s.is_empty() && j < n && (chars[j].1 == 'E' || chars[j].1 == 'e') {
                 let mut k = j + 1;
                 let mut e = String::new();
-                while k < n && b[k].is_ascii_digit() && e.len() < 3 {
-                    e.push(b[k]);
+                while k < n && chars[k].1.is_ascii_digit() && e.len() < 3 {
+                    e.push(chars[k].1);
                     k += 1;
                 }
                 if !e.is_empty() {
-                    return Some((i, k, s.parse().unwrap(), e.parse().unwrap()));
+                    let end = byte_end_after(&chars, k, base);
+                    return Some((chars[i].0, end, s.parse().unwrap(), e.parse().unwrap()));
                 }
             }
         }
         if c.is_ascii_digit() {
             let mut j = i;
-            while j < n && b[j].is_ascii_digit() && j - i < 2 {
+            while j < n && chars[j].1.is_ascii_digit() && j - i < 2 {
                 j += 1;
             }
-            if j < n && (b[j] == 'x' || b[j] == 'X') {
-                let season: i32 = b[i..j].iter().collect::<String>().parse().unwrap_or(-1);
+            if j < n && (chars[j].1 == 'x' || chars[j].1 == 'X') {
+                let season: i32 = chars[i..j].iter().map(|(_, c)| *c).collect::<String>().parse().unwrap_or(-1);
                 let mut k = j + 1;
                 let mut e = String::new();
-                while k < n && b[k].is_ascii_digit() && e.len() < 3 {
-                    e.push(b[k]);
+                while k < n && chars[k].1.is_ascii_digit() && e.len() < 3 {
+                    e.push(chars[k].1);
                     k += 1;
                 }
                 if season > 0 && season < 100 && !e.is_empty() {
-                    return Some((i, k, season, e.parse().unwrap()));
+                    let end = byte_end_after(&chars, k, base);
+                    return Some((chars[i].0, end, season, e.parse().unwrap()));
                 }
             }
         }
@@ -155,26 +173,28 @@ fn find_serial(base: &str) -> Option<(usize, usize, i32, i32)> {
     None
 }
 
-/// Find the LAST ` - NN ` absolute-episode marker (anime naming).
+/// Find the LAST ` - NN ` absolute-episode marker (anime naming). Returns
+/// **byte** offsets into `base` (see [`find_serial`] for why).
 fn find_absolute(base: &str) -> Option<(usize, usize, i32)> {
-    let b: Vec<char> = base.chars().collect();
-    let n = b.len();
+    let chars: Vec<(usize, char)> = base.char_indices().collect();
+    let n = chars.len();
     let mut best: Option<(usize, usize, i32)> = None;
     let mut i = 0;
     while i + 2 < n {
-        if b[i] == ' ' && b[i + 1] == '-' && b[i + 2] == ' ' {
+        if chars[i].1 == ' ' && chars[i + 1].1 == '-' && chars[i + 2].1 == ' ' {
             let mut k = i + 3;
             let mut num = String::new();
-            while k < n && b[k].is_ascii_digit() && num.len() < 4 {
-                num.push(b[k]);
+            while k < n && chars[k].1.is_ascii_digit() && num.len() < 4 {
+                num.push(chars[k].1);
                 k += 1;
             }
             if !num.is_empty() {
                 let v: i32 = num.parse().unwrap();
                 let is_year = num.len() == 4 && (1880..=2100).contains(&v);
-                let end_ok = k >= n || !b[k].is_alphanumeric();
+                let end_ok = k >= n || !chars[k].1.is_alphanumeric();
                 if !is_year && end_ok && (1..=3000).contains(&v) {
-                    best = Some((i, k, v));
+                    let end = byte_end_after(&chars, k, base);
+                    best = Some((chars[i].0, end, v));
                 }
             }
             i = k.max(i + 1);
@@ -305,6 +325,83 @@ mod tests {
         assert!(parse_episode_info("S01E01.mkv").is_none());
         assert!(parse_episode_info("1080p.S01E01.mkv").is_none());
     }
+
+    #[test]
+    fn multibyte_filenames_do_not_panic_and_parse(/* A3-01 */) {
+        // The original bug: find_serial returned CHAR indices but
+        // parse_episode_info sliced the String with them, so a 2-byte 'é'
+        // before the season marker sent the slice mid-character -> panic.
+        let e = parse_episode_info("CaféS01E02.mkv").unwrap();
+        assert_eq!(e.show, "Café");
+        assert_eq!((e.season, e.episode), (1, 2));
+        assert!(!e.is_absolute);
+
+        // CJK show name.
+        let e = parse_episode_info("日本語 S01E02.mkv").unwrap();
+        assert_eq!(e.show, "日本語");
+        assert_eq!((e.season, e.episode), (1, 2));
+
+        // A 4-byte emoji immediately before the marker (was 1 char but 4 bytes).
+        let e = parse_episode_info("Show🎬S01E02.mkv").unwrap();
+        assert_eq!(e.show, "Show");
+        assert_eq!((e.season, e.episode), (1, 2));
+
+        // Multibyte characters in the episode-title part after the marker.
+        let e = parse_episode_info("Severance.S02E01.Café.1080p.mkv").unwrap();
+        assert_eq!(e.show, "Severance");
+        assert_eq!(e.ep_title.as_deref(), Some("Café"));
+
+        // Multibyte in the 1x02 form.
+        let e = parse_episode_info("Café 1x02.mkv").unwrap();
+        assert_eq!((e.season, e.episode), (1, 2));
+
+        // Multibyte show before an absolute-anime marker (find_absolute path).
+        let e = parse_episode_info("Frieren - 日本語 - 03.mkv").unwrap();
+        assert!(e.is_absolute);
+        assert_eq!(e.episode, 3);
+        assert!(e.show.contains("日本語"), "{}", e.show);
+    }
+
+    #[test]
+    fn sanitize_neutralises_reserved_device_names(/* A3-05 */) {
+        assert_eq!(sanitize("CON"), "_CON");
+        assert_eq!(sanitize("con.mkv"), "_con.mkv"); // extension form
+        assert_eq!(sanitize("NUL"), "_NUL");
+        assert_eq!(sanitize("PRN"), "_PRN");
+        assert_eq!(sanitize("AUX"), "_AUX");
+        assert_eq!(sanitize("COM1"), "_COM1");
+        assert_eq!(sanitize("LPT9.txt"), "_LPT9.txt");
+        // COM0/LPT0 are NOT reserved, and longer names are fine.
+        assert_eq!(sanitize("COM0"), "COM0");
+        assert_eq!(sanitize("LPT0"), "LPT0");
+        assert_eq!(sanitize("Console"), "Console");
+        assert_eq!(sanitize("NULology"), "NULology");
+    }
+
+    #[test]
+    fn sanitize_strips_trailing_dots_and_spaces() {
+        assert_eq!(sanitize("Name. "), "Name");
+        assert_eq!(sanitize("Trailing..."), "Trailing");
+        assert_eq!(sanitize("  spaced  "), "spaced");
+        // A reserved name reached only after trimming is still neutralised.
+        assert_eq!(sanitize("NUL. "), "_NUL");
+    }
+
+    #[test]
+    fn episode_target_neutralises_reserved_show_and_trailing_space_title() {
+        // Reserved show name -> a safe directory + file name, not the device.
+        let t = build_episode_target(Path::new("D:/tv"), "NUL", 1, 1, None, "mkv");
+        assert_eq!(
+            t.to_string_lossy().replace('\\', "/"),
+            "D:/tv/_NUL/Season 01/_NUL S01E01.mkv"
+        );
+        // A title with a trailing space is trimmed so the dot never leaves it dangling.
+        let t = build_episode_target(Path::new("D:/tv"), "Show", 1, 3, Some("Title "), "mkv");
+        assert_eq!(
+            t.to_string_lossy().replace('\\', "/"),
+            "D:/tv/Show/Season 01/Show S01E03 - Title.mkv"
+        );
+    }
 }
 
 // ===========================================================================
@@ -418,17 +515,62 @@ fn dir_ext(path: &str) -> String {
     lowercase_ext(path).unwrap_or_default()
 }
 
-/// Replace Windows-illegal filename characters with `_`, trim spaces and dots.
+/// Windows reserved device names: a file/dir whose stem is one of these (with
+/// or without an extension, case-insensitive) is redirected to a device and
+/// cannot be created. `COM0`/`LPT0` are NOT reserved; `COM1-9`/`LPT1-9` are.
+fn is_reserved_device_name(stem: &str) -> bool {
+    let up = stem.trim_end().to_ascii_uppercase();
+    if up.is_empty() {
+        return false;
+    }
+    if matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if up.len() == 4 {
+        let (prefix, digit) = up.split_at(3);
+        if (prefix == "COM" || prefix == "LPT")
+            && matches!(digit.as_bytes()[0], b'1'..=b'9')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Replace Windows-illegal filename characters with `_`, trim spaces and dots,
+/// and neutralise Windows-reserved device names / trailing dot-space.
+///
+/// `s` is a single path component (any `/`/`\` in it is itself illegal and is
+/// replaced), so:
+/// - trailing spaces and dots are stripped (Windows refuses a component that
+///   ends in either — e.g. a title leaving "Title " before the "." of the
+///   extension);
+/// - a stem equal to a reserved device name (`CON`, `NUL`, `COM1`, …), even
+///   when given with an extension like `CON.mkv`, is prefixed with `_` so the
+///   destination is a normal file rather than the device.
 fn sanitize(s: &str) -> String {
-    s.chars()
+    let replaced: String = s
+        .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => c,
         })
-        .collect::<String>()
+        .collect();
+    // Strip leading/trailing spaces and trailing dots. (Windows trims trailing
+    // dots/spaces per component; we do it explicitly so a title ending in a
+    // space never becomes "Title .mkv".)
+    let mut out = replaced
         .trim()
-        .trim_matches('.')
-        .to_string()
+        .trim_end_matches(['.', ' '])
+        .trim_start_matches('.')
+        .to_string();
+    // Neutralise a reserved device name (checked on the part before the first
+    // dot, so "CON" and "CON.mkv" are both caught).
+    let stem_end = out.find('.').unwrap_or(out.len());
+    if is_reserved_device_name(&out[..stem_end]) {
+        out.insert(0, '_');
+    }
+    out
 }
 
 fn strip_html(s: &str) -> String {

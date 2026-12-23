@@ -51,32 +51,44 @@ pub fn validate_ytdlp_input(input: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Build the yt-dlp argument vector for one download attempt.
-///
-/// Pure (no app state, no I/O). It deliberately EXCLUDES the
-/// `--referer`/`--user-agent` pair and the input URL/template sink — those are
-/// appended by the runner because they depend on per-job state. It also
-/// excludes the SponsorBlock flags, which come from a separate settings source.
-///
-/// Ordering note: `-O/--print` implies `--quiet` AND `--simulate` in yt-dlp. A
-/// later-stage WHEN (`after_move:`) cancels the simulate, but the implied
-/// `--quiet` would hide the `[download] Destination:` / `[Merger]` progress
-/// lines this module parses. We therefore pass `--no-quiet` and
-/// `--no-simulate` explicitly.
-pub fn build_download_args(
+/// True when `input` (the value handed to yt-dlp after `--`) refers to a local
+/// file rather than a remote URL — a bare filesystem path or a `file://` URL.
+/// This is exactly the NEPU local-manifest case (the resolved manifest is
+/// written to a temp `.m3u8` and passed as a path), and the only case where
+/// yt-dlp needs `--enable-file-urls`.
+pub fn input_needs_file_urls(input: &str) -> bool {
+    let t = input.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with("file://") {
+        return true;
+    }
+    // Anything with a scheme (http/https/...) is remote; a bare path is local.
+    !t.contains("://")
+}
+
+/// Internal arg builder. `enable_file_urls` decides whether `--enable-file-urls`
+/// is emitted (it widens what a "download" may read locally, so it must be
+/// granted only to genuinely local inputs).
+fn build_download_args_inner(
     audio_only: bool,
     selector: &str,
     frags: u32,
     out_template: &str,
+    enable_file_urls: bool,
 ) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |s: &str| a.push(s.to_string());
 
     push("--js-runtimes");
     push("node");
-    // Allow a local `file://` input — NEPU's resolved manifest is written to a
-    // temp .m3u8 (see materialize_data_url) rather than passed as `data:`.
-    push("--enable-file-urls");
+    // Only allow a local `file://`/path input when this job actually IS a local
+    // manifest/file (NEPU's resolved manifest is written to a temp .m3u8 rather
+    // than passed as `data:`). A normal remote download must NOT get this.
+    if enable_file_urls {
+        push("--enable-file-urls");
+    }
     // Concurrency is a user-tunable setting and NOT a throughput lever on a
     // per-client-capped CDN (measured 2026-12-15: 1/2/4/8 sockets gave
     // 0.57/0.72/0.74/0.68 MiB/s, with HTTP 429 at 4/8). It only damps 429s.
@@ -140,6 +152,52 @@ pub fn build_download_args(
     push(out_template);
 
     a
+}
+
+/// Build the yt-dlp argument vector for one download attempt.
+///
+/// Pure (no app state, no I/O). It deliberately EXCLUDES the
+/// `--referer`/`--user-agent` pair and the input URL/template sink — those are
+/// appended by the runner because they depend on per-job state. It also
+/// excludes the SponsorBlock flags, which come from a separate settings source.
+///
+/// Ordering note: `-O/--print` implies `--quiet` AND `--simulate` in yt-dlp. A
+/// later-stage WHEN (`after_move:`) cancels the simulate, but the implied
+/// `--quiet` would hide the `[download] Destination:` / `[Merger]` progress
+/// lines this module parses. We therefore pass `--no-quiet` and
+/// `--no-simulate` explicitly.
+///
+/// This is the DEFAULT builder: it never emits `--enable-file-urls` (finding
+/// A3-07). A job that downloads a genuinely local file (a NEPU manifest passed
+/// as a path / `file://` URL) must use [`build_download_args_for_input`] so that
+/// flag is granted only to that case.
+pub fn build_download_args(
+    audio_only: bool,
+    selector: &str,
+    frags: u32,
+    out_template: &str,
+) -> Vec<String> {
+    build_download_args_inner(audio_only, selector, frags, out_template, false)
+}
+
+/// Build the yt-dlp argument vector for one download attempt whose `input` is
+/// known up front. `--enable-file-urls` is added ONLY when [`input_needs_file_urls`]
+/// says `input` is local (a bare path or `file://` URL) — a normal remote
+/// download never gets it. Otherwise identical to [`build_download_args`].
+pub fn build_download_args_for_input(
+    input: &str,
+    audio_only: bool,
+    selector: &str,
+    frags: u32,
+    out_template: &str,
+) -> Vec<String> {
+    build_download_args_inner(
+        audio_only,
+        selector,
+        frags,
+        out_template,
+        input_needs_file_urls(input),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -898,6 +956,41 @@ mod tests {
             assert!(!has_arg(&args, "--limit-rate"));
             assert!(!has_arg(&args, "-r"));
         }
+    }
+
+    #[test]
+    fn default_args_never_enable_file_urls(/* A3-07 */) {
+        // A plain download (the default builder) must NOT get --enable-file-urls.
+        for audio_only in [true, false] {
+            let args = build_download_args(audio_only, "bv*+ba/b", 4, "t");
+            assert!(!has_arg(&args, "--enable-file-urls"), "{args:?}");
+        }
+        // An http(s) input via the input-aware builder also must not get it.
+        let args = build_download_args_for_input("https://cdn.x/a.m3u8", false, "bv*+ba/b", 4, "t");
+        assert!(!has_arg(&args, "--enable-file-urls"), "{args:?}");
+    }
+
+    #[test]
+    fn local_input_args_enable_file_urls(/* A3-07 */) {
+        assert!(input_needs_file_urls("file:///C:/tmp/manifest_1.m3u8"));
+        assert!(input_needs_file_urls("C:/tmp/manifest_1.m3u8"));
+        assert!(input_needs_file_urls("D:\\tv\\local.m3u8"));
+        assert!(!input_needs_file_urls("https://cdn.x/a.m3u8"));
+        assert!(!input_needs_file_urls(""));
+        // NEPU's temp manifest is passed as a path -> it keeps the flag.
+        let args = build_download_args_for_input(
+            "C:/Users/x/AppData/Roaming/media-hub/tmp/manifest_1.m3u8",
+            false,
+            "bv*+ba/b",
+            4,
+            "t",
+        );
+        assert!(has_arg(&args, "--enable-file-urls"), "{args:?}");
+        // Otherwise the local-input builder is identical to the default one.
+        let local = build_download_args_for_input("C:/a.m3u8", false, "bv*+ba/b", 3, "t");
+        let default = build_download_args(false, "bv*+ba/b", 3, "t");
+        let stripped: Vec<String> = local.iter().filter(|a| *a != "--enable-file-urls").cloned().collect();
+        assert_eq!(stripped, default);
     }
 
     #[test]

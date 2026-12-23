@@ -26,10 +26,34 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+
+use crate::writes::{self, WriteGate};
+
+/// Honest refusal returned by the ungated arbitration write doors.
+pub const WRITE_GATE_MSG: &str =
+    "arbitration writes require the write gate (use upsert_sample_gated / \
+     mark_failure_gated / penalize_lane_gated / probe_and_record_gated / \
+     apply_failover_gated)";
+
+/// The single arbitration write door: refuse when the gate is closed,
+/// otherwise set a 5 s busy timeout and (for a file-backed connection) take the
+/// backup the `writes` module guarantees before the first mutation.
+fn gate_and_backup(conn: &Connection, gate: &WriteGate) -> Result<(), String> {
+    if !gate.is_allowed() {
+        return Err(WRITE_GATE_MSG.to_string());
+    }
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Some(p) = conn.path().filter(|p| !p.is_empty()) {
+        writes::backup_db(Path::new(p), writes::now_unix())
+            .map_err(|e| format!("arbitration backup: {e}"))?;
+    }
+    Ok(())
+}
 
 /// EWMA smoothing factor for the `source_speed` table: `new = 0.7*old +
 /// 0.3*measured`. The first sample seeds the average (no history to smooth).
@@ -246,7 +270,32 @@ pub fn load_all(conn: &Connection) -> Result<Vec<SourceSpeed>, String> {
 /// First sample (no history) *seeds* the average; every later sample applies
 /// `new = 0.7*old + 0.3*measured`. `fail_until` is deliberately preserved (a
 /// good sample does not clear an in-force penalty).
+///
+/// **Ungated — writes nothing.** Use [`upsert_sample_gated`].
 pub fn upsert_sample(
+    _conn: &Connection,
+    _source: &str,
+    _lane: &str,
+    _measured_mib_s: f64,
+    _now: i64,
+) -> Result<f64, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`upsert_sample`] — the only door that may write a measured sample.
+pub fn upsert_sample_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    source: &str,
+    lane: &str,
+    measured_mib_s: f64,
+    now: i64,
+) -> Result<f64, String> {
+    gate_and_backup(conn, gate)?;
+    upsert_sample_inner(conn, source, lane, measured_mib_s, now)
+}
+
+fn upsert_sample_inner(
     conn: &Connection,
     source: &str,
     lane: &str,
@@ -284,12 +333,60 @@ pub fn upsert_sample(
 
 /// Penalise a lane for [`PENALTY_SECS`] (`fail_until = now + 600`). Inserts a
 /// zeroed row when the lane has never been seen.
-pub fn mark_failure(conn: &Connection, source: &str, lane: &str, now: i64) -> Result<(), String> {
-    penalize_lane(conn, source, lane, now)
+///
+/// **Ungated — writes nothing.** Use [`mark_failure_gated`] /
+/// [`penalize_lane_gated`].
+pub fn mark_failure(
+    _conn: &Connection,
+    _source: &str,
+    _lane: &str,
+    _now: i64,
+) -> Result<(), String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`mark_failure`] — the only door that may penalise a lane.
+pub fn mark_failure_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    source: &str,
+    lane: &str,
+    now: i64,
+) -> Result<(), String> {
+    gate_and_backup(conn, gate)?;
+    penalize_lane_inner(conn, source, lane, now)
 }
 
 /// Alias of [`mark_failure`] — penalise a lane for 10 minutes.
-pub fn penalize_lane(conn: &Connection, source: &str, lane: &str, now: i64) -> Result<(), String> {
+///
+/// **Ungated — writes nothing.** Use [`penalize_lane_gated`].
+pub fn penalize_lane(
+    _conn: &Connection,
+    _source: &str,
+    _lane: &str,
+    _now: i64,
+) -> Result<(), String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`penalize_lane`].
+pub fn penalize_lane_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    source: &str,
+    lane: &str,
+    now: i64,
+) -> Result<(), String> {
+    gate_and_backup(conn, gate)?;
+    penalize_lane_inner(conn, source, lane, now)
+}
+
+fn penalize_lane_inner(
+    conn: &Connection,
+    source: &str,
+    lane: &str,
+    now: i64,
+) -> Result<(), String> {
     ensure_schema(conn)?;
     conn.execute(
         "INSERT INTO source_speed (source, lane, ewma_mib_s, samples, last_probe, fail_until)
@@ -482,7 +579,32 @@ pub fn probe_speed_opt(fetcher: &dyn RangeFetcher, url: &str, max_bytes: usize) 
 /// Probe a candidate and persist the outcome: a measured sample updates the
 /// EWMA, a failure penalises the lane for 10 minutes. Returns the measured
 /// MiB/s on success.
+///
+/// **Ungated — writes nothing.** Use [`probe_and_record_gated`].
 pub fn probe_and_record(
+    _conn: &Connection,
+    _fetcher: &dyn RangeFetcher,
+    _candidate: &Candidate,
+    _max_bytes: usize,
+    _now: i64,
+) -> Result<f64, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`probe_and_record`] — the only door that may record a probe result.
+pub fn probe_and_record_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    fetcher: &dyn RangeFetcher,
+    candidate: &Candidate,
+    max_bytes: usize,
+    now: i64,
+) -> Result<f64, String> {
+    gate_and_backup(conn, gate)?;
+    probe_and_record_inner(conn, fetcher, candidate, max_bytes, now)
+}
+
+fn probe_and_record_inner(
     conn: &Connection,
     fetcher: &dyn RangeFetcher,
     candidate: &Candidate,
@@ -491,11 +613,11 @@ pub fn probe_and_record(
 ) -> Result<f64, String> {
     match probe_speed(fetcher, &candidate.url, max_bytes) {
         Ok(speed) => {
-            upsert_sample(conn, candidate.source.as_str(), &candidate.lane, speed, now)?;
+            upsert_sample_inner(conn, candidate.source.as_str(), &candidate.lane, speed, now)?;
             Ok(speed)
         }
         Err(e) => {
-            mark_failure(conn, candidate.source.as_str(), &candidate.lane, now)?;
+            penalize_lane_inner(conn, candidate.source.as_str(), &candidate.lane, now)?;
             Err(e)
         }
     }
@@ -675,7 +797,39 @@ impl std::error::Error for FailoverError {}
 /// Penalise the current lane for 10 minutes and advance to the next ranked
 /// candidate. Returns the new candidate, or an honest error once the switch cap
 /// is reached or the list is exhausted.
+///
+/// **Ungated — writes nothing.** Use [`apply_failover_gated`].
 pub fn apply_failover(
+    _conn: &Connection,
+    _policy: &FailoverPolicy,
+    _state: &mut FailoverState,
+    _ranked: &[Candidate],
+    _now: i64,
+) -> Result<Candidate, FailoverError> {
+    Err(FailoverError::Db(WRITE_GATE_MSG.to_string()))
+}
+
+/// Gated [`apply_failover`].
+pub fn apply_failover_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    policy: &FailoverPolicy,
+    state: &mut FailoverState,
+    ranked: &[Candidate],
+    now: i64,
+) -> Result<Candidate, FailoverError> {
+    if !gate.is_allowed() {
+        return Err(FailoverError::Db(WRITE_GATE_MSG.to_string()));
+    }
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Some(p) = conn.path().filter(|p| !p.is_empty()) {
+        writes::backup_db(Path::new(p), writes::now_unix())
+            .map_err(|e| FailoverError::Db(format!("arbitration backup: {e}")))?;
+    }
+    apply_failover_inner(conn, policy, state, ranked, now)
+}
+
+fn apply_failover_inner(
     conn: &Connection,
     policy: &FailoverPolicy,
     state: &mut FailoverState,
@@ -686,7 +840,7 @@ pub fn apply_failover(
         .get(state.index)
         .ok_or(FailoverError::NoMoreCandidates)?;
     // Penalise the lane we are abandoning (whether or not we can still switch).
-    mark_failure(conn, current.source.as_str(), &current.lane, now)
+    penalize_lane_inner(conn, current.source.as_str(), &current.lane, now)
         .map_err(FailoverError::Db)?;
 
     if state.switches >= policy.max_switches {
@@ -967,8 +1121,8 @@ mod tests {
     #[test]
     fn load_all_reads_rows_sorted() {
         let c = conn();
-        mark_failure(&c, "nepu", "default", 500).unwrap();
-        upsert_sample(&c, "cinejoy", "polaris", 4.8, 100).unwrap();
+        mark_failure_gated(&c, &WriteGate::Allowed, "nepu", "default", 500).unwrap();
+        upsert_sample_gated(&c, &WriteGate::Allowed, "cinejoy", "polaris", 4.8, 100).unwrap();
         let rows = load_all(&c).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].source, "cinejoy"); // sorted source ASC
@@ -979,7 +1133,7 @@ mod tests {
     #[test]
     fn upsert_first_sample_seeds_ewma() {
         let c = conn();
-        let e = upsert_sample(&c, "movy", "seattle", 4.7, 10).unwrap();
+        let e = upsert_sample_gated(&c, &WriteGate::Allowed, "movy", "seattle", 4.7, 10).unwrap();
         assert!(approx(e, 4.7));
         let rows = load_all(&c).unwrap();
         assert_eq!(rows[0].samples, 1);
@@ -990,8 +1144,8 @@ mod tests {
     #[test]
     fn upsert_applies_ewma_and_increments_samples() {
         let c = conn();
-        upsert_sample(&c, "movy", "seattle", 4.0, 1).unwrap();
-        let e = upsert_sample(&c, "movy", "seattle", 2.0, 2).unwrap();
+        upsert_sample_gated(&c, &WriteGate::Allowed, "movy", "seattle", 4.0, 1).unwrap();
+        let e = upsert_sample_gated(&c, &WriteGate::Allowed, "movy", "seattle", 2.0, 2).unwrap();
         // 0.7*4.0 + 0.3*2.0 = 3.4
         assert!(approx(e, 3.4));
         let rows = load_all(&c).unwrap();
@@ -1002,15 +1156,15 @@ mod tests {
     #[test]
     fn upsert_preserves_existing_penalty() {
         let c = conn();
-        mark_failure(&c, "cinejoy", "polaris", 100).unwrap();
-        upsert_sample(&c, "cinejoy", "polaris", 5.0, 200).unwrap();
+        mark_failure_gated(&c, &WriteGate::Allowed, "cinejoy", "polaris", 100).unwrap();
+        upsert_sample_gated(&c, &WriteGate::Allowed, "cinejoy", "polaris", 5.0, 200).unwrap();
         assert!(is_penalised(&c, "cinejoy", "polaris", 200).unwrap());
     }
 
     #[test]
     fn mark_failure_sets_ten_minute_cooldown() {
         let c = conn();
-        mark_failure(&c, "nepu", "default", 1000).unwrap();
+        mark_failure_gated(&c, &WriteGate::Allowed, "nepu", "default", 1000).unwrap();
         let rows = load_all(&c).unwrap();
         assert_eq!(rows[0].fail_until, 1600); // now + 600
     }
@@ -1018,14 +1172,14 @@ mod tests {
     #[test]
     fn penalize_lane_is_mark_failure_alias() {
         let c = conn();
-        penalize_lane(&c, "movy", "seattle", 100).unwrap();
+        penalize_lane_gated(&c, &WriteGate::Allowed, "movy", "seattle", 100).unwrap();
         assert!(is_penalised(&c, "movy", "seattle", 100).unwrap());
     }
 
     #[test]
     fn is_penalised_expires_after_window() {
         let c = conn();
-        mark_failure(&c, "nepu", "default", 1000).unwrap();
+        mark_failure_gated(&c, &WriteGate::Allowed, "nepu", "default", 1000).unwrap();
         assert!(is_penalised(&c, "nepu", "default", 1599).unwrap());
         assert!(!is_penalised(&c, "nepu", "default", 1600).unwrap()); // fail_until is exclusive
         assert!(!is_penalised(&c, "nepu", "default", 5000).unwrap());
@@ -1271,7 +1425,7 @@ mod tests {
             secs: 1.0,
             err: None,
         };
-        let s = probe_and_record(&c, &f, &cd, PROBE_BYTES, 100).unwrap();
+        let s = probe_and_record_gated(&c, &WriteGate::Allowed, &f, &cd, PROBE_BYTES, 100).unwrap();
         assert!(approx(s, 5.0));
         let rows = load_all(&c).unwrap();
         assert!(approx(rows[0].ewma_mib_s, 5.0));
@@ -1287,7 +1441,7 @@ mod tests {
             secs: 0.0,
             err: Some("HTTP 403".into()),
         };
-        assert!(probe_and_record(&c, &f, &cd, PROBE_BYTES, 100).is_err());
+        assert!(probe_and_record_gated(&c, &WriteGate::Allowed, &f, &cd, PROBE_BYTES, 100).is_err());
         assert!(is_penalised(&c, "movy", "seattle", 100).unwrap());
     }
 
@@ -1368,13 +1522,13 @@ mod tests {
         ];
         let mut st = FailoverState::default();
         let p = FailoverPolicy::default();
-        let next = apply_failover(&c, &p, &mut st, &ranked, 100).unwrap();
+        let next = apply_failover_gated(&c, &WriteGate::Allowed, &p, &mut st, &ranked, 100).unwrap();
         assert_eq!(next.source, SourceKind::Movy);
         assert_eq!(st.index, 1);
         assert_eq!(st.switches, 1);
         assert!(is_penalised(&c, "cinejoy", "polaris", 100).unwrap());
 
-        let next2 = apply_failover(&c, &p, &mut st, &ranked, 200).unwrap();
+        let next2 = apply_failover_gated(&c, &WriteGate::Allowed, &p, &mut st, &ranked, 200).unwrap();
         assert_eq!(next2.source, SourceKind::Nepu);
         assert_eq!(st.switches, 2);
         assert!(is_penalised(&c, "movy", "seattle", 200).unwrap());
@@ -1396,12 +1550,12 @@ mod tests {
         let mut st = FailoverState::default();
         let p = FailoverPolicy::default();
         for _ in 0..3 {
-            apply_failover(&c, &p, &mut st, &ranked, 1).unwrap();
+            apply_failover_gated(&c, &WriteGate::Allowed, &p, &mut st, &ranked, 1).unwrap();
         }
         assert_eq!(st.switches, 3);
         assert_eq!(st.index, 3);
         // 4th switch is refused honestly.
-        let err = apply_failover(&c, &p, &mut st, &ranked, 1).unwrap_err();
+        let err = apply_failover_gated(&c, &WriteGate::Allowed, &p, &mut st, &ranked, 1).unwrap_err();
         assert_eq!(err, FailoverError::MaxSwitchesReached { switches: 3 });
     }
 
@@ -1411,7 +1565,7 @@ mod tests {
         let ranked = vec![cand(SourceKind::Cinejoy, "polaris", Quality::Hd1080, "a")];
         let mut st = FailoverState::default();
         let p = FailoverPolicy::default();
-        let err = apply_failover(&c, &p, &mut st, &ranked, 1).unwrap_err();
+        let err = apply_failover_gated(&c, &WriteGate::Allowed, &p, &mut st, &ranked, 1).unwrap_err();
         assert_eq!(err, FailoverError::NoMoreCandidates);
     }
 
@@ -1479,7 +1633,7 @@ mod tests {
 
         // Cinejoy gets penalised mid-episode-1 → episode 2 re-arbitrates.
         let c = conn();
-        mark_failure(&c, "cinejoy", "polaris", 10).unwrap();
+        mark_failure_gated(&c, &WriteGate::Allowed, "cinejoy", "polaris", 10).unwrap();
         let penalised = vec![
             speed("cinejoy", "polaris", 4.8, 610),
             speed("movy", "seattle", 4.7, 0),
@@ -1536,5 +1690,44 @@ mod tests {
         assert_eq!(est.seconds, None);
         assert_eq!(est.label, "est ?");
         assert!(!est.slow);
+    }
+
+    /// The ungated writers refuse; the gated one refuses a closed gate and, with
+    /// the gate open on a file-backed db, backs it up before writing.
+    #[test]
+    fn ungated_writers_refuse_and_gated_door_backs_up() {
+        // Ungated doors refuse and write nothing.
+        let c = conn();
+        assert!(upsert_sample(&c, "movy", "seattle", 4.7, 1)
+            .unwrap_err()
+            .contains("write gate"));
+        assert!(mark_failure(&c, "movy", "seattle", 1).unwrap_err().contains("write gate"));
+        assert!(penalize_lane(&c, "movy", "seattle", 1).unwrap_err().contains("write gate"));
+        let cd = cand(SourceKind::Movy, "seattle", Quality::Hd1080, "http://a");
+        let f = FakeFetcher { bytes: 5 * 1024 * 1024, secs: 1.0, err: None };
+        assert!(probe_and_record(&c, &f, &cd, PROBE_BYTES, 1).unwrap_err().contains("write gate"));
+        let ranked = vec![cd.clone()];
+        let mut st = FailoverState::default();
+        let p = FailoverPolicy::default();
+        assert!(apply_failover(&c, &p, &mut st, &ranked, 1).is_err());
+        assert!(load_all(&c).unwrap().is_empty());
+
+        // Gate closed: the gated door refuses and writes nothing.
+        let dir = std::env::temp_dir().join(format!("gh_arb_gate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let fc = Connection::open(&path).unwrap();
+        ensure_schema(&fc).unwrap();
+        assert!(upsert_sample_gated(&fc, &WriteGate::Disabled, "movy", "seattle", 4.7, 1).is_err());
+        assert!(writes::list_backups(&path).is_empty());
+        assert!(load_all(&fc).unwrap().is_empty());
+
+        // Gate open: one backup, then the sample lands.
+        let e = upsert_sample_gated(&fc, &WriteGate::Allowed, "movy", "seattle", 4.7, 1).unwrap();
+        assert!(approx(e, 4.7));
+        assert_eq!(load_all(&fc).unwrap().len(), 1);
+        assert_eq!(writes::list_backups(&path).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,6 +18,16 @@
 //!   iptv_favorite_groups(source_id, group_name, added_at)   — starred groups
 //!   iptv_favorite_channels(channel_id, added_at)            — starred channels
 //!
+//! Write gate: every INSERT/DELETE here goes through the `writes` single door.
+//! The gated doors are [`iptv_load_url_gated`], [`iptv_load_file_gated`],
+//! [`iptv_remove_source_gated`], [`iptv_toggle_fav_channel_gated`] and
+//! [`iptv_toggle_fav_group_gated`]; each checks [`writes::WriteGate`], backs
+//! hub.db up once per session and sets a busy timeout. The old ungated
+//! `iptv_load_url` / `iptv_load_file` / `iptv_remove_source` /
+//! `iptv_toggle_fav_*` entry points now return [`WRITE_GATE_MSG`]. Reads
+//! ([`iptv_sources`], [`iptv_groups`], [`iptv_list_channels`], [`iptv_play`], …)
+//! are unchanged. [`init`] is an idempotent schema bootstrap, not a data write.
+//!
 //! NOT PORTED — scheduled recording. The reference's recorder
 //! (`spawn_recorder` + `recorder_loop` + `recorder_tick` +
 //! `startup_recorder_state`, `iptv_record_schedule` / `iptv_recordings_list` /
@@ -31,8 +41,34 @@
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::writes::{self, WriteGate};
+
+/// Honest refusal returned by every *ungated* IPTV write door. Writes only pass
+/// through the `_gated` variants, which check [`writes::WriteGate`], take the
+/// once-per-session `hub.db.bak-<ts>` backup and set a busy timeout first.
+pub const WRITE_GATE_MSG: &str =
+    "iptv writes require the write gate (use iptv_load_url_gated / \
+     iptv_load_file_gated / iptv_remove_source_gated / \
+     iptv_toggle_fav_channel_gated / iptv_toggle_fav_group_gated)";
+
+/// The single IPTV write door: refuse when the gate is closed, otherwise set a
+/// 5 s busy timeout and (for a file-backed connection) take the backup the
+/// `writes` module guarantees before the first mutation. An in-memory
+/// connection has no file to back up, so the backup is skipped there.
+fn gate_and_backup(conn: &Connection, gate: &WriteGate) -> Result<(), String> {
+    if !gate.is_allowed() {
+        return Err(WRITE_GATE_MSG.to_string());
+    }
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Some(p) = conn.path().filter(|p| !p.is_empty()) {
+        writes::backup_db(Path::new(p), writes::now_unix())
+            .map_err(|e| format!("iptv backup: {e}"))?;
+    }
+    Ok(())
+}
 
 /// Default free public test catalogue (iptv-org, all countries).
 pub const DEFAULT_PLAYLIST: &str = "https://iptv-org.github.io/iptv/index.m3u";
@@ -557,11 +593,27 @@ pub fn header_fields(referer: Option<&str>, user_agent: Option<&str>) -> String 
 /// Download and load an M3U/M3U8 playlist from a URL. `name` is optional; a
 /// readable label is derived from the URL when omitted. Blocking — call from a
 /// worker thread. (Reference `iptv_load_url`.)
+///
+/// **Ungated — writes nothing.** The INSERT into hub.db requires the write
+/// gate; use [`iptv_load_url_gated`].
 pub fn iptv_load_url(
+    _conn: &Connection,
+    _url: &str,
+    _name: Option<String>,
+) -> Result<IptvLoadResult, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`iptv_load_url`] — the only door that may INSERT a source + channels
+/// into hub.db. Checks [`writes::WriteGate`], backs hub.db up once per session
+/// and sets a busy timeout before writing. Blocking — call from a worker thread.
+pub fn iptv_load_url_gated(
     conn: &Connection,
+    gate: &WriteGate,
     url: &str,
     name: Option<String>,
 ) -> Result<IptvLoadResult, String> {
+    gate_and_backup(conn, gate)?;
     let url = url.trim().to_string();
     if url.is_empty() {
         return Err("url is empty".into());
@@ -577,11 +629,27 @@ pub fn iptv_load_url(
 
 /// Load an M3U/M3U8 playlist from a local file path. (Reference
 /// `iptv_load_file`.)
+///
+/// **Ungated — writes nothing.** The INSERT into hub.db requires the write
+/// gate; use [`iptv_load_file_gated`].
 pub fn iptv_load_file(
+    _conn: &Connection,
+    _path: &str,
+    _name: Option<String>,
+) -> Result<IptvLoadResult, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`iptv_load_file`] — the only door that may INSERT a source + channels
+/// from a local playlist into hub.db. Checks the write gate, backs hub.db up
+/// once per session and sets a busy timeout before writing.
+pub fn iptv_load_file_gated(
     conn: &Connection,
+    gate: &WriteGate,
     path: &str,
     name: Option<String>,
 ) -> Result<IptvLoadResult, String> {
+    gate_and_backup(conn, gate)?;
     let path = path.trim().to_string();
     if path.is_empty() {
         return Err("path is empty".into());
@@ -769,7 +837,23 @@ pub fn iptv_play(conn: &Connection, channel_id: i64) -> Result<IptvPlayResult, S
 }
 
 /// Remove a source and all its channels.
-pub fn iptv_remove_source(conn: &Connection, source_id: i64) -> Result<(), String> {
+///
+/// **Ungated — writes nothing.** Use [`iptv_remove_source_gated`].
+pub fn iptv_remove_source(_conn: &Connection, _source_id: i64) -> Result<(), String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`iptv_remove_source`] — the only door that may DELETE from hub.db.
+pub fn iptv_remove_source_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    source_id: i64,
+) -> Result<(), String> {
+    gate_and_backup(conn, gate)?;
+    iptv_remove_source_inner(conn, source_id)
+}
+
+fn iptv_remove_source_inner(conn: &Connection, source_id: i64) -> Result<(), String> {
     // Explicit delete keeps this correct even if FK enforcement is off.
     conn.execute(
         "DELETE FROM iptv_channels WHERE source_id = ?1",
@@ -961,21 +1045,46 @@ fn list_fav_channels_conn(
 }
 
 /// Star / unstar a channel.
+///
+/// **Ungated — writes nothing.** Use [`iptv_toggle_fav_channel_gated`].
 pub fn iptv_toggle_fav_channel(
+    _conn: &Connection,
+    _channel_id: i64,
+) -> Result<IptvFavToggle, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`iptv_toggle_fav_channel`].
+pub fn iptv_toggle_fav_channel_gated(
     conn: &Connection,
+    gate: &WriteGate,
     channel_id: i64,
 ) -> Result<IptvFavToggle, String> {
+    gate_and_backup(conn, gate)?;
     Ok(IptvFavToggle {
         favorited: toggle_fav_channel_conn(conn, channel_id)?,
     })
 }
 
 /// Star / unstar a group for a source.
+///
+/// **Ungated — writes nothing.** Use [`iptv_toggle_fav_group_gated`].
 pub fn iptv_toggle_fav_group(
+    _conn: &Connection,
+    _source_id: i64,
+    _group: &str,
+) -> Result<IptvFavToggle, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`iptv_toggle_fav_group`].
+pub fn iptv_toggle_fav_group_gated(
     conn: &Connection,
+    gate: &WriteGate,
     source_id: i64,
     group: &str,
 ) -> Result<IptvFavToggle, String> {
+    gate_and_backup(conn, gate)?;
     Ok(IptvFavToggle {
         favorited: toggle_fav_group_conn(conn, source_id, group)?,
     })
@@ -1267,8 +1376,8 @@ mod tests {
         assert_eq!(play.header_fields(), "User-Agent: UA,Referer: http://ref/");
         assert!(iptv_play(&conn, 424242).is_err());
 
-        // Remove the source: rows must be gone.
-        iptv_remove_source(&conn, res.source_id).unwrap();
+        // Remove the source: rows must be gone (gated door).
+        iptv_remove_source_gated(&conn, &WriteGate::Allowed, res.source_id).unwrap();
         assert!(iptv_sources(&conn).unwrap().is_empty());
         assert_eq!(
             iptv_list_channels(&conn, None, None, None, None, None)
@@ -1276,5 +1385,60 @@ mod tests {
                 .total,
             0
         );
+    }
+
+    /// The ungated write doors refuse, and the gated door backs the file up
+    /// before writing (only reached with the gate open + a real file).
+    #[test]
+    fn ungated_writes_refuse_and_gated_door_backs_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh_iptv_gate_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let conn = Connection::open(&path).unwrap();
+        init(&conn).unwrap();
+        let m3u = "#EXTM3U\n#EXTINF:-1,Cha\nhttp://s/1\n";
+        let list = dir.join("list.m3u");
+        std::fs::write(&list, m3u).unwrap();
+
+        // Ungated doors all refuse without touching the db.
+        assert!(iptv_load_url(&conn, "http://x/list.m3u", None)
+            .unwrap_err()
+            .contains("write gate"));
+        assert!(iptv_load_file(&conn, list.to_str().unwrap(), None)
+            .unwrap_err()
+            .contains("write gate"));
+        assert!(iptv_remove_source(&conn, 1).unwrap_err().contains("write gate"));
+        assert!(iptv_toggle_fav_channel(&conn, 1)
+            .unwrap_err()
+            .contains("write gate"));
+        assert!(iptv_toggle_fav_group(&conn, 1, "G")
+            .unwrap_err()
+            .contains("write gate"));
+
+        // Gate closed: the gated door refuses and writes nothing.
+        assert!(iptv_load_file_gated(&conn, &WriteGate::Disabled, list.to_str().unwrap(), None)
+            .is_err());
+        assert!(iptv_sources(&conn).unwrap().is_empty());
+        assert!(writes::list_backups(&path).is_empty());
+
+        // Gate open: the gated door takes a backup and stores the source.
+        let res = iptv_load_file_gated(
+            &conn,
+            &WriteGate::Allowed,
+            list.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.channel_count, 1);
+        assert_eq!(iptv_sources(&conn).unwrap().len(), 1);
+        assert_eq!(writes::list_backups(&path).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

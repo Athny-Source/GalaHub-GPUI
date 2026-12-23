@@ -306,11 +306,18 @@ fn current_programme(timelines: Option<&serde_json::Value>, now: &str) -> Option
         let start = t.get("start").and_then(|x| x.as_str()).unwrap_or("");
         let stop = t.get("stop").and_then(|x| x.as_str()).unwrap_or("");
         if ts_le(start, now) && ts_le(now, stop) {
-            let title = t
+            // A covering slot with no usable title is SKIPPED (we cannot show a
+            // programme we can't name) — keep scanning for a later covering slot
+            // instead of aborting the whole lookup with `?`.
+            let title = match t
                 .get("title")
                 .and_then(|x| x.as_str())
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.is_empty())
+            {
+                Some(title) => title,
+                None => continue,
+            };
             let description = t
                 .get("episode")
                 .and_then(|e| e.get("description"))
@@ -540,13 +547,26 @@ mod tests {
     }
 
     #[test]
-    fn current_programme_skips_slot_without_title() {
-        // A covering slot with no usable title is skipped (cannot fabricate).
+    fn current_programme_skips_slot_without_title(/* A3-02 */) {
+        // A covering slot with no usable title is SKIPPED (cannot fabricate),
+        // and a later covering slot with a real title IS returned — the lookup
+        // must not abort to None because an earlier covering slot was unnamed.
         let times = json!([
             {"start":"2026-12-15T22:00:00.000Z","stop":"2026-12-16T00:00:00.000Z","title":""},
             {"start":"2026-12-15T22:00:00.000Z","stop":"2026-12-16T00:00:00.000Z","title":"Real"}
         ]);
-        // No title on the first slot -> `?` returns None (no fabricate), not "Real".
-        assert!(current_programme(Some(&times), "2026-12-15T23:00:00Z").is_none());
+        let cur = current_programme(Some(&times), "2026-12-15T23:00:00Z").unwrap();
+        assert_eq!(cur.title, "Real");
+        // Whitespace-only title is treated the same way.
+        let ws = json!([
+            {"start":"2026-12-15T22:00:00.000Z","stop":"2026-12-16T00:00:00.000Z","title":"   "},
+            {"start":"2026-12-15T22:00:00.000Z","stop":"2026-12-16T00:00:00.000Z","title":"Later"}
+        ]);
+        assert_eq!(current_programme(Some(&ws), "2026-12-15T23:00:00Z").unwrap().title, "Later");
+        // When NO covering slot has a usable title, the honest result is None.
+        let none = json!([
+            {"start":"2026-12-15T22:00:00.000Z","stop":"2026-12-16T00:00:00.000Z","title":""}
+        ]);
+        assert!(current_programme(Some(&none), "2026-12-15T23:00:00Z").is_none());
     }
 }

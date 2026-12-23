@@ -11,7 +11,11 @@
 //!
 //! Unlike the Tauri module this never opens hub.db itself: settings go through
 //! [`db::settings_get`] / [`settings_set`] on a connection the caller owns, so
-//! read-only callers stay read-only. [`cache_dir`] is the only filesystem write
+//! read-only callers stay read-only. Settings *writes* go through the `writes`
+//! single door: [`settings_set_gated`] checks [`writes::WriteGate`], backs
+//! hub.db up once per session and sets a busy timeout; the ungated
+//! [`settings_set`] refuses with [`WRITE_GATE_MSG`]. [`cache_dir`] is the only
+//! filesystem write
 //! (creates `%APPDATA%/media-hub/subs/`), same as the source.
 
 use std::io::Read;
@@ -23,6 +27,31 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::db;
+use crate::writes::{self, WriteGate};
+
+/// Hard cap on the decoded size of a downloaded subtitle (16 MiB). A crafted
+/// gzip that expands past this is refused honestly instead of exhausting memory
+/// (decompression bomb, A3-06).
+pub const MAX_DECODED_SUBTITLE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Honest refusal returned by the ungated subtitle write door.
+pub const WRITE_GATE_MSG: &str =
+    "subtitle writes require the write gate (use settings_set_gated)";
+
+/// The single subtitle write door: refuse when the gate is closed, otherwise
+/// set a 5 s busy timeout and (for a file-backed connection) take the backup
+/// the `writes` module guarantees before the first mutation.
+fn gate_and_backup(conn: &Connection, gate: &WriteGate) -> Result<(), String> {
+    if !gate.is_allowed() {
+        return Err(WRITE_GATE_MSG.to_string());
+    }
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Some(p) = conn.path().filter(|p| !p.is_empty()) {
+        writes::backup_db(Path::new(p), writes::now_unix())
+            .map_err(|e| format!("subtitle backup: {e}"))?;
+    }
+    Ok(())
+}
 
 const OS_SEARCH: &str = "https://rest.opensubtitles.org/search";
 const SETTING_AUTO: &str = "subtitle_auto";
@@ -51,7 +80,24 @@ pub fn get_settings(conn: &Connection) -> SubtitleSettings {
 /// Persist auto + language. The language is validated against the strict
 /// `[A-Za-z0-9_-]{1,16}` allowlist and rejected otherwise (security #4 — never
 /// store a value that could traverse out of the cache dir). Blank → "en".
-pub fn settings_set(conn: &Connection, auto: bool, lang: &str) -> Result<SubtitleSettings, String> {
+///
+/// **Ungated — writes nothing.** Use [`settings_set_gated`].
+pub fn settings_set(_conn: &Connection, _auto: bool, _lang: &str) -> Result<SubtitleSettings, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`settings_set`] — the only door that may write the subtitle settings.
+pub fn settings_set_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    auto: bool,
+    lang: &str,
+) -> Result<SubtitleSettings, String> {
+    gate_and_backup(conn, gate)?;
+    settings_set_inner(conn, auto, lang)
+}
+
+fn settings_set_inner(conn: &Connection, auto: bool, lang: &str) -> Result<SubtitleSettings, String> {
     let lang = lang.trim().to_ascii_lowercase();
     let lang = if lang.is_empty() { "en".to_string() } else { lang };
     if !valid_lang(&lang) {
@@ -463,13 +509,29 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Pure: gunzip a payload when it carries the gzip magic (`1f 8b`), else pass
 /// the raw bytes through (defensive). Empty payloads are an error.
+///
+/// The decoded size is capped at [`MAX_DECODED_SUBTITLE_BYTES`] via a streaming
+/// read loop, so a crafted gzip (decompression bomb) is refused honestly
+/// instead of exhausting memory (A3-06).
 pub fn decode_subtitle_body(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut decoded: Vec<u8> = Vec::new();
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut gz = flate2::read::GzDecoder::new(bytes);
+        // Read one byte past the cap so an over-limit stream is detected.
+        let mut gz =
+            flate2::read::GzDecoder::new(bytes).take(MAX_DECODED_SUBTITLE_BYTES + 1);
         gz.read_to_end(&mut decoded)
             .map_err(|e| format!("gunzip subtitle: {e}"))?;
+        if decoded.len() as u64 > MAX_DECODED_SUBTITLE_BYTES {
+            return Err(format!(
+                "subtitle decompresses past the {MAX_DECODED_SUBTITLE_BYTES}-byte cap; refusing"
+            ));
+        }
     } else {
+        if bytes.len() as u64 > MAX_DECODED_SUBTITLE_BYTES {
+            return Err(format!(
+                "subtitle is larger than the {MAX_DECODED_SUBTITLE_BYTES}-byte cap; refusing"
+            ));
+        }
         decoded.extend_from_slice(bytes);
     }
     if decoded.is_empty() {
@@ -955,12 +1017,12 @@ mod tests {
             get_settings(&conn),
             SubtitleSettings { auto: true, lang: "en".to_string() }
         );
-        let s = settings_set(&conn, false, " FR ").unwrap();
+        let s = settings_set_gated(&conn, &WriteGate::Allowed, false, " FR ").unwrap();
         assert_eq!(s, SubtitleSettings { auto: false, lang: "fr".to_string() });
-        let s = settings_set(&conn, true, "  ").unwrap();
+        let s = settings_set_gated(&conn, &WriteGate::Allowed, true, "  ").unwrap();
         assert_eq!(s, SubtitleSettings { auto: true, lang: "en".to_string() });
         // Traversal rejected and nothing written.
-        let err = settings_set(&conn, false, "../../evil").unwrap_err();
+        let err = settings_set_gated(&conn, &WriteGate::Allowed, false, "../../evil").unwrap_err();
         assert!(err.contains("invalid language code"), "{err}");
         assert_eq!(
             get_settings(&conn),
@@ -977,5 +1039,46 @@ mod tests {
             get_settings(&conn),
             SubtitleSettings { auto: false, lang: "en".to_string() }
         );
+    }
+
+    /// A gzip bomb that expands past [`MAX_DECODED_SUBTITLE_BYTES`] is refused
+    /// honestly (A3-06), while a normal payload still decodes.
+    #[test]
+    fn decode_subtitle_body_refuses_a_decompression_bomb() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        // ~17 MiB of zeros: compresses tiny but expands past the 16 MiB cap.
+        let bomb = vec![0u8; (MAX_DECODED_SUBTITLE_BYTES as usize) + (1024 * 1024)];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&bomb).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(gz.len() < 64 * 1024, "bomb should compress small: {}", gz.len());
+        let err = decode_subtitle_body(&gz).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+        // A raw payload past the cap is refused too.
+        assert!(decode_subtitle_body(&bomb).unwrap_err().contains("cap"));
+        // A payload under the cap still decodes unchanged.
+        let ok = b"1\n00:00:00,000 --> 00:00:01,000\nhi\n";
+        assert_eq!(decode_subtitle_body(ok).unwrap(), ok);
+    }
+
+    /// The ungated subtitle write door refuses; the gated door backs the
+    /// file up before writing and refuses when the gate is closed.
+    #[test]
+    fn ungated_subtitle_writes_refuse_and_gated_door_backs_up() {
+        let conn = mem_db();
+        assert!(settings_set(&conn, true, "en")
+            .unwrap_err()
+            .contains("write gate"));
+        // Gate closed: the gated door refuses and writes nothing.
+        assert!(settings_set_gated(&conn, &WriteGate::Disabled, true, "en").is_err());
+        // Gate open on a file-backed db: one backup, then the write lands.
+        let dir = TempDir::new("subgate");
+        let path = dir.0.join("hub.db");
+        let file_conn = Connection::open(&path).unwrap();
+        settings_set_gated(&file_conn, &WriteGate::Allowed, false, "fr").unwrap();
+        assert_eq!(writes::list_backups(&path).len(), 1);
+        assert_eq!(get_settings(&file_conn).lang, "fr");
     }
 }

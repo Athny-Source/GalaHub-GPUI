@@ -189,16 +189,37 @@ impl ArtCache {
         e
     }
 
-    /// Decoded textures currently held (count).
+    /// Decoded textures currently held **and** their in-memory byte total. Both
+    /// come from the same LRU source so they can never disagree: the old
+    /// `held()` read `items.len()` while `held_bytes()` read the LRU, so a
+    /// texture present in `items` but not yet recorded in the LRU (still
+    /// `use_image`-pending) reported `"N held (0.0 MB)"` (A2-07).
     #[allow(dead_code)] // U8c: Settings cache stats line
-    pub fn held(&self) -> usize {
-        self.items.len()
+    pub fn texture_stats(&self) -> (usize, u64) {
+        (self.lru.len(), self.lru.total())
     }
 
-    /// Decoded bytes currently held per the LRU.
+    /// Decoded textures currently held (count) — derived from the LRU, the same
+    /// source as [`ArtCache::held_bytes`] (A2-07).
+    #[allow(dead_code)] // U8c: Settings cache stats line
+    pub fn held(&self) -> usize {
+        self.lru.len()
+    }
+
+    /// Decoded bytes currently held per the LRU (A2-07).
     #[allow(dead_code)] // U8c: Settings cache stats line
     pub fn held_bytes(&self) -> u64 {
         self.lru.total()
+    }
+}
+
+#[cfg(test)]
+impl ArtCache {
+    /// Test seam: record a decoded texture in the LRU — exactly what [`ArtCache`]
+    /// does as an `ImageCache` on a successful decode — without a GPUI
+    /// `Window`/`App` (which the private `items` map would otherwise require).
+    pub(crate) fn record_for_test(&mut self, key: &str, bytes: u64) {
+        let _ = self.lru.record(key.to_string(), bytes);
     }
 }
 
@@ -329,5 +350,26 @@ mod tests {
         assert_eq!(local_art_file(&dir, "D:/media/other.mkv"), None);
         assert_eq!(local_art_file(&dir, "https://example.com/x.mp4"), None, "urls never local art");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_and_held_bytes_share_one_source_and_never_desync() {
+        // A2-07: the old held() read items.len() while held_bytes() read the LRU,
+        // so a use_image-pending texture printed "N held (0.0 MB)". Both now read
+        // the same LRU, so they cannot disagree.
+        let mut cache = ArtCache::new(TEXTURE_BUDGET_BYTES);
+        assert_eq!(cache.texture_stats(), (0, 0), "nothing decoded = 0 held / 0 bytes");
+        cache.record_for_test("a", 1000);
+        cache.record_for_test("b", 2000);
+        assert_eq!(cache.held(), 2);
+        assert_eq!(cache.held_bytes(), 3000);
+        assert_eq!(
+            cache.texture_stats(),
+            (cache.held(), cache.held_bytes()),
+            "texture_stats, held and held_bytes agree by construction"
+        );
+        // A held count of N implies N LRU entries, so bytes are never a spurious 0.
+        assert_eq!(cache.held(), 2);
+        assert!(cache.held_bytes() > 0);
     }
 }

@@ -50,6 +50,29 @@ pub fn samples_label(samples: i64) -> String {
     format!("{samples} sample{}", if samples == 1 { "" } else { "s" })
 }
 
+/// A single lane's own measured speed as `"4.8 MiB/s (n samples)"`, or
+/// [`NO_MEASUREMENT`] when that exact lane has no `source_speed` row. Unlike
+/// [`speed_line`] (which reports the *fastest* lane for the source), this keeps
+/// the per-lane rows on the Movy/Cinejoy pages honest — every row shows its own
+/// value, never a repeated source-wide best. Matched case-insensitively on both
+/// `source` and `lane`; ties on duplicate rows keep the newest by sample count.
+pub fn lane_speed_line(samples: &[SpeedSample], source: &str, lane: &str) -> String {
+    let mut best: Option<&SpeedSample> = None;
+    for s in samples.iter().filter(|s| {
+        s.source.eq_ignore_ascii_case(source) && s.lane.eq_ignore_ascii_case(lane)
+    }) {
+        best = match best {
+            None => Some(s),
+            Some(b) if s.samples > b.samples => Some(s),
+            other => other,
+        };
+    }
+    match best {
+        Some(s) => format!("{} ({})", speed_value(s.ewma_mib_s), samples_label(s.samples)),
+        None => NO_MEASUREMENT.to_string(),
+    }
+}
+
 /// The fastest measured lane for `source` as `"4.8 MiB/s (n samples)"`, or
 /// [`NO_MEASUREMENT`] when the source has no `source_speed` row. Ties are broken
 /// by lane name so the label is deterministic. Case-insensitive on `source`.
@@ -95,12 +118,21 @@ pub fn stremio_status(configured: usize, enabled: usize) -> String {
 }
 
 /// IPTV card status. `None` = the `iptv_sources` read failed (tables absent /
-/// hub.db unreadable) -> honest "not connected".
-pub fn iptv_status(sources: Option<usize>) -> String {
+/// hub.db unreadable) -> honest "not connected". `channels` is the summed
+/// `iptv_sources.channel_count` so the card reads as a real count
+/// (`"1 source · 1519 ch"`), never a bare number with no unit.
+pub fn iptv_status(sources: Option<usize>, channels: i64) -> String {
     match sources {
         None => "not connected".to_string(),
         Some(0) => "no list loaded".to_string(),
-        Some(n) => format!("{n} source{}", if n == 1 { "" } else { "s" }),
+        Some(n) => {
+            let word = if n == 1 { "source" } else { "sources" };
+            if channels > 0 {
+                format!("{n} {word} · {channels} ch")
+            } else {
+                format!("{n} {word}")
+            }
+        }
     }
 }
 
@@ -128,9 +160,13 @@ pub fn nepu_status(domain: &str) -> String {
     format!("fallback resolver · base {domain} · {NOT_PROBED}")
 }
 
-/// Movy card status from the lane-count const.
+/// Movy card status from the lane-count const. The wry resolver host now
+/// exists (the shell builds three hidden WebView2 hosts), so the stale
+/// "needs the wry resolver host (W2-D)" clause is gone — what is true is that
+/// Movy resolves through that hidden host and the resolve itself is
+/// live-unverified.
 pub fn movy_status(lane_count: usize) -> String {
-    format!("{lane_count} lanes · needs the wry resolver host (W2-D)")
+    format!("{lane_count} lanes · resolves via the hidden WebView2 host (live-unverified)")
 }
 
 /// Cinejoy card status: how many lanes actually have a measurement. The lane
@@ -244,14 +280,12 @@ pub fn source_tag(page: &str) -> Option<&'static str> {
     SourcePage::from_page(page).map(SourcePage::tag)
 }
 
-/// Honest note for the IPTV "+ Add list" buttons. `iptv_load_url` /
-/// `iptv_load_file` INSERT into hub.db (`iptv_sources` / `iptv_channels`) with
-/// NO WriteGate and no backup step, and this shell holds hub.db read-only, so
-/// the buttons are disabled rather than silently writing the owner's db.
-pub const IPTV_ADD_DISABLED: &str =
-    "Adding an IPTV list is not enabled in this build: galahub_core::iptv::iptv_load_url / \
-     iptv_load_file INSERT into hub.db (iptv_sources / iptv_channels) with no WriteGate or \
-     backup, and this shell holds hub.db read-only. Nothing was written.";
+/// Honest note shown when an IPTV "+ Add list" click is refused because the
+/// write gate is closed. Adds are allowed only with `GALAHUB_ALLOW_WRITES=1`
+/// (the core `iptv_load_*_gated` doors take a `WriteGate` and back up hub.db
+/// before writing — see `crates/core/src/iptv.rs`).
+pub const IPTV_ADD_READONLY_NOTE: &str =
+    "IPTV list: adding needs GALAHUB_ALLOW_WRITES=1 and a restart — this build holds hub.db read-only. Nothing was written.";
 
 /// Whether a media URL is directly playable (used to decide play vs. honest
 /// "needs the wry resolver host" note). A direct http(s) media URL plays as-is;
@@ -340,10 +374,18 @@ mod tests {
 
     #[test]
     fn iptv_status_covers_read_error_empty_and_counts() {
-        assert_eq!(iptv_status(None), "not connected");
-        assert_eq!(iptv_status(Some(0)), "no list loaded");
-        assert_eq!(iptv_status(Some(1)), "1 source");
-        assert_eq!(iptv_status(Some(4)), "4 sources");
+        assert_eq!(iptv_status(None, 0), "not connected");
+        assert_eq!(iptv_status(Some(0), 0), "no list loaded");
+        assert_eq!(iptv_status(Some(1), 0), "1 source");
+        assert_eq!(iptv_status(Some(4), 0), "4 sources");
+    }
+
+    #[test]
+    fn iptv_status_includes_the_channel_total_when_known() {
+        assert_eq!(iptv_status(Some(1), 1519), "1 source · 1519 ch");
+        assert_eq!(iptv_status(Some(2), 40), "2 sources · 40 ch");
+        // A read with no channel count stays a bare count, never "0 ch".
+        assert_eq!(iptv_status(Some(1), 0), "1 source");
     }
 
     #[test]
@@ -369,7 +411,7 @@ mod tests {
         let n = nepu_status("https://nepu.us");
         assert!(n.contains("https://nepu.us"), "{n}");
         assert!(n.contains(NOT_PROBED), "{n}");
-        assert_eq!(movy_status(19), "19 lanes · needs the wry resolver host (W2-D)");
+        assert_eq!(movy_status(19), "19 lanes · resolves via the hidden WebView2 host (live-unverified)");
         assert!(cinejoy_status(0).contains("not loaded"));
         assert_eq!(cinejoy_status(1), "1 measured lane");
         assert_eq!(cinejoy_status(5), "5 measured lanes");
@@ -428,9 +470,32 @@ mod tests {
     fn status_constants_are_honest() {
         assert!(NO_MEASUREMENT.contains("no measurement"));
         assert!(NOT_PROBED.contains("not probed"));
-        assert!(IPTV_ADD_DISABLED.contains("not enabled in this build"));
-        assert!(IPTV_ADD_DISABLED.contains("read-only"));
+        assert!(IPTV_ADD_READONLY_NOTE.contains("GALAHUB_ALLOW_WRITES=1"));
+        assert!(IPTV_ADD_READONLY_NOTE.contains("Nothing was written"));
         assert_eq!(SOURCES_PAGE, "sources");
+    }
+
+    #[test]
+    fn lane_speed_line_reports_each_lane_own_value() {
+        let rows = vec![
+            s("movy", "miami", 4.7, 3),
+            s("movy", "seoul", 2.1, 5),
+        ];
+        // Each lane keeps its own number — no source-wide fastest bleed.
+        assert_eq!(lane_speed_line(&rows, "movy", "miami"), "4.7 MiB/s (3 samples)");
+        assert_eq!(lane_speed_line(&rows, "movy", "seoul"), "2.1 MiB/s (5 samples)");
+        // A lane with no row is an honest "no measurement yet".
+        assert_eq!(lane_speed_line(&rows, "movy", "tokyo"), NO_MEASUREMENT);
+        assert_eq!(lane_speed_line(&rows, "cinejoy", "miami"), NO_MEASUREMENT);
+    }
+
+    #[test]
+    fn lane_speed_line_is_case_insensitive_and_prefers_more_samples() {
+        let rows = vec![
+            s("Movy", "Miami", 1.0, 2),
+            s("movy", "miami", 9.9, 40),
+        ];
+        assert_eq!(lane_speed_line(&rows, "movy", "miami"), "9.9 MiB/s (40 samples)");
     }
 
     #[test]

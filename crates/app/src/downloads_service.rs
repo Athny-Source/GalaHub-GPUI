@@ -280,22 +280,43 @@ impl DownloadsService {
         self.queue.paused_all()
     }
 
-    /// The exact yt-dlp argv this service would build for a job (fragment
-    /// concurrency + SponsorBlock flags + post-processing), for transparency /
-    /// tests. Per-job args (referer/UA/input) are appended by the runner.
+    /// The exact yt-dlp argv this service would build for a job **right now**,
+    /// including the per-job fragment budget computed for the queue's current
+    /// in-flight count — so it matches what a job enqueued at this moment would
+    /// actually run (A2-06). Uses the same [`job_argv`] builder as
+    /// [`Self::preview_args_for`] (single source of truth). Per-job args that
+    /// depend on a specific job (referer/user-agent/input) are not shown here;
+    /// see [`Self::preview_args_for`].
     pub fn preview_args(&self, quality: Option<&str>) -> Result<Vec<String>, String> {
-        let q = downloads::normalize_quality(quality)?;
-        let (selector, audio_only) = downloads::format_selector(&q);
-        let dir = self.config.downloads_dir.to_string_lossy().replace('\\', "/");
-        let template = format!("{dir}/%(title).180s.%(ext)s");
-        let mut args = downloads::build_download_args(
-            audio_only,
-            &selector,
+        self.preview_args_for(quality, None, None)
+    }
+
+    /// The exact per-attempt argv for a job with a known referer/input, matching
+    /// the runner's assembly (`downloads_runner`): core `build_download_args`
+    /// (format selector + `--concurrent-fragments N` + output template + completion
+    /// markers), then SponsorBlock extra args, then the per-job `--referer` /
+    /// `--user-agent`, then `--`, then the positional input.
+    ///
+    /// The fragment count uses [`downloads::fragments_for_job`] with the queue's
+    /// current in-flight count, so the preview reflects the runner's per-job
+    /// fragment reduction rather than the raw configured value (A2-06). `quality`
+    /// is validated (an unknown token is an honest error, never a silent
+    /// downgrade).
+    pub fn preview_args_for(
+        &self,
+        quality: Option<&str>,
+        referer: Option<&str>,
+        input: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        job_argv(
+            quality,
             self.config.configured_fragments,
-            &template,
-        );
-        args.extend(self.config.sponsorblock.iter().cloned());
-        Ok(args)
+            self.queue.in_flight(),
+            &self.config.sponsorblock,
+            &self.config.downloads_dir,
+            referer,
+            input,
+        )
     }
 
     /// Stop the manager thread (no-op for an [`Self::inert`] service) and wait
@@ -305,6 +326,56 @@ impl DownloadsService {
             m.stop();
         }
     }
+}
+
+/// Build the exact per-attempt yt-dlp argv for one job, mirroring the runner's
+/// assembly in `downloads_runner::DownloadQueue::run_job_ctx` (single source of
+/// truth, so the Settings "exact argv" preview cannot drift from what actually
+/// runs — A2-06):
+///
+/// 1. the core [`downloads::build_download_args`] (format selector,
+///    `--concurrent-fragments`, output template, completion markers),
+/// 2. the SponsorBlock extra args,
+/// 3. the per-job `--referer` / `--user-agent` (only when `referer` is given),
+/// 4. `--`, then the positional input (only when `input` is given).
+///
+/// `configured_fragments` + `in_flight` are passed through
+/// [`downloads::fragments_for_job`] so the `--concurrent-fragments` value is the
+/// per-job budget the runner would compute, not the raw configured number.
+/// Free + pure so the per-job reduction is unit-testable without a live queue.
+pub fn job_argv(
+    quality: Option<&str>,
+    configured_fragments: u32,
+    in_flight: usize,
+    sponsorblock: &[String],
+    downloads_dir: &Path,
+    referer: Option<&str>,
+    input: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let q = downloads::normalize_quality(quality)?;
+    let (selector, audio_only) = downloads::format_selector(&q);
+    let frags = downloads::fragments_for_job(configured_fragments, in_flight);
+    let dir = downloads_dir.to_string_lossy().replace('\\', "/");
+    let template = format!("{dir}/%(title).180s.%(ext)s");
+    // Mirror the runner: `--enable-file-urls` only for genuinely local inputs.
+    let mut args = match input {
+        Some(i) => {
+            downloads::build_download_args_for_input(i, audio_only, &selector, frags, &template)
+        }
+        None => downloads::build_download_args(audio_only, &selector, frags, &template),
+    };
+    args.extend(sponsorblock.iter().cloned());
+    if let Some(r) = referer {
+        args.push("--referer".into());
+        args.push(r.to_string());
+        args.push("--user-agent".into());
+        args.push(galahub_core::downloads_runner::BROWSER_UA.to_string());
+    }
+    if let Some(input) = input {
+        args.push("--".into());
+        args.push(input.to_string());
+    }
+    Ok(args)
 }
 
 fn build_manager_config(config: &ServiceConfig) -> ManagerConfig {
@@ -531,6 +602,46 @@ mod tests {
 
         // Unknown quality is an honest error, not a silent downgrade.
         assert!(svc.preview_args(Some("8k")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn frag_value(args: &[String]) -> u32 {
+        let i = args
+            .iter()
+            .position(|a| a == "--concurrent-fragments")
+            .expect("--concurrent-fragments present");
+        args[i + 1].parse().expect("frag count is numeric")
+    }
+
+    #[test]
+    fn preview_args_reflects_per_job_fragment_reduction() {
+        let dir = tmp("preview_frags");
+        let svc = DownloadsService::inert(cfg(&dir)); // configured_fragments = 8
+        // Idle queue: a lone job keeps the full configured budget.
+        let args = svc.preview_args(None).unwrap();
+        assert_eq!(frag_value(&args), 8);
+        // With another job in flight the same builder reduces the budget — proved
+        // directly through the shared `job_argv` the service now uses (A2-06).
+        let reduced = job_argv(None, 8, 1, &[], &dir.join("downloads"), None, None).unwrap();
+        assert_eq!(frag_value(&reduced), downloads::fragments_for_job(8, 1));
+        assert!(frag_value(&reduced) < 8, "in-flight jobs reduce the per-job frags");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_args_for_appends_the_runner_job_tail() {
+        let dir = tmp("preview_tail");
+        let svc = DownloadsService::inert(cfg(&dir));
+        let args = svc
+            .preview_args_for(Some("720p"), Some("https://nepu.us/"), Some("https://cdn/x.m3u8"))
+            .unwrap();
+        let r = args.iter().position(|a| a == "--referer").expect("--referer present");
+        assert_eq!(args[r + 1], "https://nepu.us/");
+        assert_eq!(args[r + 2], "--user-agent");
+        assert_eq!(args[r + 3], galahub_core::downloads_runner::BROWSER_UA);
+        let d = args.iter().position(|a| a == "--").expect("-- terminator present");
+        assert_eq!(args[d + 1], "https://cdn/x.m3u8");
+        assert_eq!(d + 1, args.len() - 1, "-- then input is the tail");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

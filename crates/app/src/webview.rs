@@ -360,6 +360,24 @@ mod platform {
                     .map_err(|e| format!("clear_all_browsing_data failed: {e:?}"))
             })
         }
+
+        /// The child HWND hosting this WebView2 (wry's `WebViewExtWindows::hwnd`),
+        /// or `0` when the view has been torn down / is not hosted.
+        ///
+        /// Used by the resolver message pump (A2-02) to restrict
+        /// `PeekMessageW` to *this* webview's window tree instead of draining the
+        /// whole thread queue (which steals GPUI's own input/paint messages). The
+        /// returned HWND is wry's controller/child window; callers that need the
+        /// full tree enumerate its descendants via `EnumChildWindows`.
+        pub fn child_hwnd(&self) -> isize {
+            match self.view.borrow().as_ref() {
+                Some(view) => {
+                    use wry::WebViewExtWindows as _;
+                    view.hwnd().0 as isize
+                }
+                None => 0,
+            }
+        }
     }
 
     impl Drop for WebviewHost {
@@ -428,6 +446,9 @@ mod platform {
         }
         pub fn clear_browsing_data(&self) -> Result<(), String> {
             Err(NOT_WINDOWS.to_string())
+        }
+        pub fn child_hwnd(&self) -> isize {
+            0
         }
     }
 }

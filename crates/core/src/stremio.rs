@@ -26,6 +26,13 @@
 //!   stay read-only (the `subtitles` convention). The reference's private,
 //!   file-backed `get_setting` / `set_setting` become the plain
 //!   `settings_get(conn, key)` / `settings_set(conn, key, value)` forms.
+//! * **Write gate:** writes go through the `writes` single door. The gated
+//!   doors are [`settings_set_gated`], [`addons_set_gated`],
+//!   [`addons_disabled_set_gated`] and [`addon_set_enabled_gated`]; each checks
+//!   [`writes::WriteGate`], backs hub.db up once per session and sets a busy
+//!   timeout. The ungated names refuse with [`WRITE_GATE_MSG`]. Reads
+//!   ([`settings_get`], [`configured_urls`], [`enabled_urls`], [`streams`], …)
+//!   are unchanged.
 //! * HTTP is blocking reqwest with a shared process-wide client and a per-addon
 //!   request timeout ([`ADDON_TIMEOUT_SECS`]).
 //!
@@ -55,6 +62,7 @@
 //!   explicit [`NOTE_NO_STREAMS`] note — no fabricated entries.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -62,6 +70,27 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::db;
+use crate::writes::{self, WriteGate};
+
+/// Honest refusal returned by the ungated Stremio write doors.
+pub const WRITE_GATE_MSG: &str =
+    "stremio writes require the write gate (use settings_set_gated / \
+     addons_set_gated / addons_disabled_set_gated / addon_set_enabled_gated)";
+
+/// The single Stremio write door: refuse when the gate is closed, otherwise set
+/// a 5 s busy timeout and (for a file-backed connection) take the backup the
+/// `writes` module guarantees before the first mutation.
+fn gate_and_backup(conn: &Connection, gate: &WriteGate) -> Result<(), String> {
+    if !gate.is_allowed() {
+        return Err(WRITE_GATE_MSG.to_string());
+    }
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Some(p) = conn.path().filter(|p| !p.is_empty()) {
+        writes::backup_db(Path::new(p), writes::now_unix())
+            .map_err(|e| format!("stremio backup: {e}"))?;
+    }
+    Ok(())
+}
 
 /// hub.db `settings` key holding a JSON array of addon base URLs.
 pub const SETTING_ADDONS: &str = "stremio_addons";
@@ -409,7 +438,28 @@ pub fn settings_get(conn: &Connection, key: &str) -> Result<Option<String>, Stri
 
 /// Upsert one `settings` row (creates the table if absent). Plain
 /// `(conn, key, value)` form of the reference's private `set_setting`.
-pub fn settings_set(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+///
+/// **Ungated — writes nothing.** Use [`settings_set_gated`].
+pub fn settings_set(_conn: &Connection, _key: &str, _value: &str) -> Result<(), String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`settings_set`] — the only public door that may write a `settings`
+/// row directly. Checks the write gate, backs hub.db up once per session and
+/// sets a busy timeout before writing.
+pub fn settings_set_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    gate_and_backup(conn, gate)?;
+    settings_set_inner(conn, key, value)
+}
+
+/// The raw settings upsert shared by the gated doors (never call directly from
+/// outside a gate-checked path).
+fn settings_set_inner(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )
@@ -764,10 +814,26 @@ pub fn addons_get(conn: &Connection) -> Vec<StremioAddon> {
 /// manifests. Invalid URLs are dropped (never stored); an empty list disables
 /// the feature (inert by default). The disabled list is pruned to only URLs
 /// still present, so removing an addon also clears its disabled entry.
-pub fn addons_set(conn: &Connection, urls: Vec<String>) -> Result<Vec<StremioAddon>, String> {
+///
+/// **Ungated — writes nothing.** Use [`addons_set_gated`].
+pub fn addons_set(_conn: &Connection, _urls: Vec<String>) -> Result<Vec<StremioAddon>, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`addons_set`] — the only door that may rewrite the addon settings.
+pub fn addons_set_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    urls: Vec<String>,
+) -> Result<Vec<StremioAddon>, String> {
+    gate_and_backup(conn, gate)?;
+    addons_set_inner(conn, urls)
+}
+
+fn addons_set_inner(conn: &Connection, urls: Vec<String>) -> Result<Vec<StremioAddon>, String> {
     let clean = parse_addon_list(&serde_json::to_string(&urls).unwrap_or_else(|_| "[]".into()));
     let stored = serde_json::to_string(&clean).map_err(|e| format!("serialize addons: {e}"))?;
-    settings_set(conn, SETTING_ADDONS, &stored)?;
+    settings_set_inner(conn, SETTING_ADDONS, &stored)?;
 
     // Prune the disabled list to only configured URLs.
     let mut disabled = disabled_urls(conn);
@@ -777,7 +843,7 @@ pub fn addons_set(conn: &Connection, urls: Vec<String>) -> Result<Vec<StremioAdd
             .any(|c| normalize_base(c) == normalize_base(d))
     });
     let dstore = serde_json::to_string(&disabled).map_err(|e| format!("serialize disabled: {e}"))?;
-    settings_set(conn, SETTING_DISABLED, &dstore)?;
+    settings_set_inner(conn, SETTING_DISABLED, &dstore)?;
 
     Ok(addon_views(clean, &disabled))
 }
@@ -794,7 +860,23 @@ pub fn addons_disabled_get(conn: &Connection) -> Vec<String> {
 /// Replaces the disabled list with the (filtered, de-duplicated) subset of
 /// `urls` that are actually configured. URLs not in `stremio_addons` are
 /// dropped; an empty list re-enables everything.
-pub fn addons_disabled_set(
+///
+/// **Ungated — writes nothing.** Use [`addons_disabled_set_gated`].
+pub fn addons_disabled_set(_conn: &Connection, _urls: Vec<String>) -> Result<Vec<String>, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`addons_disabled_set`].
+pub fn addons_disabled_set_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    urls: Vec<String>,
+) -> Result<Vec<String>, String> {
+    gate_and_backup(conn, gate)?;
+    addons_disabled_set_inner(conn, urls)
+}
+
+fn addons_disabled_set_inner(
     conn: &Connection,
     urls: Vec<String>,
 ) -> Result<Vec<String>, String> {
@@ -806,7 +888,7 @@ pub fn addons_disabled_set(
             .any(|c| normalize_base(c) == normalize_base(d))
     });
     let stored = serde_json::to_string(&clean).map_err(|e| format!("serialize disabled: {e}"))?;
-    settings_set(conn, SETTING_DISABLED, &stored)?;
+    settings_set_inner(conn, SETTING_DISABLED, &stored)?;
     Ok(clean)
 }
 
@@ -815,7 +897,28 @@ pub fn addons_disabled_set(
 /// Toggles ONE configured addon's enabled state and returns the updated addon
 /// list (each carrying its `enabled` flag). Enabling removes the URL from the
 /// disabled list; disabling adds it. A URL that is not configured is ignored.
+///
+/// **Ungated — writes nothing.** Use [`addon_set_enabled_gated`].
 pub fn addon_set_enabled(
+    _conn: &Connection,
+    _url: &str,
+    _enabled: bool,
+) -> Result<Vec<StremioAddon>, String> {
+    Err(WRITE_GATE_MSG.to_string())
+}
+
+/// Gated [`addon_set_enabled`].
+pub fn addon_set_enabled_gated(
+    conn: &Connection,
+    gate: &WriteGate,
+    url: &str,
+    enabled: bool,
+) -> Result<Vec<StremioAddon>, String> {
+    gate_and_backup(conn, gate)?;
+    addon_set_enabled_inner(conn, url, enabled)
+}
+
+fn addon_set_enabled_inner(
     conn: &Connection,
     url: &str,
     enabled: bool,
@@ -832,7 +935,7 @@ pub fn addon_set_enabled(
         disabled.push(base);
     }
     let stored = serde_json::to_string(&disabled).map_err(|e| format!("serialize disabled: {e}"))?;
-    settings_set(conn, SETTING_DISABLED, &stored)?;
+    settings_set_inner(conn, SETTING_DISABLED, &stored)?;
     Ok(addon_views(configured, &disabled))
 }
 
@@ -1173,9 +1276,9 @@ mod tests {
         // A fresh DB has no `settings` table yet -> settings_get is an honest Err.
         assert!(settings_get(&conn, SETTING_ADDONS).is_err());
         // settings_set creates the table; an absent key then reads as Ok(None).
-        settings_set(&conn, "seed", "1").unwrap();
+        settings_set_gated(&conn, &WriteGate::Allowed, "seed", "1").unwrap();
         assert_eq!(settings_get(&conn, SETTING_ADDONS).unwrap(), None);
-        settings_set(&conn, SETTING_ADDONS, "[\"https://a.test\"]").unwrap();
+        settings_set_gated(&conn, &WriteGate::Allowed, SETTING_ADDONS, "[\"https://a.test\"]").unwrap();
         assert_eq!(
             settings_get(&conn, SETTING_ADDONS).unwrap().as_deref(),
             Some("[\"https://a.test\"]")
@@ -1185,13 +1288,14 @@ mod tests {
     #[test]
     fn configured_disabled_enabled_urls_from_db() {
         let conn = mem();
-        settings_set(
+        settings_set_gated(
             &conn,
+            &WriteGate::Allowed,
             SETTING_ADDONS,
             "[\"https://a.test/\",\"https://b.test\"]",
         )
         .unwrap();
-        settings_set(&conn, SETTING_DISABLED, "[\"https://b.test\"]").unwrap();
+        settings_set_gated(&conn, &WriteGate::Allowed, SETTING_DISABLED, "[\"https://b.test\"]").unwrap();
         assert_eq!(
             configured_urls(&conn),
             vec!["https://a.test", "https://b.test"]
@@ -1204,7 +1308,7 @@ mod tests {
     fn defaults_when_keys_absent() {
         let conn = mem();
         // Create the table via a write, then confirm the defaults.
-        settings_set(&conn, "unrelated", "x").unwrap();
+        settings_set_gated(&conn, &WriteGate::Allowed, "unrelated", "x").unwrap();
         assert!(configured_urls(&conn).is_empty());
         assert!(disabled_urls(&conn).is_empty());
         assert!(enabled_urls(&conn).is_empty());
@@ -1214,9 +1318,10 @@ mod tests {
     fn addons_set_dedupes_drops_invalid_and_prunes_disabled() {
         let conn = mem();
         // Pre-seed a disabled entry that will not survive (invalid/absent).
-        settings_set(&conn, SETTING_DISABLED, "[\"https://gone.test\"]").unwrap();
-        let _ = addons_set(
+        settings_set_gated(&conn, &WriteGate::Allowed, SETTING_DISABLED, "[\"https://gone.test\"]").unwrap();
+        let _ = addons_set_gated(
             &conn,
+            &WriteGate::Allowed,
             vec![
                 "https://a.test/".to_string(),
                 "https://a.test".to_string(),
@@ -1235,9 +1340,10 @@ mod tests {
     #[test]
     fn addons_disabled_set_keeps_only_configured() {
         let conn = mem();
-        addons_set(&conn, vec!["https://a.test".to_string()]).unwrap();
-        let kept = addons_disabled_set(
+        addons_set_gated(&conn, &WriteGate::Allowed, vec!["https://a.test".to_string()]).unwrap();
+        let kept = addons_disabled_set_gated(
             &conn,
+            &WriteGate::Allowed,
             vec!["https://a.test".to_string(), "https://notconfigured.test".to_string()],
         )
         .unwrap();
@@ -1248,15 +1354,15 @@ mod tests {
     #[test]
     fn addon_set_enabled_toggles_and_ignores_unconfigured() {
         let conn = mem();
-        addons_set(&conn, vec!["https://a.test".to_string()]).unwrap();
+        addons_set_gated(&conn, &WriteGate::Allowed, vec!["https://a.test".to_string()]).unwrap();
         // disable
-        let _ = addon_set_enabled(&conn, "https://a.test", false).unwrap();
+        let _ = addon_set_enabled_gated(&conn, &WriteGate::Allowed, "https://a.test", false).unwrap();
         assert_eq!(disabled_urls(&conn), vec!["https://a.test"]);
         // re-enable
-        let _ = addon_set_enabled(&conn, "https://a.test", true).unwrap();
+        let _ = addon_set_enabled_gated(&conn, &WriteGate::Allowed, "https://a.test", true).unwrap();
         assert!(disabled_urls(&conn).is_empty());
         // unknown URL is a no-op (never added to the disabled list)
-        let _ = addon_set_enabled(&conn, "https://nope.test", false).unwrap();
+        let _ = addon_set_enabled_gated(&conn, &WriteGate::Allowed, "https://nope.test", false).unwrap();
         assert!(disabled_urls(&conn).is_empty());
     }
 

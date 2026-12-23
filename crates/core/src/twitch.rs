@@ -33,9 +33,9 @@
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -373,16 +373,31 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("init twitch_favorites: {e}"))
 }
 
+/// The `hub.db` lock wait for the twitch write connection. hub.db is shared
+/// with the app's main connection, so a concurrent writer must be waited out
+/// rather than surfaced immediately as SQLITE_BUSY (finding A3-04).
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Open the shared `hub.db` read-write, ensuring the table exists. Each caller
 /// gets its own short-lived connection (SQLite WAL handles concurrent access
 /// with the app's main connection).
 pub fn open_db() -> Result<Connection, String> {
     let path = db_path()?;
+    open_db_at(&path)
+}
+
+/// Open a specific hub.db path read-write: WAL journal + a [`BUSY_TIMEOUT`] so a
+/// concurrent writer is waited out, then ensure the schema. [`open_db`] calls
+/// this with the default path; tests pass a temp path so the real hub.db is
+/// never touched.
+fn open_db_at(path: &Path) -> Result<Connection, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create media-hub dir: {e}"))?;
     }
-    let conn = Connection::open(&path).map_err(|e| format!("open hub.db: {e}"))?;
+    let conn = Connection::open(path).map_err(|e| format!("open hub.db: {e}"))?;
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| format!("set busy_timeout: {e}"))?;
     ensure_schema(&conn)?;
     Ok(conn)
 }
@@ -913,6 +928,24 @@ mod tests {
         let c = mem_db();
         assert!(twitch_add_favorite(&c, "   ").is_err());
         assert!(twitch_remove_favorite(&c, "https://www.twitch.tv/videos/1").is_err());
+    }
+
+    #[test]
+    fn open_db_at_sets_busy_timeout_and_schema(/* A3-04 */) {
+        let dir = std::env::temp_dir()
+            .join(format!("galahub_twitch_busy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let conn = open_db_at(&path).unwrap();
+        let ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, BUSY_TIMEOUT.as_millis() as i64);
+        assert_eq!(ms, 5000);
+        // The favourites schema was created by open.
+        twitch_list_favorites(&conn).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::downloads::{
-    build_download_args, check_disk_space, cleanup_temp_manifest, format_selector,
+    build_download_args_for_input, check_disk_space, cleanup_temp_manifest,
+    format_selector,
     fragments_for_job, last_error_line, label_from_url, looks_rate_limited, materialize_data_url,
     normalize_quality, parse_progress, validate_ytdlp_input, verify_duration, MH_DURATION_MARK,
     MH_FILEPATH_MARK, MIN_FREE_BYTES,
@@ -801,7 +802,10 @@ impl DownloadQueue {
                 return;
             }
 
-            let mut args = build_download_args(audio_only, &selector, frags, &out_template);
+            // --enable-file-urls is granted only when `input` is genuinely local
+            // (a NEPU manifest path / file:// URL) — see downloads::input_needs_file_urls.
+            let mut args =
+                build_download_args_for_input(&input, audio_only, &selector, frags, &out_template);
             args.extend(ctx.extra_args.iter().cloned());
             if let Some(r) = referer.as_deref() {
                 args.push("--referer".into());

@@ -33,9 +33,15 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::adblock::ad_url_marker;
+use crate::writes::{self, WriteGate};
+
+/// Honest refusal returned by the ungated NEPU settings-store door.
+pub const WRITE_GATE_MSG: &str =
+    "nepu settings writes require the write gate (use SqliteSettingsStore::open_gated)";
 
 /// A realistic desktop Chrome UA — matches the WebView2 fingerprint and is the
 /// `User-Agent` we send to the CDN via mpv/yt-dlp.
@@ -1374,31 +1380,62 @@ impl SettingsStore for MemoryStore {
 }
 
 /// A hub.db `settings`-table-backed store (`key TEXT PRIMARY KEY, value TEXT`).
+///
+/// Writes go through the `writes` single door: [`SqliteSettingsStore::open_gated`]
+/// checks [`writes::WriteGate`], takes the once-per-session `hub.db.bak-<ts>`
+/// backup and sets a busy timeout before the schema/rows are written. The
+/// in-memory and caller-supplied-connection constructors touch no hub.db file,
+/// so they carry no gate. The ungated `open` refuses.
 pub struct SqliteSettingsStore {
     conn: Connection,
+    gate: WriteGate,
+    db: Option<PathBuf>,
+    backed_up: bool,
 }
 
 impl SqliteSettingsStore {
     /// Open a hub.db and ensure the `settings` schema exists.
-    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+    ///
+    /// **Ungated — writes nothing.** Creating the schema is a write, so this
+    /// refuses; use [`SqliteSettingsStore::open_gated`].
+    pub fn open(_path: &std::path::Path) -> Result<Self, String> {
+        Err(WRITE_GATE_MSG.to_string())
+    }
+
+    /// Gated constructor: check the write gate, open hub.db, set a 5 s busy
+    /// timeout, take the once-per-session backup, then create the schema.
+    pub fn open_gated(path: &std::path::Path, gate: &WriteGate) -> Result<Self, String> {
+        if !gate.is_allowed() {
+            return Err(WRITE_GATE_MSG.to_string());
+        }
         let conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let _ = conn.busy_timeout(Duration::from_secs(5));
-        Self::from_connection(conn)
+        writes::backup_db(path, writes::now_unix())
+            .map_err(|e| format!("nepu backup: {e}"))?;
+        Self::from_connection_gated(conn, Some(path.to_path_buf()))
     }
 
-    /// An in-memory store (tests).
+    /// An in-memory store (tests). No hub.db file is touched, so no gate or
+    /// backup applies.
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("open memory db: {e}"))?;
-        Self::from_connection(conn)
+        Self::from_connection_gated(conn, None)
     }
 
-    /// Wrap an existing connection, ensuring the `settings` schema.
+    /// Wrap an existing connection the caller already obtained through the gate
+    /// (e.g. a gated write session). Ensures the `settings` schema; the backing
+    /// file, when there is one, is recorded so a later write can back it up.
     pub fn from_connection(conn: Connection) -> Result<Self, String> {
+        let db = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        Self::from_connection_gated(conn, db)
+    }
+
+    fn from_connection_gated(conn: Connection, db: Option<PathBuf>) -> Result<Self, String> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .map_err(|e| format!("init nepu settings schema: {e}"))?;
-        Ok(Self { conn })
+        Ok(Self { conn, gate: WriteGate::Allowed, db, backed_up: true })
     }
 }
 
@@ -1414,6 +1451,16 @@ impl SettingsStore for SqliteSettingsStore {
             .map_err(|e| format!("get_setting {key}: {e}"))
     }
     fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if !self.gate.is_allowed() {
+            return Err(WRITE_GATE_MSG.to_string());
+        }
+        if !self.backed_up {
+            if let Some(db) = &self.db {
+                writes::backup_db(db, writes::now_unix())
+                    .map_err(|e| format!("nepu backup: {e}"))?;
+            }
+            self.backed_up = true;
+        }
         self.conn
             .execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -2351,5 +2398,37 @@ mod tests {
         for d in KNOWN_DOMAINS {
             let _ = probe_http(d);
         }
+    }
+
+    /// The ungated store constructor refuses; the gated one refuses a closed
+    /// gate and, with the gate open, backs hub.db up before the first write.
+    #[test]
+    fn sqlite_settings_store_gate_and_backup() {
+        assert!(SqliteSettingsStore::open(std::path::Path::new("hub.db"))
+            .err()
+            .unwrap()
+            .contains("write gate"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "gh_nepu_store_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.db");
+        Connection::open(&db).unwrap(); // create the file so a backup has data
+
+        assert!(SqliteSettingsStore::open_gated(&db, &WriteGate::Disabled).is_err());
+        assert!(writes::list_backups(&db).is_empty());
+
+        let mut store = SqliteSettingsStore::open_gated(&db, &WriteGate::Allowed).unwrap();
+        store.set("nepu_domain_override", "vr-m.net").unwrap();
+        assert_eq!(
+            store.get("nepu_domain_override").unwrap().as_deref(),
+            Some("vr-m.net")
+        );
+        assert_eq!(writes::list_backups(&db).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

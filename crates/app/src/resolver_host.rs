@@ -110,17 +110,27 @@ pub struct IpcInbox {
     queue: Rc<RefCell<VecDeque<String>>>,
 }
 
+/// Hard cap on queued page→host messages. Beyond this the **oldest** entries are
+/// dropped, so a chatty page — or a flood of `window.ipc` chatter that is never
+/// consumed — cannot grow the queue without bound over a long session (A2-05).
+pub const IPC_INBOX_CAP: usize = 256;
+
 impl IpcInbox {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// The page->host message handler to pass as `WebviewOpts::ipc`
-    /// (`Box::new(inbox.handler())`).
+    /// (`Box::new(inbox.handler())`). Capped at [`IPC_INBOX_CAP`]: the oldest
+    /// message is dropped when the cap is exceeded (A2-05).
     pub fn handler(&self) -> impl Fn(String) + 'static {
         let queue = self.queue.clone();
         move |msg: String| {
-            queue.borrow_mut().push_back(msg);
+            let mut q = queue.borrow_mut();
+            q.push_back(msg);
+            while q.len() > IPC_INBOX_CAP {
+                q.pop_front();
+            }
         }
     }
 
@@ -129,14 +139,34 @@ impl IpcInbox {
     /// queued.
     fn take_matching(&self, tag: &str) -> Option<String> {
         let mut queue = self.queue.borrow_mut();
-        let pos = queue.iter().position(|m| {
-            serde_json::from_str::<serde_json::Value>(m)
-                .ok()
-                .and_then(|v| v.get("r").and_then(|r| r.as_str()).map(|r| r == tag))
-                .unwrap_or(false)
-        })?;
+        let pos = queue.iter().position(|m| tag_of(m).as_deref() == Some(tag))?;
         queue.remove(pos)
     }
+
+    /// Drop every queued message whose JSON `r` tag != `keep` (and anything that
+    /// is not a tagged reply at all). Called at the **start** of each eval: a
+    /// reply for a previous eval that already returned or timed out, plus any
+    /// untagged page chatter, would otherwise sit in the queue forever (A2-05).
+    /// Because evals are strictly sequential (one blocking eval at a time), every
+    /// message present when a new eval begins is by definition stale.
+    fn prune_stale(&self, keep: &str) {
+        self.queue
+            .borrow_mut()
+            .retain(|m| tag_of(m).as_deref() == Some(keep));
+    }
+
+    /// Number of currently queued messages (test/observability surface).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.borrow().len()
+    }
+}
+
+/// The JSON `r` (correlation) tag of a queued message, if it is a tagged reply.
+fn tag_of(msg: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(msg)
+        .ok()
+        .and_then(|v| v.get("r").and_then(|r| r.as_str()).map(|s| s.to_string()))
 }
 
 /// A [`PageHost`] over the real GPUI WebView2 child host. Thin; **untested-live**
@@ -152,6 +182,10 @@ pub struct WebviewPageHost {
     seq: Cell<u64>,
     /// Poll interval while waiting for an eval reply.
     poll: Duration,
+    /// The webview's own child HWND, captured at construction. The eval message
+    /// pump is restricted to this window tree so it never steals GPUI's own
+    /// queued input/paint (A2-02). `0` = no webview HWND (pump is then a no-op).
+    pump_hwnd: isize,
 }
 
 impl WebviewPageHost {
@@ -165,23 +199,42 @@ impl WebviewPageHost {
     /// Wrap a host already held behind an [`Rc`] (the shell's long-lived, hidden
     /// resolver host) plus its inbox.
     pub fn shared(host: Rc<crate::webview::WebviewHost>, inbox: IpcInbox) -> Self {
+        let pump_hwnd = host.child_hwnd();
         Self {
             host,
             inbox,
             seq: Cell::new(0),
             poll: Duration::from_millis(20),
+            pump_hwnd,
         }
     }
 }
 
-/// Deliver pending **thread** messages (a bounded modal pump). WebView2 delivers
-/// its IPC callback on the thread's message loop, so when a resolver blocks the
-/// GPUI main thread on [`WebviewPageHost::eval`] the reply cannot arrive unless
-/// the loop is pumped here. Kept small and bounded so a stuck resize loop cannot
-/// spin forever; a no-op off Windows. This is the piece that lets the hidden
-/// resolver host work from a blocking main-thread call — **untested-live**.
+/// Deliver pending messages for **only the resolver webview's window tree**
+/// (A2-02). This is a bounded implied-pump, not a general message loop.
+///
+/// ## Why it exists
+/// WebView2 delivers its IPC callback on the thread's message loop, so when a
+/// resolver blocks the GPUI main thread on [`WebviewPageHost::eval`] the reply
+/// cannot arrive unless the loop is pumped here.
+///
+/// ## Why it is restricted (A2-02)
+/// The original pump used `PeekMessageW(hwnd = 0)` — the **whole thread queue** —
+/// and dispatched those messages mid-resolve, stealing GPUI's own queued input
+/// and paint messages (and risking re-entry into GPUI's window proc). This
+/// version pumps only `root` (the webview's own child HWND from
+/// [`crate::webview::WebviewHost::child_hwnd`]) and that window's descendants,
+/// enumerated with `EnumChildWindows`. A message for any HWND outside that set —
+/// in particular GPUI's own top-level window — is never peeked or dispatched, so
+/// it stays queued for GPUI. Bounded by both a message count and `deadline` so a
+/// stuck resize loop cannot spin; a no-op off Windows.
+///
+/// **Untested-live** (no WebView2 in tests): if WebView2 turns out to route the
+/// IPC reply through a window outside this tree (e.g. a message-only window),
+/// the reply will time out honestly rather than be lost silently, and the fix is
+/// to add that HWND to [`webview_hwnds`].
 #[cfg(target_os = "windows")]
-fn pump_messages() {
+fn pump_messages(root: isize, deadline: Instant) {
     #[repr(C)]
     struct Point {
         x: i32,
@@ -204,19 +257,55 @@ fn pump_messages() {
         fn DispatchMessageW(msg: *const Msg) -> isize;
     }
     const PM_REMOVE: u32 = 0x0001;
+    // Never pump the whole thread queue: without a concrete webview HWND there
+    // is no safe filter, so pump nothing rather than steal GPUI's messages.
+    if root == 0 {
+        return;
+    }
     let mut msg: Msg = unsafe { std::mem::zeroed() };
-    let mut guard = 0;
-    while guard < 256 && unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
-        unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    for hwnd in webview_hwnds(root) {
+        let mut guard = 0;
+        while guard < 256
+            && Instant::now() < deadline
+            && unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0
+        {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            guard += 1;
         }
-        guard += 1;
     }
 }
 
+/// The webview's own child HWND plus every descendant HWND
+/// (`EnumChildWindows` recursively enumerates descendants). This is the set of
+/// windows whose messages the resolver pump is allowed to consume (A2-02).
+#[cfg(target_os = "windows")]
+fn webview_hwnds(root: isize) -> Vec<isize> {
+    unsafe extern "system" fn collect(hwnd: isize, lparam: isize) -> i32 {
+        // SAFETY: `lparam` is the `&mut Vec<isize>` we passed in below.
+        let out = unsafe { &mut *(lparam as *mut Vec<isize>) };
+        out.push(hwnd);
+        1 // continue enumeration
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumChildWindows(
+            hwnd_parent: isize,
+            cb: Option<unsafe extern "system" fn(isize, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+    }
+    let mut hwnds = vec![root];
+    unsafe {
+        EnumChildWindows(root, Some(collect), &mut hwnds as *mut Vec<isize> as isize);
+    }
+    hwnds
+}
+
 #[cfg(not(target_os = "windows"))]
-fn pump_messages() {}
+fn pump_messages(_root: isize, _deadline: Instant) {}
 
 impl PageHost for WebviewPageHost {
     fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -226,6 +315,10 @@ impl PageHost for WebviewPageHost {
     fn eval(&mut self, js: &str, timeout: Duration) -> Result<String, String> {
         let tag = format!("__rh{}", self.seq.get().wrapping_add(1));
         self.seq.set(self.seq.get().wrapping_add(1));
+        // Drop any reply left over from a previous eval that already returned or
+        // timed out (plus untagged page chatter) before a new one starts — the
+        // queue can only hold stale messages at this point (A2-05).
+        self.inbox.prune_stale(&tag);
         let tag_lit = serde_json::to_string(&tag).unwrap_or_else(|_| "\"\"".to_string());
         // Wrap the expression so the value (or the thrown error) rides back over
         // the page->host IPC channel, tagged for correlation.
@@ -252,9 +345,10 @@ catch(__e){{try{{window.ipc.postMessage(JSON.stringify({{r:{tag_lit},e:String(__
                     timeout.as_millis()
                 ));
             }
-            // Pump the thread's messages so the WebView2 IPC reply can arrive,
-            // then yield the CPU briefly.
-            pump_messages();
+            // Pump ONLY this webview's window tree so the WebView2 IPC reply can
+            // arrive, then yield the CPU briefly. Never GPUI's own messages (A2-02).
+            let deadline = start + timeout;
+            pump_messages(self.pump_hwnd, deadline);
             std::thread::sleep(self.poll);
         }
     }
@@ -514,6 +608,45 @@ fn is_imdb(id: Option<&str>) -> bool {
 /// The high-level, async-free resolver orchestration. All methods are blocking;
 /// drive them from a worker thread (Cinejoy is blocking HTTP) or the GPUI pump
 /// context (the page hosts need the WebView2 message pump).
+///
+/// # KNOWN LIMITATION — the resolve freezes the GPUI UI (A2-01, assessed: not
+/// fixable inside this module)
+///
+/// `shell.rs::resolve_and_play` calls [`ResolverService::resolve_movie`] /
+/// [`resolve_episode`] **synchronously from a GPUI click/Enter listener**, on the
+/// main thread. Every page step is a blocking [`PageHost::eval`] whose wait loop
+/// is `pump_messages(...)` + `std::thread::sleep(20ms)`; the whole orchestration
+/// therefore holds the main thread for the entire resolve. GPUI cannot repaint or
+/// process input until it returns.
+///
+/// ## Why an off-thread resolve is not implemented here
+/// `PageHost` implementations wrap `wry::WebView`, which is `!Send`/`!Sync` (it
+/// shares the window message pump), so a host cannot be moved to a worker thread
+/// — `ResolverService` and its `Box<dyn PageHost>` fields are correspondingly
+/// `!Send`. The eval wait cannot be driven "across frames" from inside this module
+/// either: [`orchestrate`](ResolverService::orchestrate) is a straight-line
+/// synchronous function that consumes a `Result` from each step, and the caller
+/// (shell) also blocks on a single `Result`. There is no safe, non-faked
+/// off-thread path that fits entirely inside `resolver_host.rs` / `webview.rs`
+/// with the current public signatures.
+///
+/// ## Measured / reasoned eval count per resolve
+/// Code-derived (no WebView2 in tests, so **not** live-measured): Cinejoy is
+/// HTTP-only = **0 page evals**. Movy runs a `navigate` plus a **poll loop** of
+/// `window.__movyPoll` evals that repeats until the seed/JSON is ready, plus one
+/// eval per lane walked (each capped at `REQ_TIMEOUT`). NEPU runs `navigate` +
+/// a readiness poll loop + `browse` + `resolve` evals, each capped by the NEPU
+/// `Timeouts`. A Cinejoy→Movy→NEPU resolve is therefore on the order of **dozens
+/// of blocking evals**, each up to `PAGE_EVAL_TIMEOUT` (10 s), before the
+/// arbitration winner is even ranked and played.
+///
+/// ## Recommended fix (requires a shell change — not in this module's allowlist)
+/// Move the HTTP-bound stages (Cinejoy `resolve_query`, and the Movy/NEPU page
+/// steps that do not touch the WebView) to `cx.background_spawn`, and drive the
+/// WebView2-only evals as a small state machine stepped from a GPUI timer so the
+/// main thread returns between evals. Lowering `PAGE_EVAL_TIMEOUT` and surfacing
+/// the existing `resolving` flag as a busy state are the cheap interim mitigations
+/// (shell-side). Tracked here so the freeze is documented rather than hidden.
 pub struct ResolverService {
     /// A page host for NEPU (its `ResolverHost`). `None` disables NEPU.
     pub nepu_host: Option<Box<dyn PageHost>>,
@@ -579,6 +712,12 @@ impl ResolverService {
     /// Probe the given candidate and record the outcome through the speed store
     /// (a measured sample on success, a 10-minute penalty on failure). Mirrors
     /// [`arbitration::probe_and_record`] over the [`SpeedDb`] seam.
+    ///
+    /// A **successful** probe is always `Ok(measured)` — a speed store that
+    /// cannot persist (e.g. the read-only [`HubDbSpeeds`]) must never turn a good
+    /// measurement into a probe failure (A2-04). Because this signature cannot
+    /// also carry the persist note, the persist failure is dropped here; use
+    /// [`ResolverService::probe_top_recorded`] to observe it.
     pub fn probe_top(
         &self,
         fetcher: &dyn arbitration::RangeFetcher,
@@ -586,18 +725,55 @@ impl ResolverService {
         now: i64,
         max_bytes: usize,
     ) -> Result<f64, String> {
+        self.probe_top_recorded(fetcher, candidate, now, max_bytes).0
+    }
+
+    /// Like [`ResolverService::probe_top`] but also returns a best-effort
+    /// *recording* note as the second tuple element, so a persist failure is
+    /// surfaced without being confused with a probe failure (A2-04).
+    ///
+    /// * First element — the probe outcome: `Ok(speed)` for a successful probe
+    ///   **regardless of whether the measurement could be recorded**, `Err(msg)`
+    ///   for a genuinely failed probe.
+    /// * Second element — `Some(note)` when the speed write (sample or failure
+    ///   penalty) errored, else `None`.
+    ///
+    /// `probe_top` keeps the original `Result<f64, String>` signature and drops
+    /// this note, since it cannot carry it.
+    pub fn probe_top_recorded(
+        &self,
+        fetcher: &dyn arbitration::RangeFetcher,
+        candidate: &Candidate,
+        now: i64,
+        max_bytes: usize,
+    ) -> (Result<f64, String>, Option<String>) {
         match arbitration::probe_speed(fetcher, &candidate.url, max_bytes) {
             Ok(speed) => {
-                if let Some(db) = &self.speeds {
-                    db.upsert_sample(candidate.source.as_str(), &candidate.lane, speed, now)?;
-                }
-                Ok(speed)
+                let note = match &self.speeds {
+                    Some(db) => db
+                        .upsert_sample(candidate.source.as_str(), &candidate.lane, speed, now)
+                        .err()
+                        .map(|e| {
+                            format!("measured {speed:.3} MiB/s but could not record it: {e}")
+                        }),
+                    None => None,
+                };
+                (Ok(speed), note)
             }
             Err(e) => {
-                if let Some(db) = &self.speeds {
-                    db.mark_failure(candidate.source.as_str(), &candidate.lane, now)?;
-                }
-                Err(e)
+                let note = match &self.speeds {
+                    Some(db) => db
+                        .mark_failure(candidate.source.as_str(), &candidate.lane, now)
+                        .err()
+                        .map(|m| {
+                            format!(
+                                "the probe failed and its failure penalty could not be recorded: {m}"
+                            )
+                        }),
+                    None => None,
+                };
+                // Report the real probe error, never the persist error (A2-04).
+                (Err(e), note)
             }
         }
     }
@@ -664,17 +840,32 @@ impl ResolverService {
         let speeds = self.speeds_for(&candidates, &mut attempts);
         match arbitration::rank_candidates(&candidates, &speeds, now_secs()) {
             Ok(ranked) => {
-                let top = ranked.into_iter().next().expect("rank_candidates never returns empty on Ok");
-                let g = gathered
-                    .iter()
-                    .find(|g| g.candidate == top)
-                    .expect("ranked candidate came from gathered");
-                ResolveOutcome::Playable {
-                    url: g.candidate.url.clone(),
-                    headers: g.headers.clone(),
-                    source: g.candidate.source.clone(),
-                    quality: g.candidate.quality,
-                    resolved_from: format!("{}/{}", g.candidate.source.as_str(), g.candidate.lane),
+                // No non-test `expect`: a core change that returned an empty
+                // ranking (or a candidate not among the gathered set) must be an
+                // honest `Failed`, never a panic on a UI path (A2-03).
+                let Some(top) = ranked.into_iter().next() else {
+                    attempts.push((
+                        "arbitration".to_string(),
+                        "rank_candidates returned Ok with no candidate".to_string(),
+                    ));
+                    return ResolveOutcome::Failed { attempts };
+                };
+                match gathered.iter().find(|g| g.candidate == top) {
+                    Some(g) => ResolveOutcome::Playable {
+                        url: g.candidate.url.clone(),
+                        headers: g.headers.clone(),
+                        source: g.candidate.source.clone(),
+                        quality: g.candidate.quality,
+                        resolved_from: format!("{}/{}", g.candidate.source.as_str(), g.candidate.lane),
+                    },
+                    None => {
+                        attempts.push((
+                            "arbitration".to_string(),
+                            "rank_candidates chose a candidate that was not among the gathered set"
+                                .to_string(),
+                        ));
+                        ResolveOutcome::Failed { attempts }
+                    }
                 }
             }
             Err(e) => {
@@ -1318,5 +1509,88 @@ mod tests {
         assert_eq!(decode_json_string("\"Movy - watch\""), "Movy - watch");
         assert_eq!(decode_json_string("bare"), "bare");
         assert_eq!(decode_json_string("\"\""), "");
+    }
+
+    // ---- IPC inbox bounding / stale drain (A2-05) -------------------------
+
+    #[test]
+    fn ipc_inbox_drops_the_oldest_when_over_cap() {
+        let inbox = IpcInbox::new();
+        let handler = inbox.handler();
+        for i in 0..(IPC_INBOX_CAP + 44) {
+            handler(format!("{{\"r\":\"__rh{i}\",\"v\":{i}}}"));
+        }
+        assert_eq!(inbox.len(), IPC_INBOX_CAP, "queue is capped, never unbounded");
+        // The oldest 44 were dropped; the newest survive.
+        assert_eq!(inbox.take_matching("__rh0"), None);
+        assert!(inbox.take_matching(&format!("__rh{}", IPC_INBOX_CAP + 43)).is_some());
+        assert_eq!(inbox.len(), IPC_INBOX_CAP - 1);
+    }
+
+    #[test]
+    fn ipc_inbox_prune_stale_drains_everything_at_eval_start() {
+        let inbox = IpcInbox::new();
+        let handler = inbox.handler();
+        handler(r#"{"r":"__rh1","v":"late reply from a timed-out eval"}"#.to_string());
+        handler("untagged window.ipc chatter".to_string());
+        // The fresh tag of the eval about to start matches nothing queued, so
+        // every pre-existing message is stale and must be dropped.
+        inbox.prune_stale("__rh2");
+        assert_eq!(inbox.len(), 0, "stale reply + chatter drained before the new eval");
+    }
+
+    #[test]
+    fn ipc_inbox_prune_stale_keeps_only_the_named_tag() {
+        let inbox = IpcInbox::new();
+        let handler = inbox.handler();
+        handler(r#"{"r":"__rh1","v":1}"#.to_string());
+        handler(r#"{"r":"__rh2","v":2}"#.to_string());
+        handler("not json".to_string());
+        inbox.prune_stale("__rh2");
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox.take_matching("__rh2").is_some());
+        assert_eq!(inbox.take_matching("__rh1"), None);
+    }
+
+    // ---- probe_top persist handling (A2-04) -------------------------------
+
+    #[test]
+    fn probe_top_reports_success_even_when_persist_fails() {
+        let mut svc = ResolverService::default();
+        // HubDbSpeeds is read-only: upsert_sample always errors.
+        svc.speeds = Some(Box::new(HubDbSpeeds::new()));
+        let cd = cand(SourceKind::Movy, "miami", Quality::Hd1080, "hls://m");
+        let (res, note) = svc.probe_top_recorded(&OkFetcher, &cd, 100, arbitration::PROBE_BYTES);
+        assert!(res.is_ok(), "a good measurement must not look like a failed probe: {res:?}");
+        assert!(res.unwrap() > 0.0);
+        let note = note.expect("the persist failure must be surfaced as a note");
+        assert!(note.contains("could not record"), "{note}");
+        // The signature-compatible API still returns Ok for the same success.
+        assert!(svc.probe_top(&OkFetcher, &cd, 100, arbitration::PROBE_BYTES).is_ok());
+    }
+
+    #[test]
+    fn probe_top_reports_the_probe_error_even_when_penalty_persist_fails() {
+        let mut svc = ResolverService::default();
+        svc.speeds = Some(Box::new(HubDbSpeeds::new()));
+        let cd = cand(SourceKind::Movy, "miami", Quality::Hd1080, "hls://m");
+        let (res, note) = svc.probe_top_recorded(&BadFetcher, &cd, 100, arbitration::PROBE_BYTES);
+        let e = res.expect_err("the probe genuinely failed");
+        assert!(e.contains("429"), "the real probe error must survive, got {e}");
+        assert!(note.unwrap().contains("could not be recorded"));
+    }
+
+    // ---- rank invariant without panics (A2-03) ----------------------------
+
+    #[test]
+    fn rank_of_an_empty_gather_is_failed_not_a_panic() {
+        let svc = ResolverService::default();
+        let out = svc.rank(vec![], vec![("cinejoy".to_string(), "down".to_string())]);
+        match out {
+            ResolveOutcome::Failed { attempts } => {
+                assert_eq!(attempts[0], ("cinejoy".to_string(), "down".to_string()));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

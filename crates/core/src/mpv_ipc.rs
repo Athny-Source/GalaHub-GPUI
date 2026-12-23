@@ -15,6 +15,8 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -37,6 +39,29 @@ pub const EVENT_QUEUE_CAP: usize = 256;
 
 /// How long `connect` retries opening the pipe while mpv starts up.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
+
+/// How long a single `read_line` waits for the next line before treating a
+/// hung mpv as unresponsive (finding A3-08). A reader thread does the blocking
+/// pipe read; this is the bounded wait on its channel, so a stalled mpv can
+/// never block the caller (the UI thread) forever.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Overall per-`request` wait. A stream of unrelated events must not loop
+/// forever either, so a request gives up after this long.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait for one line from a reader thread, returning a timeout error instead of
+/// blocking forever. Factored out so the timeout path is unit-testable without a
+/// real named pipe.
+fn recv_line(rx: &Receiver<Result<String, String>>, timeout: Duration) -> Result<String, String> {
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(format!("mpv ipc read timed out after {}s", timeout.as_secs()))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err("mpv ipc closed".to_string()),
+    }
+}
 
 /// Clamp a requested subtitle delay to a sane, mpv-safe range (±60 s).
 pub fn clamp_sub_delay(seconds: f64) -> f64 {
@@ -101,12 +126,17 @@ pub trait IpcTransport {
     fn read_line(&mut self) -> Result<String, String>;
 }
 
-/// Real Windows named-pipe transport: opens `\.\pipe\<name>` read+write,
+/// Real Windows named-pipe transport: opens `\\.\pipe\<name>` read+write,
 /// retrying briefly while the freshly spawned mpv creates the pipe.
+///
+/// Reads are performed by a dedicated reader thread that pushes decoded lines
+/// onto a channel; [`read_line`](IpcTransport::read_line) waits on that channel
+/// with [`READ_TIMEOUT`], so a hung mpv yields a timeout error rather than
+/// blocking the caller forever (finding A3-08).
 #[derive(Debug)]
 pub struct PipeTransport {
-    reader: BufReader<std::fs::File>,
     writer: std::fs::File,
+    rx: Receiver<Result<String, String>>,
 }
 
 impl PipeTransport {
@@ -123,10 +153,34 @@ impl PipeTransport {
                     let writer = f
                         .try_clone()
                         .map_err(|e| format!("duplicate {pipe}: {e}"))?;
-                    return Ok(PipeTransport {
-                        reader: BufReader::new(f),
-                        writer,
+                    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+                    // A dedicated thread absorbs the blocking pipe read; it ends
+                    // when the pipe closes or the receiver is dropped.
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(f);
+                        loop {
+                            let mut buf = Vec::with_capacity(256);
+                            match reader.read_until(b'\n', &mut buf) {
+                                Ok(0) => {
+                                    let _ = tx.send(Err("mpv ipc closed".to_string()));
+                                    break;
+                                }
+                                Ok(_) => {
+                                    if tx
+                                        .send(Ok(String::from_utf8_lossy(&buf).into_owned()))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(format!("mpv ipc read: {e}")));
+                                    break;
+                                }
+                            }
+                        }
                     });
+                    return Ok(PipeTransport { writer, rx });
                 }
                 Err(e) => {
                     if Instant::now() >= deadline {
@@ -149,15 +203,7 @@ impl IpcTransport for PipeTransport {
     }
 
     fn read_line(&mut self) -> Result<String, String> {
-        let mut buf = Vec::with_capacity(256);
-        let n = self
-            .reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("mpv ipc read: {e}"))?;
-        if n == 0 {
-            return Err("mpv ipc closed".to_string());
-        }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        recv_line(&self.rx, READ_TIMEOUT)
     }
 }
 
@@ -185,6 +231,9 @@ pub struct MpvIpc {
     transport: Box<dyn IpcTransport>,
     next_id: u64,
     events: VecDeque<Value>,
+    /// Overall budget for a single [`request`](Self::request) (guards against an
+    /// endless stream of unrelated events as well as a hung pipe).
+    request_timeout: Duration,
 }
 
 impl MpvIpc {
@@ -193,7 +242,14 @@ impl MpvIpc {
             transport,
             next_id: 0,
             events: VecDeque::new(),
+            request_timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// Override the per-request total timeout (used by tests to keep them fast).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> MpvIpc {
+        self.request_timeout = timeout;
+        self
     }
 
     /// Connect to the named pipe mpv was started with.
@@ -217,7 +273,14 @@ impl MpvIpc {
         let line = json!({ "command": command, "request_id": id }).to_string();
         self.transport.write_line(&line)?;
         self.next_id = id;
+        let deadline = Instant::now() + self.request_timeout;
         loop {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "mpv {label}: timed out after {}s",
+                    self.request_timeout.as_secs()
+                ));
+            }
             let raw = self.transport.read_line()?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -817,5 +880,37 @@ mod tests {
         assert_eq!(ipc.pending_events(), EVENT_QUEUE_CAP);
         // oldest events are dropped, newest kept
         assert_eq!(ipc.take_event().unwrap()["n"], 10);
+    }
+
+    #[test]
+    fn recv_line_times_out_when_no_data(/* A3-08 */) {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        // Nothing sent -> a bounded wait returns a timeout error, never blocks.
+        let err = recv_line(&rx, Duration::from_millis(30)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        // A disconnected channel is an honest "closed", not a timeout.
+        drop(tx);
+        let err = recv_line(&rx, Duration::from_millis(30)).unwrap_err();
+        assert!(err.contains("closed"), "{err}");
+    }
+
+    #[test]
+    fn request_times_out_against_an_unresponsive_mpv(/* A3-08 */) {
+        // A transport that answers every read with an unrelated event and never
+        // the matching request_id: the request must give up on its total budget
+        // rather than loop forever.
+        struct EndlessEvents;
+        impl IpcTransport for EndlessEvents {
+            fn write_line(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn read_line(&mut self) -> Result<String, String> {
+                Ok(r#"{"event":"tick","id":1}"#.to_string())
+            }
+        }
+        let mut ipc =
+            MpvIpc::new(Box::new(EndlessEvents)).with_request_timeout(Duration::from_millis(40));
+        let err = ipc.time_pos().unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
     }
 }

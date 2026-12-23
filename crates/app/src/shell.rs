@@ -56,6 +56,7 @@ use crate::releases::{self, CalendarChip};
 use crate::resolver_host::{self, IpcInbox, ResolveOutcome, ResolverService, WebviewPageHost};
 use crate::settings;
 use crate::sources_ui::{self, SpeedSample};
+use crate::titles;
 use crate::webview::{self, WebviewHost, WebviewOpts};
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
@@ -128,6 +129,8 @@ enum SourceField {
     StremioTmdb,
     ArchiveQuery,
     TwitchChannel,
+    IptvUrl,
+    IptvFile,
 }
 
 /// Honest note for a gated favourite toggle (U7c). `want` is the state the
@@ -256,6 +259,16 @@ pub fn is_direct_target(path: &str, file_exists: bool) -> bool {
     sources_ui::is_direct_url(Some(path)) || (file_exists && !path.trim().is_empty())
 }
 
+/// Whether a `YYYY-MM-DD` release date falls in `(y, m)` (L5). A blank or
+/// malformed date (a TBA row that belongs to no month) is kept visible, so the
+/// calendar's month filter never silently drops undated rows.
+pub fn date_in_month(date: &str, y: i32, m: u32) -> bool {
+    match releases::parse_ymd(date) {
+        Some((dy, dm, _)) => dy == y && dm == m,
+        None => true,
+    }
+}
+
 /// User-agent for the hidden resolver pages, so source sites serve their full
 /// desktop markup rather than a bot/minimal page.
 pub const RESOLVER_USER_AGENT: &str =
@@ -266,7 +279,11 @@ pub const RESOLVER_USER_AGENT: &str =
 pub const RESOLVER_LIVE_NOTE: &str =
     "Resolve runs Cinejoy (HTTP) → Movy → NEPU through the hidden wry WebView2 host. \
      NEPU/Movy sit behind Cloudflare, so a resolve may still fail; every source's real \
-     error is shown. (Live WebView2 behaviour is unverified in this headless build.)";
+     error is shown. (Live WebView2 behaviour is unverified without a live WebView2 session.)";
+
+/// A1-12: ticks a loaded player may sit idle (no `idle-active == false` yet)
+/// before the 250 ms poll loop gives up and stops, so it is never immortal.
+const PLAYER_LOOP_IDLE_GRACE_TICKS: u32 = 40; // 40 × 250 ms = 10 s
 
 /// MP2: the win32 child window that hosts mpv's video output. `Pending` until
 /// the first render reads the GPUI window's HWND; `Failed` carries the honest
@@ -359,6 +376,9 @@ pub struct AppView {
     player_tick_started: bool,
     /// Whether `history_upsert` has run for the current playback start.
     player_history_written: bool,
+    /// Consecutive idle polls since the last frame; bounds the poll loop so a
+    /// session that never starts cannot keep it alive (A1-12).
+    player_idle_ticks: u32,
     /// Real `settings` table rows (U6 Settings page), or the read error.
     settings_map: Result<BTreeMap<String, String>, String>,
     /// Honest note from a read-only Settings control click (U7 note).
@@ -420,6 +440,10 @@ pub struct AppView {
     /// Twitch page: add-a-favourite input + focus.
     twitch_add: String,
     twitch_add_focus: FocusHandle,
+    iptv_add_url: String,
+    iptv_add_url_focus: FocusHandle,
+    iptv_add_file: String,
+    iptv_add_file_focus: FocusHandle,
     /// Pluto page: click-only channel load.
     pluto_channels: Option<Result<Vec<plutotv::PlutoChannel>, String>>,
     pluto_loading: bool,
@@ -479,6 +503,8 @@ impl AppView {
         let stremio_focus = cx.focus_handle();
         let archive_focus = cx.focus_handle();
         let twitch_add_focus = cx.focus_handle();
+        let iptv_add_url_focus = cx.focus_handle();
+        let iptv_add_file_focus = cx.focus_handle();
         let resolver_focus = cx.focus_handle();
         let mut view = Self {
             theme: Theme::navy(),
@@ -513,6 +539,7 @@ impl AppView {
             player_note: None,
             player_tick_started: false,
             player_history_written: false,
+            player_idle_ticks: 0,
             settings_map: Ok(BTreeMap::new()),
             settings_note: None,
             art_root: std::path::PathBuf::new(),
@@ -546,6 +573,10 @@ impl AppView {
             twitch_top: None,
             twitch_add: String::new(),
             twitch_add_focus,
+            iptv_add_url: String::new(),
+            iptv_add_url_focus,
+            iptv_add_file: String::new(),
+            iptv_add_file_focus,
             pluto_channels: None,
             pluto_loading: false,
             archive_query: String::new(),
@@ -875,9 +906,14 @@ impl AppView {
                         this.discover_hover = None;
                         this.discover_note = None;
                         this.settings_note = None;
+                        // A1-03: a source-page note must not survive rail nav.
+                        this.source_note = None;
                         this.player_idle.pointer_over_bar();
                         if id == "home" {
                             this.sys = system::system_snapshot();
+                            // A1-01: bring the live download queue up so the Home
+                            // DOWNLOADS card reports real counts, not a guess.
+                            this.ensure_downloads(cx);
                         }
                         if id == "downloads" {
                             this.ensure_downloads(cx);
@@ -1098,7 +1134,9 @@ impl AppView {
                 window.toggle_fullscreen();
             })))
             // Honest not-yet-wired buttons (each names the item that lands it).
-            .child(icon_btn(("pb-pip", 6), "PiP").on_click(cx.listener(|this, _, _, cx| {
+            // A1-06: 1–2 glyph labels only — the button is a fixed 30px circle,
+            // so multi-char words like "Split" overflowed/clipped.
+            .child(icon_btn(("pb-pip", 6), "◱").on_click(cx.listener(|this, _, _, cx| {
                 this.player_note = Some("Picture-in-Picture needs a dedicated child-window mode (later MP item) — not wired yet.".into());
                 cx.notify();
             })))
@@ -1106,11 +1144,11 @@ impl AppView {
                 this.player_note = Some("3D output lands with the mpv display filters (later MP item) — not wired yet.".into());
                 cx.notify();
             })))
-            .child(icon_btn(("pb-amb", 8), "Amb").on_click(cx.listener(|this, _, _, cx| {
+            .child(icon_btn(("pb-amb", 8), "◐").on_click(cx.listener(|this, _, _, cx| {
                 this.player_note = Some("Ambient lighting lands with the native backdrop effect (later MP item) — not wired yet.".into());
                 cx.notify();
             })))
-            .child(icon_btn(("pb-split", 9), "Split").on_click(cx.listener(|this, _, _, cx| {
+            .child(icon_btn(("pb-split", 9), "◫").on_click(cx.listener(|this, _, _, cx| {
                 this.player_note = Some("Split view needs a second embedded child window (later MP item) — not wired yet.".into());
                 cx.notify();
             })));
@@ -1167,6 +1205,7 @@ impl AppView {
         self.player_state = None;
         self.player_playing = false; // confirmed by the poll tick, never assumed
         self.player_history_written = false;
+        self.player_idle_ticks = 0;
         self.player_idle.pointer_over_bar();
         self.player_note = None;
         self.ensure_player_tick(cx);
@@ -1407,9 +1446,11 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Start the ~250 ms poll loop once. Each tick reads the session and, when
-    /// the state changes or playback is active, repaints so the pill's progress
-    /// and the child-window visibility stay honest.
+    /// Start the ~250 ms poll loop once. Each tick reads the session and decides
+    /// whether to keep running, so the loop is never immortal (A1-12): it stops
+    /// when there is no player, when playback ends, or when a loaded session
+    /// never starts within the grace window. [`Self::player_tick`] clears
+    /// `player_tick_started` on exit, so the next PLAY re-arms the loop.
     fn ensure_player_tick(&mut self, cx: &mut Context<Self>) {
         if self.player_tick_started {
             return;
@@ -1421,11 +1462,8 @@ impl AppView {
                     .timer(Duration::from_millis(250))
                     .await;
                 let keep = this
-                    .update(cx, |view, cx| {
-                        view.player_tick(cx);
-                        true
-                    })
-                    .is_ok();
+                    .update(cx, |view, cx| view.player_tick(cx))
+                    .unwrap_or(false);
                 if !keep {
                     break;
                 }
@@ -1435,51 +1473,91 @@ impl AppView {
     }
 
     /// One poll of the live session (main thread). Updates the playing flag and
-    /// the last state, writes the watch_history row on the start transition,
-    /// and hides the child window when playback ends. Nothing is fabricated: a
-    /// poll error becomes an honest note.
-    fn player_tick(&mut self, cx: &mut Context<Self>) {
+    /// the last state, writes the watch_history row on the start transition and
+    /// again with the real mpv position on stop, and hides the child window when
+    /// playback ends. Returns whether the 250 ms loop should keep running
+    /// (A1-12). Nothing is fabricated: the position/duration are mpv's own IPC
+    /// property values.
+    fn player_tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.player_idle.tick(0.25);
         if self.player.is_none() {
-            return;
+            self.player_tick_started = false;
+            return false;
         }
+        // Capture the last active state before the poll overwrites it: mpv zeroes
+        // path/position/duration the instant it reports idle (A1-05).
+        let prev = self.player_state.clone();
         let polled = self.player.as_mut().map(|s| s.poll());
         match polled {
             Some(Ok(st)) => {
                 let was = self.player_playing;
                 let now = st.active;
-                let path = st.path.clone();
+                self.player_state = Some(st.clone());
                 self.player_playing = now;
-                self.player_state = Some(st);
+                if now {
+                    self.player_idle_ticks = 0;
+                } else {
+                    self.player_idle_ticks = self.player_idle_ticks.saturating_add(1);
+                }
                 if now && !self.player_history_written {
                     self.player_history_written = true;
-                    let note = self.save_history_note(&path);
+                    let note = self.save_history_note(&st.path, st.position, st.duration, false);
                     self.player_note = Some(note);
                 }
                 if was && !now {
+                    // Playback ended: persist the last active position (this idle
+                    // poll has already zeroed path/position/duration).
+                    let mut ended =
+                        "Playback ended (mpv is idle) — the session is still open.".to_string();
+                    if let Some(p) = &prev {
+                        if !p.path.is_empty() && p.duration > 0.0 {
+                            let done = p.position / p.duration >= 0.95;
+                            ended = format!(
+                                "{} · playback ended",
+                                self.save_history_note(&p.path, p.position, p.duration, done)
+                            );
+                        }
+                    }
                     if let VideoHost::Ready(h) = &self.video_host {
                         h.hide();
                     }
                     self.player_idle.hide_now(); // hide the pill at once
-                    self.player_note = Some("Playback ended (mpv is idle) — the session is still open.".into());
+                    self.player_note = Some(ended);
+                    cx.notify();
+                    self.player_tick_started = false;
+                    return false;
                 }
                 if now || was {
                     cx.notify();
                 }
+                // Keep polling while playing; while waiting for the first frame,
+                // poll only for the bounded grace window, then stop.
+                now || self.player_idle_ticks <= PLAYER_LOOP_IDLE_GRACE_TICKS
             }
             Some(Err(e)) => {
                 self.player_note = Some(format!("player: {e}"));
                 cx.notify();
+                self.player_idle_ticks = self.player_idle_ticks.saturating_add(1);
+                self.player_idle_ticks <= PLAYER_LOOP_IDLE_GRACE_TICKS
             }
-            None => {}
+            None => false,
         }
     }
 
-    /// `history_upsert` for the just-started playback, through the U7 write
-    /// gate. Returns the honest note (a save receipt when allowed, the gate-off
-    /// text when not) — never a fake "saved".
-    fn save_history_note(&self, path: &str) -> String {
-        let title = player_bar::media_title(path);
+    /// `history_upsert` for a playback transition, through the U7 write gate.
+    /// `position_sec`/`duration_sec` are the real mpv IPC values (A1-05), never
+    /// fabricated; a duration of 0 (mpv has not reported one yet) is recorded as
+    /// 0 rather than a guess, and Continue Watching then honestly shows 0%.
+    /// Returns the honest note (a save receipt when allowed, the gate-off text
+    /// when not) — never a fake "saved".
+    fn save_history_note(
+        &self,
+        path: &str,
+        position_sec: f64,
+        duration_sec: f64,
+        completed: bool,
+    ) -> String {
+        let title = titles::display_title(&player_bar::media_title(path));
         if !writes::WriteGate::from_env().is_allowed() {
             return format!("Playing “{title}”: {}", player_bar::HISTORY_GATE_OFF_NOTE);
         }
@@ -1490,9 +1568,9 @@ impl AppView {
         let write = writes::HistoryWrite {
             path,
             title: &title,
-            position_sec: 0.0,
-            duration_sec: 0.0,
-            completed: false,
+            position_sec,
+            duration_sec,
+            completed,
         };
         match writes::history_upsert(&dbp, writes::WriteGate::Allowed, &write, writes::now_unix()) {
             Ok(r) => {
@@ -1501,7 +1579,10 @@ impl AppView {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "hub.db.bak".into());
-                format!("Playing “{title}” · watch_history row #{}, pre-write backup {backup}", r.id)
+                format!(
+                    "Playing “{title}” · watch_history row #{}, {:.0}s/{:.0}s, pre-write backup {backup}",
+                    r.id, position_sec, duration_sec
+                )
             }
             Err(e) => format!("Playing “{title}” · progress not saved — {e}"),
         }
@@ -1522,15 +1603,29 @@ impl AppView {
     }
 
     fn player_toggle_pause(&mut self, cx: &mut Context<Self>) {
+        // A1-05: on pause, persist the current real position so Continue
+        // Watching reflects where the user stopped, not 0%.
+        let mut persist: Option<(String, f64, f64)> = None;
         if let Some(s) = self.player.as_mut() {
             match s.toggle_pause() {
                 Ok(paused) => {
                     if let Some(st) = self.player_state.as_mut() {
                         st.paused = paused;
                     }
+                    if paused {
+                        if let Some(st) = self.player_state.clone() {
+                            if !st.path.is_empty() && st.duration > 0.0 {
+                                persist = Some((st.path.clone(), st.position, st.duration));
+                            }
+                        }
+                    }
                 }
                 Err(e) => self.player_note = Some(format!("pause: {e}")),
             }
+        }
+        if let Some((path, pos, dur)) = persist {
+            let note = self.save_history_note(&path, pos, dur, false);
+            self.player_note = Some(note);
         }
         cx.notify();
     }
@@ -1665,30 +1760,13 @@ impl AppView {
     /// button. No fake "online" dots — absence is "not probed yet".
     fn render_sources(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let iptv_status = sources_ui::iptv_status(self.iptv_sources.as_ref().ok().map(|v| v.len()));
-        let twitch_status = sources_ui::twitch_status(self.twitch_favs.as_ref().ok().map(|v| v.len()));
-        let stremio_status = sources_ui::stremio_status(self.stremio_configured.len(), self.stremio_enabled);
-        let pluto_status = sources_ui::pluto_status(self.pluto_channels.is_some(), self.pluto_count());
-        let cinejoy_status =
-            sources_ui::cinejoy_status(sources_ui::measured_lanes(&self.speed_samples, "cinejoy").len());
-        let movy_status = sources_ui::movy_status(movy::LANES.len());
-        let nepu_status = sources_ui::nepu_status(nepu::DEFAULT_DOMAIN);
-        let archive_status = sources_ui::archive_status();
 
         let mut grid = div().flex().flex_row().flex_wrap().gap(px(12.)).w(relative(1.));
         for (i, spec) in sources_ui::CARDS.iter().enumerate() {
             let spec = *spec;
-            let status = match spec.id {
-                "nepu" => nepu_status.clone(),
-                "cinejoy" => cinejoy_status.clone(),
-                "movy" => movy_status.clone(),
-                "stremio" => stremio_status.clone(),
-                "iptv" => iptv_status.clone(),
-                "twitch" => twitch_status.clone(),
-                "pluto" => pluto_status.clone(),
-                "archive" => archive_status.clone(),
-                _ => String::new(),
-            };
+            // L4: the same honest status the source pages and the Discover pane
+            // show — a single source of truth for every per-source count.
+            let status = self.source_status_line(spec.id);
             let speed = sources_ui::speed_line(&self.speed_samples, spec.id);
             let page = spec.page;
             grid = grid.child(
@@ -1763,6 +1841,41 @@ impl AppView {
             .into_any_element()
     }
 
+    /// The honest per-source status string shared by the Sources hub, the source
+    /// page subtitles and the Discover left pane (L4) — one source of truth, so
+    /// every surface reports the same real counts (IPTV sources/channels, Twitch
+    /// favourites, …) instead of a blanket "not connected".
+    fn source_status_line(&self, id: &str) -> String {
+        match id {
+            "nepu" => sources_ui::nepu_status(nepu::DEFAULT_DOMAIN),
+            "cinejoy" => sources_ui::cinejoy_status(
+                sources_ui::measured_lanes(&self.speed_samples, "cinejoy").len(),
+            ),
+            "movy" => sources_ui::movy_status(movy::LANES.len()),
+            "stremio" => {
+                sources_ui::stremio_status(self.stremio_configured.len(), self.stremio_enabled)
+            }
+            "iptv" => sources_ui::iptv_status(
+                self.iptv_sources.as_ref().ok().map(|v| v.len()),
+                self.iptv_channel_total(),
+            ),
+            "twitch" => sources_ui::twitch_status(self.twitch_favs.as_ref().ok().map(|v| v.len())),
+            "pluto" => sources_ui::pluto_status(self.pluto_channels.is_some(), self.pluto_count()),
+            "archive" => sources_ui::archive_status(),
+            _ => "not connected".to_string(),
+        }
+    }
+
+    /// Summed `iptv_sources.channel_count` (0 when the read failed) — the real
+    /// channel total behind the IPTV status line.
+    fn iptv_channel_total(&self) -> i64 {
+        self.iptv_sources
+            .as_ref()
+            .ok()
+            .map(|v| v.iter().map(|s| s.channel_count).sum())
+            .unwrap_or(0)
+    }
+
     /// A source page subtitle line (honest status recap).
     fn source_sub(&self, sp: sources_ui::SourcePage) -> String {
         match sp {
@@ -1771,9 +1884,7 @@ impl AppView {
                 self.stremio_configured.len(),
                 self.stremio_enabled
             ),
-            sources_ui::SourcePage::Iptv => {
-                sources_ui::iptv_status(self.iptv_sources.as_ref().ok().map(|v| v.len()))
-            }
+            sources_ui::SourcePage::Iptv => self.source_status_line("iptv"),
             sources_ui::SourcePage::Twitch => {
                 sources_ui::twitch_status(self.twitch_favs.as_ref().ok().map(|v| v.len()))
             }
@@ -1823,7 +1934,7 @@ impl AppView {
 
         let body: AnyElement = match sp {
             sources_ui::SourcePage::Stremio => self.stremio_body(window, cx),
-            sources_ui::SourcePage::Iptv => self.iptv_body(cx),
+            sources_ui::SourcePage::Iptv => self.iptv_body(window, cx),
             sources_ui::SourcePage::Twitch => self.twitch_body(window, cx),
             sources_ui::SourcePage::Pluto => self.pluto_body(cx),
             sources_ui::SourcePage::Archive => self.archive_body(window, cx),
@@ -1872,6 +1983,8 @@ impl AppView {
             SourceField::StremioTmdb => self.stremio_focus.clone(),
             SourceField::ArchiveQuery => self.archive_focus.clone(),
             SourceField::TwitchChannel => self.twitch_add_focus.clone(),
+            SourceField::IptvUrl => self.iptv_add_url_focus.clone(),
+            SourceField::IptvFile => self.iptv_add_file_focus.clone(),
         };
         let focused = focus_handle.is_focused(window);
         let empty = text.is_empty();
@@ -1882,6 +1995,8 @@ impl AppView {
                 SourceField::StremioTmdb => "src-stremio-input",
                 SourceField::ArchiveQuery => "src-archive-input",
                 SourceField::TwitchChannel => "src-twitch-input",
+                SourceField::IptvUrl => "src-iptv-url-input",
+                SourceField::IptvFile => "src-iptv-file-input",
             })
             .track_focus(&focus_handle)
             .flex()
@@ -1902,6 +2017,8 @@ impl AppView {
                     SourceField::StremioTmdb => this.stremio_focus.clone(),
                     SourceField::ArchiveQuery => this.archive_focus.clone(),
                     SourceField::TwitchChannel => this.twitch_add_focus.clone(),
+                    SourceField::IptvUrl => this.iptv_add_url_focus.clone(),
+                    SourceField::IptvFile => this.iptv_add_file_focus.clone(),
                 };
                 window.focus(&f, cx);
                 cx.notify();
@@ -1915,6 +2032,14 @@ impl AppView {
                             let ch = this.twitch_add.clone();
                             this.twitch_write(true, ch, cx);
                         }
+                        SourceField::IptvUrl => {
+                            let u = this.iptv_add_url.clone();
+                            this.iptv_add(true, u, cx);
+                        }
+                        SourceField::IptvFile => {
+                            let f = this.iptv_add_file.clone();
+                            this.iptv_add(false, f, cx);
+                        }
                     }
                     return;
                 }
@@ -1922,6 +2047,8 @@ impl AppView {
                     SourceField::StremioTmdb => &mut this.stremio_tmdb,
                     SourceField::ArchiveQuery => &mut this.archive_query,
                     SourceField::TwitchChannel => &mut this.twitch_add,
+                    SourceField::IptvUrl => &mut this.iptv_add_url,
+                    SourceField::IptvFile => &mut this.iptv_add_file,
                 };
                 if edit_line(buf, ev) {
                     cx.notify();
@@ -2102,7 +2229,7 @@ impl AppView {
 
     // ── IPTV page ────────────────────────────────────────────────────────────
 
-    fn iptv_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn iptv_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
 
@@ -2266,33 +2393,47 @@ impl AppView {
         }
         col = col.child(self.src_section("FAVOURITES", favbody.into_any_element()));
 
-        // Add-list buttons (honestly disabled — the core writes hub.db ungated).
+        // Add-list (gated through iptv_load_*_gated: WriteGate + pre-write backup).
+        let gate_open = writes::WriteGate::from_env().is_allowed();
         let add = div()
             .flex()
-            .flex_row()
-            .items_center()
+            .flex_col()
             .gap(px(8.))
-            .child(self.src_button(("src-iptv-add-url", 0), "+ Add list from URL".into(), cx, |this, cx| {
-                this.iptv_add_note(cx)
-            }))
-            .child(self.src_button(("src-iptv-add-file", 0), "Add from file".into(), cx, |this, cx| {
-                this.iptv_add_note(cx)
-            }));
-        col = col.child(self.src_section(
-            "ADD A LIST",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(add)
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(t.text_faint)
-                        .child(sources_ui::IPTV_ADD_DISABLED),
-                )
-                .into_any_element(),
-        ));
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.source_field(SourceField::IptvUrl, &self.iptv_add_url, "M3U / Xtream URL", window, cx))
+                    .child(self.src_button(("src-iptv-add-url", 0), "+ Add list from URL".into(), cx, |this, cx| {
+                        let u = this.iptv_add_url.clone();
+                        this.iptv_add(true, u, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.source_field(SourceField::IptvFile, &self.iptv_add_file, "path to a local .m3u file", window, cx))
+                    .child(self.src_button(("src-iptv-add-file", 0), "Add from file".into(), cx, |this, cx| {
+                        let f = this.iptv_add_file.clone();
+                        this.iptv_add(false, f, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_faint)
+                    .child(if gate_open {
+                        "Adding downloads the list and writes iptv_sources / iptv_channels through the write gate (pre-write backup of hub.db)."
+                    } else {
+                        "Adding needs GALAHUB_ALLOW_WRITES=1 and a restart — this build holds hub.db read-only."
+                    }),
+            );
+        col = col.child(self.src_section("ADD A LIST", add.into_any_element()));
         col.into_any_element()
     }
 
@@ -2617,9 +2758,10 @@ impl AppView {
     fn movy_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
-        for (i, lane) in movy::LANES.iter().enumerate() {
-            let speed = sources_ui::speed_line(&self.speed_samples, "movy");
-            let _ = i;
+        for lane in movy::LANES.iter() {
+            // A1-02: each lane shows its OWN measured speed (or the honest
+            // "no measurement yet") — never the single fastest-lane value.
+            let speed = sources_ui::lane_speed_line(&self.speed_samples, "movy", lane);
             rows = rows.child(
                 div()
                     .flex()
@@ -2675,7 +2817,7 @@ impl AppView {
                         .gap(px(10.))
                         .py(px(2.))
                         .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child(lane.clone()))
-                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sources_ui::speed_line(&self.speed_samples, "cinejoy"))),
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sources_ui::lane_speed_line(&self.speed_samples, "cinejoy", lane))),
                 );
             }
         }
@@ -2774,16 +2916,28 @@ impl AppView {
             cx.notify();
             return;
         }
-        match twitch::open_db() {
-            Ok(conn) => {
+        // Task item 11: route through the core write session so hub.db is backed
+        // up first (twitch::open_db would open read-write with no backup).
+        let backed = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match backed {
+            Ok((conn, backup)) => {
                 let res = if add {
                     twitch::twitch_add_favorite(&conn, &channel).map(|_| "added")
                 } else {
                     twitch::twitch_remove_favorite(&conn, &channel).map(|_| "removed")
                 };
+                let bak = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
                 match res {
                     Ok(what) => {
-                        self.source_note = Some(format!("Twitch favourite {what}: “{channel}”. hub.db updated."));
+                        self.source_note = Some(format!(
+                            "Twitch favourite {what}: “{channel}”. hub.db updated (pre-write backup {bak})."
+                        ));
                         if add {
                             self.twitch_add.clear();
                         }
@@ -2803,10 +2957,72 @@ impl AppView {
         cx.notify();
     }
 
-    /// IPTV add is disabled (the core writes hub.db ungated) — honest note.
-    fn iptv_add_note(&mut self, cx: &mut Context<Self>) {
-        self.source_note = Some(sources_ui::IPTV_ADD_DISABLED.into());
+    /// IPTV add through the gated core door (`iptv_load_*_gated`: WriteGate check +
+    /// pre-write hub.db backup + the write). Runs on a background thread because
+    /// URL loads fetch the playlist over the network.
+    fn iptv_add(&mut self, from_url: bool, input: String, cx: &mut Context<Self>) {
+        let input = input.trim().to_string();
+        if input.is_empty() {
+            self.source_note = Some(if from_url {
+                "IPTV: enter a playlist URL first.".into()
+            } else {
+                "IPTV: enter a path to a local .m3u file first.".into()
+            });
+            cx.notify();
+            return;
+        }
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.source_note = Some(sources_ui::IPTV_ADD_READONLY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        self.source_note = Some(if from_url {
+            "IPTV: loading the playlist and writing hub.db (backup first)…".into()
+        } else {
+            "IPTV: adding the local list and writing hub.db (backup first)…".into()
+        });
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let p = paths::default_db_path().map_err(|e| e.to_string())?;
+                let (conn, backup) = writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                    .map_err(|e| e.to_string())?;
+                let res = if from_url {
+                    iptv::iptv_load_url_gated(&conn, &writes::WriteGate::Allowed, &input, None)
+                } else {
+                    iptv::iptv_load_file_gated(&conn, &writes::WriteGate::Allowed, &input, None)
+                };
+                let bak = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                Ok::<_, String>((res, bak))
+            });
+            let outcome = work.await;
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok((Ok(r), bak)) => {
+                        view.source_note = Some(format!(
+                            "IPTV list added: “{}” — {} channels (source #{}). hub.db updated (pre-write backup {bak}).",
+                            r.name, r.channel_count, r.source_id
+                        ));
+                        if from_url { view.iptv_add_url.clear(); } else { view.iptv_add_file.clear(); }
+                        view.load();
+                        if let Some(id) = view.iptv_sel.or(Some(r.source_id)) {
+                            view.select_iptv(id, cx);
+                        }
+                    }
+                    Ok((Err(e), _)) => {
+                        view.source_note = Some(format!("IPTV list: nothing written — {e}"));
+                    }
+                    Err(e) => {
+                        view.source_note = Some(format!("IPTV list: nothing written — {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Pluto TV channel load (click-only network, background thread).
@@ -3230,7 +3446,9 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme.clone();
         let id = item.id;
-        let title = item.title.clone();
+        // L1/L2: clean the stored title (strip a duplicated quality tail, turn
+        // junk filenames/URLs into an honest label).
+        let title = titles::display_title(&item.title);
         let badge = library::badge(item);
         let active = self.selected == Some(id);
         let frac = progress.map(|p| p.fraction()).filter(|f| *f > 0.0);
@@ -3284,7 +3502,7 @@ impl AppView {
                         .bottom(px(6.))
                         .right(px(8.))
                         .text_size(px(10.))
-                        .text_color(t.ok)
+                        .text_color(t.watched)
                         .child("watched"),
                 )
             })
@@ -3355,7 +3573,10 @@ impl AppView {
                             .min_w(px(0.))
                             .text_size(px(12.))
                             .text_color(t.text)
-                            .overflow_hidden()
+                            // L3: clamp to 2 lines with an ellipsis so a long
+                            // junk title cannot draw past the card panel.
+                            .line_clamp(2)
+                            .text_ellipsis()
                             .child(title),
                     )
                     .child({
@@ -3562,8 +3783,10 @@ impl AppView {
                             .text_size(px(28.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.text)
-                            .overflow_hidden()
-                            .child(r.title.clone()),
+                            // L2: a stored junk name reads as an honest label.
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(titles::display_title(&r.title)),
                     )
                     .child(meta)
                     .when(!r.reason.is_empty(), |d| {
@@ -3655,7 +3878,7 @@ impl AppView {
                             .child(
                                 div()
                                     .flex().flex_col().flex_1().min_w(px(0.)).gap(px(5.))
-                                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(e.title.clone()))
+                                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).line_clamp(2).text_ellipsis().child(titles::display_title(&e.title)))
                                     .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sub))
                                     .child(
                                         div()
@@ -3699,12 +3922,9 @@ impl AppView {
         };
         col = col.child(self.home_section("CONTINUE WATCHING", cont));
 
-        // Downloads row (honest pointer to the wired Downloads tab)
-        let downloads = self.home_empty_card(
-            "",
-            "Nothing downloading. Start one from a Discover card's ⇩ button; the Downloads tab shows the live queue — no invented jobs here.",
-        );
-        col = col.child(self.home_section("DOWNLOADS", downloads));
+        // Downloads row (A1-01): derived from the real queue state, never a
+        // hard-coded "Nothing downloading".
+        col = col.child(self.home_section("DOWNLOADS", self.home_downloads_card()));
 
         // Live CPU/RAM footer (real Win32 counters)
         col = col.child(
@@ -3765,6 +3985,91 @@ impl AppView {
             .into_any_element()
     }
 
+    /// A1-01: the Home DOWNLOADS card is derived from the real downloads state,
+    /// never a hard-coded "Nothing downloading". It renders one of three honest
+    /// states — the service has not started (a neutral pointer, no claim), the
+    /// service is unavailable (the real error), or it is running (the live
+    /// `counts_line` plus the first active job titles and a queued count).
+    fn home_downloads_card(&self) -> AnyElement {
+        let t = self.theme.clone();
+        match &self.downloads {
+            DownloadsState::Unavailable(e) => {
+                self.home_error_card("Downloads service unavailable", e)
+            }
+            DownloadsState::Idle => self.home_empty_card(
+                "",
+                "The download queue is not running in this view. Open the Downloads tab (or a \
+                 Discover card's ⇩ button) to start it — nothing is invented here.",
+            ),
+            DownloadsState::Ready(_) => {
+                let c = self.downloads_queue.counts;
+                if c.active == 0 && c.queued == 0 {
+                    let done = c.completed + c.failed;
+                    let tail = if done == 0 {
+                        "nothing has run yet".to_string()
+                    } else {
+                        format!("{done} finished")
+                    };
+                    return self.home_empty_card(
+                        "",
+                        &format!(
+                            "0 active · 0 queued ({tail}). The live queue is on the Downloads \
+                             tab — no invented jobs here."
+                        ),
+                    );
+                }
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w(relative(1.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(counts_line(&c)),
+                    );
+                for card in self.downloads_queue.active.iter().take(3) {
+                    col = col.child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_dim)
+                            .overflow_hidden()
+                            .child(format!(
+                                "{} — {}",
+                                titles::display_title(&card.title),
+                                card.status_line
+                            )),
+                    );
+                }
+                let extra = c.active.saturating_sub(3);
+                if extra > 0 {
+                    col = col.child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_faint)
+                            .child(format!("+{extra} more active")),
+                    );
+                }
+                if c.queued > 0 {
+                    col = col.child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_faint)
+                            .child(format!("{} queued", c.queued)),
+                    );
+                }
+                col.into_any_element()
+            }
+        }
+    }
+
     fn home_error_card(&self, title: &str, msg: &str) -> AnyElement {
         let t = self.theme.clone();
         div()
@@ -3782,11 +4087,10 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Left SOURCES pane (H2, 240px): the known sources, each with its real
-    /// `source_speed` lanes when that table exists — otherwise an honest
-    /// "not connected" (the resolvers need the wry resolver host, W2-D). The
-    /// fastest measured lane gets the gold left edge. Nothing here invents an
-    /// "online" status.
+    /// Left SOURCES pane (H2, 240px): the known sources, each with the same
+    /// honest status the Sources tab and the source pages show (L4) plus its
+    /// real `source_speed` lanes when that table exists — nothing here invents
+    /// an "online" status or a count.
     fn render_discover_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let now = SystemTime::now()
@@ -3825,8 +4129,16 @@ impl AppView {
                 for g in discover::build_groups(rows, now) {
                     let glyph = g.glyph;
                     let label = g.label.clone();
-                    let status = g.status();
                     let has_lanes = !g.lanes.is_empty();
+                    // L4: a source with real measured lanes keeps its honest lane
+                    // summary; one without reuses the Sources-tab status text
+                    // (IPTV "1 source · 1519 ch", Twitch "2 favourites", …)
+                    // instead of a blanket "not connected".
+                    let status = if has_lanes {
+                        g.status()
+                    } else {
+                        self.source_status_line(&g.id)
+                    };
                     col = col.child(
                         div()
                             .flex()
@@ -3910,7 +4222,8 @@ impl AppView {
     ) -> AnyElement {
         let t = self.theme.clone();
         let id = item.id;
-        let title = item.title.clone();
+        // L1/L2: the visible card title is the cleaned display title.
+        let title = titles::display_title(&item.title);
         let badge = library::badge(item);
         let added = library::fmt_date(item.added_at);
         let sub = if added.is_empty() {
@@ -4063,7 +4376,9 @@ impl AppView {
                         div()
                             .text_size(px(12.))
                             .text_color(t.text)
-                            .overflow_hidden()
+                            // L3: 2-line clamp so a long title cannot overflow.
+                            .line_clamp(2)
+                            .text_ellipsis()
                             .child(title),
                     )
                     .child(div().text_size(px(10.5)).text_color(t.text_faint).child(sub)),
@@ -4467,10 +4782,24 @@ impl AppView {
         let (my, mm) = releases::shift_month(today.0, today.1, self.cal_month_offset);
         let total = rows.len();
         let tracked = rows.iter().filter(|w| w.watched).count();
-        let shown = releases::filter(&rows, self.cal_chip, &self.search);
-        let cells = releases::month_cells(my, mm, &rows, today);
+        // L5: the list must match the header's selected month. A search spans the
+        // whole watchlist; otherwise filter the chip result to `(my, mm)` and
+        // keep the rest as an honest count (so the panel never implies
+        // out-of-month rows are in scope).
         let searching = !self.search.trim().is_empty();
         let search_text = self.search.trim().to_string();
+        let all_shown = releases::filter(&rows, self.cal_chip, &self.search);
+        let shown: Vec<WatchItem> = if searching {
+            all_shown.clone()
+        } else {
+            all_shown
+                .iter()
+                .filter(|w| date_in_month(&w.release_date, my, mm))
+                .cloned()
+                .collect()
+        };
+        let outside = if searching { 0 } else { all_shown.len() - shown.len() };
+        let cells = releases::month_cells(my, mm, &rows, today);
 
         // Chips row: All, Movies, TV, Anime, Tracked + month pill on the right.
         let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
@@ -4487,7 +4816,10 @@ impl AppView {
                     .cursor_pointer()
                     .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
                     .when(!active, |d| {
-                        d.bg(t.bg2)
+                        // L6: unselected chips are recessed (page bg + hairline),
+                        // never a gold fill/outline — only the selected chip is
+                        // gold-filled, so the state is unmistakable.
+                        d.bg(t.bg)
                             .border_1()
                             .border_color(t.border)
                             .text_color(t.text_dim)
@@ -4526,7 +4858,10 @@ impl AppView {
                         this.cal_month_offset = 0;
                         cx.notify();
                     }))
-                    .child(format!("{month_pill} ▾")),
+                    // A1-08: no "▾" — there is no month dropdown. The ‹ › nav in
+                    // the panel shifts the month; this pill jumps back to the
+                    // current month.
+                    .child(month_pill.clone()),
             );
 
         // Left: month panel (280px).
@@ -4692,6 +5027,24 @@ impl AppView {
                     .child(note.clone()),
             );
         }
+        // L5: honest scope note — this list is filtered to the shown month.
+        if outside > 0 {
+            right_col = right_col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(10.5))
+                    .text_color(t.text_faint)
+                    .child(format!(
+                        "{outside} more {} outside {month_pill} — use ‹ › to step months.",
+                        if outside == 1 { "row is" } else { "rows are" }
+                    )),
+            );
+        }
         let mut list = div()
             .id("cal-scroll")
             .flex()
@@ -4706,6 +5059,11 @@ impl AppView {
                 format!("No releases match “{search_text}”.")
             } else if total == 0 {
                 "No rows in releases_watchlist yet — the Tauri app adds rows when you Track a release; this build can only flip the flag on rows that already exist.".to_string()
+            } else if outside > 0 {
+                format!(
+                    "No {} rows in {month_pill} — {outside} more outside this month.",
+                    self.cal_chip.label()
+                )
             } else {
                 format!("No {} rows in your watchlist.", self.cal_chip.label())
             };
@@ -6910,5 +7268,24 @@ mod tests {
         assert!(!is_direct_target("", false));
         assert!(!is_direct_target("tt0111161", false));
         assert!(!is_direct_target("nepu:abc", false));
+    }
+
+    #[test]
+    fn date_in_month_filters_year_month_and_keeps_undated_rows() {
+        // L5: the calendar list is scoped to the selected month.
+        assert!(date_in_month("2026-12-15", 2026, 12));
+        assert!(!date_in_month("2026-11-03", 2026, 12));
+        assert!(!date_in_month("2014-11-07", 2026, 12));
+        assert!(!date_in_month("2026-12-15", 2027, 12));
+        // A blank/malformed (TBA) date belongs to no month and stays visible.
+        assert!(date_in_month("", 2026, 12));
+        assert!(date_in_month("not a date", 2026, 12));
+    }
+
+    #[test]
+    fn new_display_title_helpers_are_reachable_from_the_shell() {
+        // The cards/spotlight route every title through `titles::display_title`.
+        assert_eq!(titles::display_title("X — Full HD · Full HD"), "X");
+        assert_eq!(titles::display_title("1234567890abcdef1234567890abcdef.mp4"), titles::UNTITLED_FILE);
     }
 }
