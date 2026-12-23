@@ -364,6 +364,48 @@ pub fn continue_watching(conn: &Connection, limit: i64) -> Result<Vec<HistoryEnt
     Ok(out)
 }
 
+/// One `source_speed` row (`docs/design/DOWNLOAD-ARBITRATION.md`): the EWMA
+/// throughput table the MP4 arbitration layer will maintain. Read-only here
+/// so the Discover lane pane can show measured speeds when the table exists.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpeedRow {
+    pub source: String,
+    pub lane: String,
+    pub ewma_mib_s: f64,
+    pub samples: i64,
+    pub last_probe: i64,
+    /// Unix seconds until which this lane is in cooldown after errors / 429.
+    pub fail_until: i64,
+}
+
+/// Rows of the `source_speed` table, sorted by `(source, lane)`. A hub.db that
+/// predates the arbitration table yields an empty list (honest "not measured
+/// yet" — the pane shows no fabricated speeds); other schema errors surface.
+pub fn source_speeds(conn: &Connection) -> Result<Vec<SpeedRow>, DbError> {
+    let fail_until = if has_column(conn, "source_speed", "fail_until") { "fail_until" } else { "0" };
+    let sql = format!(
+        "SELECT source, lane, ewma_mib_s, samples, last_probe, {fail_until} FROM source_speed ORDER BY source ASC, lane ASC"
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(e) => return Err(DbError::Query(e.to_string())),
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(SpeedRow {
+                source: r.get(0)?,
+                lane: r.get(1)?,
+                ewma_mib_s: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                samples: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                last_probe: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                fail_until: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            })
+        })
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| DbError::Query(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +747,54 @@ mod tests {
         let bare = Connection::open_in_memory().unwrap();
         assert!(continue_watching(&bare, 10).unwrap().is_empty());
     }
-}
 
+    #[test]
+    fn source_speeds_reads_rows_or_is_empty_without_table() {
+        let c = Connection::open_in_memory().unwrap();
+        // No table yet -> honest empty list, not an error.
+        assert!(source_speeds(&c).unwrap().is_empty());
+        c.execute_batch(
+            "CREATE TABLE source_speed (
+                source TEXT NOT NULL,
+                lane TEXT NOT NULL,
+                ewma_mib_s REAL NOT NULL,
+                samples INTEGER NOT NULL,
+                last_probe INTEGER NOT NULL,
+                fail_until INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (source, lane)
+             );
+             INSERT INTO source_speed VALUES
+               ('movy', 'seattle', 4.7, 12, 1700000000, 0),
+               ('cinejoy', 'polaris', 4.8, 30, 1700000100, 0),
+               ('nepu', 'default', 0.57, 4, 1700000200, 1700000900);",
+        )
+        .unwrap();
+        let rows = source_speeds(&c).unwrap();
+        assert_eq!(rows.len(), 3);
+        // Sorted by (source, lane).
+        assert_eq!(
+            rows.iter().map(|r| (r.source.as_str(), r.lane.as_str())).collect::<Vec<_>>(),
+            vec![("cinejoy", "polaris"), ("movy", "seattle"), ("nepu", "default")]
+        );
+        assert_eq!(rows[0].ewma_mib_s, 4.8);
+        assert_eq!(rows[0].samples, 30);
+        assert_eq!(rows[2].fail_until, 1700000900);
+    }
+
+    #[test]
+    fn source_speeds_tolerates_missing_fail_until_column() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE source_speed (
+                source TEXT NOT NULL, lane TEXT NOT NULL, ewma_mib_s REAL NOT NULL,
+                samples INTEGER NOT NULL, last_probe INTEGER NOT NULL,
+                PRIMARY KEY (source, lane)
+             );
+             INSERT INTO source_speed VALUES ('cinejoy', 'polaris', 4.8, 30, 1700000100);",
+        )
+        .unwrap();
+        let rows = source_speeds(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fail_until, 0);
+    }
+}

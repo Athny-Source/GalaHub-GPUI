@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use galahub_core::db::{self, HistoryEntry, LibraryItem, Recommendation, WatchProgress};
+use galahub_core::db::{self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchProgress};
 use galahub_core::paths;
 use galahub_core::system::{self, SystemSnapshot};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,6 +25,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, relative,
 };
 
+use crate::discover::{self, DiscoverChip, Sort};
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::theme::{self, Theme};
@@ -92,6 +93,17 @@ pub struct AppView {
     rec: Result<Option<Recommendation>, String>,
     /// Real unfinished `watch_history` rows, newest per path (Home).
     continue_rows: Result<Vec<HistoryEntry>, String>,
+    /// Real `source_speed` rows for the Discover lane pane (empty when the
+    /// table is absent -> honest "not connected" / "not measured yet").
+    speeds: Result<Vec<SpeedRow>, String>,
+    /// Discover (Movies) chip + sort state (U4).
+    discover_chip: DiscoverChip,
+    discover_sort: Sort,
+    /// Discover card under the pointer (hover actions render only for it).
+    discover_hover: Option<i64>,
+    /// Honest note from clicking PLAY / bookmark / download on a Discover card
+    /// (those actions wait for MP3 / U7 / MP4 — nothing is faked).
+    discover_note: Option<String>,
     /// Live CPU/RAM snapshot from Win32 (`None` = API unavailable).
     sys: Option<SystemSnapshot>,
     /// Now-playing state owned by MP3; nothing plays yet, so the floating
@@ -117,6 +129,11 @@ impl AppView {
             showcase: Showcase::default(),
             rec: Ok(None),
             continue_rows: Ok(Vec::new()),
+            speeds: Ok(Vec::new()),
+            discover_chip: DiscoverChip::Movie,
+            discover_sort: Sort::RecentlyAdded,
+            discover_hover: None,
+            discover_note: None,
             sys: None,
             player_playing: false,
             player_idle_secs: 0.0,
@@ -157,12 +174,14 @@ impl AppView {
                 }
                 self.rec = db::top_recommendation(&conn).map_err(|e| e.to_string());
                 self.continue_rows = db::continue_watching(&conn, 12).map_err(|e| e.to_string());
+                self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
             }
             Err(e) => {
                 self.library = Err(e.clone());
                 self.progress.clear();
                 self.rec = Err(e.clone());
-                self.continue_rows = Err(e);
+                self.continue_rows = Err(e.clone());
+                self.speeds = Err(e);
             }
         }
         self.sys = system::system_snapshot();
@@ -281,6 +300,8 @@ impl AppView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = id;
+                        this.discover_hover = None;
+                        this.discover_note = None;
                         this.player_idle_secs = 0.0;
                         if id == "home" {
                             this.sys = system::system_snapshot();
@@ -1134,6 +1155,472 @@ impl AppView {
             .into_any_element()
     }
 
+    /// Left SOURCES pane (H2, 240px): the known sources, each with its real
+    /// `source_speed` lanes when that table exists — otherwise an honest
+    /// "not connected" (resolvers arrive with the WebView2 host, M4). The
+    /// fastest measured lane gets the gold left edge. Nothing here invents an
+    /// "online" status.
+    fn render_discover_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(discover::SOURCES_PANE_W))
+            .gap(px(6.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_PANEL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .pb(px(4.))
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .child("SOURCES"),
+            );
+        match &self.speeds {
+            Err(e) => {
+                col = col.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.danger)
+                        .child(format!("source_speed unreadable: {e}")),
+                );
+            }
+            Ok(rows) => {
+                for g in discover::build_groups(rows, now) {
+                    let glyph = g.glyph;
+                    let label = g.label.clone();
+                    let status = g.status();
+                    let has_lanes = !g.lanes.is_empty();
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .pt(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(if has_lanes { t.accent } else { t.text_faint })
+                                    .child(glyph),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(label),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if has_lanes { t.text_dim } else { t.text_faint })
+                                    .child(status),
+                            ),
+                    );
+                    for l in g.lanes {
+                        let edge = if l.fastest { t.accent } else { t.bg2 };
+                        col = col.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .pl(px(10.))
+                                .py(px(4.))
+                                .rounded(px(8.))
+                                .bg(if l.fastest { t.accent_soft } else { t.bg2 })
+                                .border_1()
+                                .border_color(if l.fastest { t.accent } else { t.border })
+                                .child(div().w(px(2.)).h(px(14.)).rounded(px(1.)).bg(edge))
+                                .child(div().text_size(px(11.)).text_color(t.text_dim).child(l.lane))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(if l.measured { t.text } else { t.text_faint })
+                                        .child(l.status),
+                                ),
+                        );
+                    }
+                }
+                col = col.child(
+                    div()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(t.border)
+                        .text_size(px(10.5))
+                        .text_color(t.text_faint)
+                        .child("Resolvers (NEPU, Cinejoy, Movy) arrive with the WebView2 host in M4; speeds come from the real source_speed table when present."),
+                );
+            }
+        }
+        let _ = cx;
+        col.into_any_element()
+    }
+
+    /// One Discover wall tile (H2): 2:3 placeholder, quality pill top-right,
+    /// and — only while hovered — the bookmark + download round buttons
+    /// top-right and the gold PLAY bar across the bottom of the poster. The
+    /// three actions are honest: each says which milestone wires it instead of
+    /// pretending to play / bookmark / download.
+    fn render_discover_card(&self, item: &LibraryItem, hovered: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let id = item.id;
+        let title = item.title.clone();
+        let pill = discover::quality_pill(item);
+        let badge = library::badge(item);
+        let added = library::fmt_date(item.added_at);
+        let sub = if added.is_empty() {
+            badge.to_string()
+        } else {
+            format!("{badge} · Added {added}")
+        };
+        let mut poster = div()
+            .relative()
+            .w(relative(1.))
+            .aspect_ratio(2. / 3.)
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.bg2, 1.),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("no poster yet"),
+            );
+        if hovered {
+            let note_bm = "Bookmarking writes to hub.db and lands with the write milestone (U7) — nothing was written.".to_string();
+            let note_dl = "Downloads are wired in MP4 — the core queue (P8) is ported but not connected to this view yet.".to_string();
+            let note_play = "Playback needs the mpv player (MP1–MP3) — no player is wired in this build yet.".to_string();
+            poster = poster
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(("disc-bm", id as usize))
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(px(12.))
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.))
+                                .text_color(t.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg4).text_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.discover_note = Some(note_bm.clone());
+                                    cx.notify();
+                                }))
+                                .child("☆"),
+                        )
+                        .child(
+                            div()
+                                .id(("disc-dl", id as usize))
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(px(12.))
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.))
+                                .text_color(t.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg4).text_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.discover_note = Some(note_dl.clone());
+                                    cx.notify();
+                                }))
+                                .child("⇩"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("disc-play", id as usize))
+                        .absolute()
+                        .left(px(8.))
+                        .right(px(8.))
+                        .bottom(px(8.))
+                        .h(px(32.))
+                        .rounded(px(10.))
+                        .bg(t.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.on_accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.accent_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.discover_note = Some(note_play.clone());
+                            cx.notify();
+                        }))
+                        .child("▶ PLAY"),
+                );
+        } else if !pill.is_empty() {
+            poster = poster.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .child(pill),
+            );
+        }
+        div()
+            .id(("disc-card", id as usize))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(if hovered { t.bg4 } else { t.bg2 })
+            .border_1()
+            .border_color(if hovered { t.accent } else { t.border })
+            .overflow_hidden()
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                if *h {
+                    if this.discover_hover != Some(id) {
+                        this.discover_hover = Some(id);
+                        cx.notify();
+                    }
+                } else if this.discover_hover == Some(id) {
+                    this.discover_hover = None;
+                    cx.notify();
+                }
+            }))
+            .child(poster)
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .overflow_hidden()
+                            .child(title),
+                    )
+                    .child(div().text_size(px(10.5)).text_color(t.text_faint).child(sub)),
+            )
+            .into_any_element()
+    }
+
+    /// Discover / Movies page (H2): left SOURCES lane pane, chips starting at
+    /// Movie (no "All") + Sort control, full-width 5-col poster wall with
+    /// hover actions. No right detail sidebar. The wall filters real
+    /// `library_items` rows only — source search arrives with M4.
+    fn render_discover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let items: Vec<LibraryItem> = match &self.library {
+            Ok(v) => v.clone(),
+            Err(msg) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
+                    .into_any_element();
+            }
+        };
+        let pane = self.render_discover_pane(cx);
+
+        let filtered: Vec<LibraryItem> = items
+            .iter()
+            .filter(|i| self.discover_chip.matches(i))
+            .cloned()
+            .collect();
+        let sorted = self.discover_sort.apply(&filtered);
+        let total = items.len();
+        let shown_n = sorted.len();
+        let searching = !self.search.trim().is_empty();
+        let search_text = self.search.trim().to_string();
+
+        let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, chip) in discover::CHIPS.iter().enumerate() {
+            let chip = *chip;
+            let active = self.discover_chip == chip;
+            chip_row = chip_row.child(
+                div()
+                    .id(("dchip", i))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.discover_chip = chip;
+                        this.discover_note = None;
+                        cx.notify();
+                    }))
+                    .child(chip.label()),
+            );
+        }
+        let sort_label = format!("Sort: {} ▾", self.discover_sort.label());
+        let chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(chip_row)
+            .child(
+                div()
+                    .id("disc-sort")
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.discover_sort = this.discover_sort.next();
+                        cx.notify();
+                    }))
+                    .child(sort_label),
+            );
+
+        let mut col = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(10.)).child(chips);
+        if let Some(note) = &self.discover_note {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        let mut wall = div()
+            .id("discover-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        if sorted.is_empty() {
+            let msg = if searching {
+                format!("No items match “{search_text}”.")
+            } else {
+                format!(
+                    "No {} rows in your library yet. Source search (NEPU / Cinejoy / Movy) is not wired yet (M4) — this page filters your real library rows only.",
+                    self.discover_chip.label().to_lowercase()
+                )
+            };
+            wall = wall.child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.text_dim)
+                    .child(msg),
+            );
+        } else {
+            for row in library::card_rows(sorted, discover::WALL_COLS) {
+                let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
+                for it in &row {
+                    let hov = self.discover_hover == Some(it.id);
+                    r = r.child(self.render_discover_card(it, hov, cx));
+                }
+                wall = wall.child(r);
+            }
+        }
+        col = col.child(wall);
+
+        let sub = format!(
+            "{shown_n} shown · {total} in library · {} filter · sort: {}",
+            self.discover_chip.label(),
+            self.discover_sort.label()
+        );
+        let right = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(self.page_heading("Discover", Some(sub)))
+            .child(col);
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(14.))
+            .flex_1()
+            .min_h(px(0.))
+            .child(pane)
+            .child(right)
+            .into_any_element()
+    }
+
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let page = self.page;
@@ -1141,10 +1628,12 @@ impl AppView {
             self.render_library(cx)
         } else if page == "home" {
             self.render_home(cx)
+        } else if page == "movies" {
+            self.render_discover(cx)
         } else {
             let (title, note) = match page {
                 "calendar" => ("Calendar", "The airing/release calendar is not ported yet."),
-                "movies" | "tv" | "anime" => ("Discover", "Source resolution lives behind WebView2 (M4); not ported yet."),
+                "tv" | "anime" => ("Discover", "Source resolution lives behind WebView2 (M4); not ported yet."),
                 "sources" => ("Sources", "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4."),
                 "downloads" => ("Downloads", "The download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view."),
                 "settings" => ("Settings", "Settings pages are not ported yet."),
@@ -1232,6 +1721,16 @@ mod tests {
         // Default state: nothing playing -> hidden regardless of idle time.
         assert!(!player_bar_visible(false, 0.0));
         assert!(!player_bar_visible(false, 0.5));
+    }
+
+    #[test]
+    fn discover_page_defaults_to_movie_chip_and_recently_added() {
+        // H2: no "All" chip — the page opens on Movie, sorted newest first.
+        assert_eq!(discover::CHIPS[0], DiscoverChip::Movie);
+        assert_eq!(discover::SORTS[0], Sort::RecentlyAdded);
+        assert_eq!(discover::SOURCES[0].0, "nepu");
+        assert_eq!(discover::SOURCES_PANE_W, 240.0);
+        assert_eq!(discover::WALL_COLS, 5);
     }
 
     #[test]
