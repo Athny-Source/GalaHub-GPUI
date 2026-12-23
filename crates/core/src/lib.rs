@@ -16,6 +16,7 @@ pub mod mpv_ipc;
 pub mod mpv_window;
 pub mod organize;
 pub mod paths;
+pub mod player;
 pub mod poster_store;
 pub mod posters;
 pub mod subtitles;

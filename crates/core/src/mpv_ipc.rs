@@ -46,7 +46,7 @@ pub fn clamp_sub_delay(seconds: f64) -> f64 {
     seconds.clamp(-60.0, 60.0)
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaPrefs {
     /// mpv `alang` — preferred audio-language list, e.g. "jpn,eng" (empty = none).
     pub alang: String,
