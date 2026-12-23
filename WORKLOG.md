@@ -249,3 +249,8 @@ ResolverWebviews + resolve_and_play wired into Discover PLAY and the NEPU/Movy/C
 - Audit reports: docs/audit/A0-live-walkthrough.md (7 live bugs), A1-shell.md (12), A2-app-modules.md (8), A3-core-modules.md (8), A4-cross-cutting.md (7). No P0. 1 P1 core (organize UTF-8 panic), several P1 UI honesty bugs.
 - Fix wave committed c08f0a9 (core 476/3 ignored, app 203, zero warnings) + parent glue: downloads_runner/preview use build_download_args_for_input (local-only --enable-file-urls); IPTV '+ Add list' wired to iptv_load_url_gated/iptv_load_file_gated with WriteGate + backup; Library spotlight display title; L8 Discover SOURCES pane status clamped/wrapped; 'master' HLS names → 'Video stream'.
 - Still open (documented, not fixed): blocking resolve on UI thread (A2-01/A4 — KNOWN-LIMITATION block in resolver_host.rs); W2-D resolver path live-unverified; vendor/mpv/mpv.exe missing; no clippy for the pinned nightly.
+
+## 2026-12-23 21:35 — mpv vendored, clippy enabled, async-resolve refactor dispatched
+- vendor/mpv/mpv.exe (v0.42.0-269-gafd386480, shinchiro build 20261210) + d3dcompiler_43.dll extracted (gitignored). `mpv --version` OK.
+- clippy component added to E:/Perseus/spikes/_rustup nightly; workspace clippy run: 0 errors, 115 style warnings, none functional. Log triaged.
+- deleg_547b7945: async resolve refactor (Send PageBridge + UI-timer pump owning the 3 ResolverWebviews) in flight.

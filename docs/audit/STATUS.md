@@ -43,6 +43,6 @@ Fix wave: `deleg_bc11cc4f` (F1–F4) + parent glue. Gate after fixes: `galahub-c
 
 - **A2-01 / A4 P2 — resolve blocks the UI thread.** `ResolverWebviews` are `!Send` (WebView2 on the UI thread), `ResolverService` is straight-line sync → dozens of blocking evals per resolve. Documented as a KNOWN-LIMITATION block in `resolver_host.rs`; the fix is a shell-side stepped/async resolve state machine (next milestone).
 - **Live WebView2 resolver path unverified** (HWND-scoped pump, Cloudflare walls, mpv gets no source headers — `play_path` takes only a path; needs a header-aware loadfile pass).
-- **`vendor/mpv/mpv.exe` missing** → PLAY shows "mpv not found at D:/GalaHub-GPUI/vendor/mpv/mpv.exe". `tools/` has yt-dlp, ffmpeg, ffprobe.
-- **No clippy** installed for the pinned nightly; afloat.
+- ~~`vendor/mpv/mpv.exe` missing~~ — **fixed:** mpv v0.42.0-269-gafd386480 (shinchiro 20261210 build) + d3dcompiler_43.dll in `vendor/mpv/`; `tools/` has yt-dlp, ffmpeg, ffprobe.
+- ~~No clippy~~ — **fixed:** `rustup component add clippy` for the pinned nightly; `cargo clippy --workspace --all-targets` → 0 errors, 115 style warnings (collapsible_if 40, doc indentation 20, type_complexity 6, field_reassign 5, minor lints); triaged — none functional (the only two logic-shaped lints are benign: iptv.rs referer/referrer branches set different fields; discover.rs `!(mib_s > 0.0)` is the intended NaN-safe check).
 - **Concept gaps (intentional):** TV/Anime have no hero banner; Sources has no per-card toggles / "Fastest lanes" panel; Settings has no theme picker (honest read-only).

@@ -105,5 +105,5 @@ Each item: port the module from `E:/MediaHub/src-tauri/src/<name>.rs` into `crat
 - [x] **AUDIT1 route matrix** — done: docs/PARITY.md (296 real commands: 85 core-ported, 7 host-only, 2 dropped, 202 not-yet at audit time; 17 pages; gaps; methodology).
 
 - [x] **P3e core fix: IPTV/Stremio/Twitch writes behind WriteGate** — done (audit fix wave c08f0a9 + b7847d5): gated doors in iptv/stremio/subtitles/nepu/arbitration (WriteGate + backup_db + busy_timeout); old ungated writers refuse; twitch add/remove backed up via writes::open_write_session; IPTV '+ Add list from URL / from file' enabled in the shell through iptv_load_*_gated.
-- [ ] **P3f vendor binaries (partial)** — tools/ has yt-dlp.exe, ffmpeg.exe, ffprobe.exe (gitignored). STILL MISSING: vendor/mpv/mpv.exe — PLAY shows 'mpv not found at D:/GalaHub-GPUI/vendor/mpv/mpv.exe'. Fetch an mpv Windows build into vendor/mpv/ (or document a system install).
+- [x] **P3f vendor binaries** — done: tools/ has yt-dlp.exe, ffmpeg.exe, ffprobe.exe; vendor/mpv/ has mpv.exe (v0.42.0-269-gafd386480, shinchiro 20261210 build) + d3dcompiler_43.dll. All gitignored (tools/, vendor/).
 - [x] **DOC refresh** — PARITY.md pages rows for Sources/Downloads updated with a dated refresher note (command counts still the 16:26 audit; 'not-yet' bucket slightly overcounted).
