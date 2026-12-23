@@ -157,6 +157,13 @@ impl PlayerSession {
         self.ipc.loadfile(path, LoadMode::Replace)
     }
 
+    /// Set mpv's `force-media-title` (the label the UI shows for a resolved
+    /// stream whose URL is just plumbing).
+    pub fn set_media_title(&mut self, title: &str) -> Result<(), String> {
+        self.ipc
+            .set_property("force-media-title", serde_json::json!(title))
+    }
+
     /// Load `path` after setting mpv's `http-header-fields` to `headers` (the
     /// `Referer: …,User-Agent: …` string a resolver produced for a guarded
     /// stream). `None`/empty **clears** any headers a previous load set, so a

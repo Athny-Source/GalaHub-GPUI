@@ -387,6 +387,9 @@ pub struct AppView {
     /// Latest poll of the session (time/duration/paused/volume). `None` until
     /// the first poll after a load.
     player_state: Option<PlayState>,
+    /// Display title for the current load when it is a resolved stream (its URL
+    /// is plumbing, so the path alone would read as "Video stream").
+    player_label: Option<String>,
     /// Now-playing flag, kept true between polls so the pill and the mpv child
     /// window stay up; it only follows what mpv actually reports.
     player_playing: bool,
@@ -555,6 +558,7 @@ impl AppView {
             sys: None,
             player: None,
             player_state: None,
+            player_label: None,
             player_playing: false,
             video_active: false,
             posters_started: false,
@@ -1196,7 +1200,7 @@ impl AppView {
     /// is ever faked. `history_upsert` runs when playback actually starts (the
     /// first active poll), through the U7 write gate.
     fn play_path(&mut self, path: String, cx: &mut Context<Self>) {
-        self.play_path_with_headers(path, None, cx);
+        self.play_path_with_headers(path, None, None, cx);
     }
 
     /// [`Self::play_path`] with optional resolver `http-header-fields`
@@ -1206,8 +1210,10 @@ impl AppView {
         &mut self,
         path: String,
         headers: Option<String>,
+        label: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.player_label = label;
         let exe = player_bar::mpv_exe_path();
         if !exe.is_file() {
             if let Some(mut s) = self.player.take() {
@@ -1244,6 +1250,9 @@ impl AppView {
             },
         };
         let hdr = headers.as_deref().filter(|h| !h.trim().is_empty());
+        if let Some(l) = self.player_label.clone() {
+            let _ = session.set_media_title(&l);
+        }
         if let Err(e) = session.load_with_headers(&path, hdr) {
             self.player_note = Some(format!("load failed: {e}"));
             self.player = Some(session);
@@ -1504,7 +1513,7 @@ impl AppView {
                 // outcome is otherwise only visible as a transient note.
                 eprintln!("[resolve] PLAYABLE {title}: {note}");
                 self.set_resolver_note(note);
-                self.play_path_with_headers(url, Some(headers), cx);
+                self.play_path_with_headers(url, Some(headers), Some(title.to_string()), cx);
             }
             ResolveOutcome::Failed { attempts } => {
                 let note = failed_note(title, &attempts);
@@ -1742,7 +1751,10 @@ impl AppView {
         duration_sec: f64,
         completed: bool,
     ) -> String {
-        let title = titles::display_title(&player_bar::media_title(path));
+        let title = match &self.player_label {
+            Some(l) if !l.trim().is_empty() => l.clone(),
+            _ => titles::display_title(&player_bar::media_title(path)),
+        };
         if !writes::WriteGate::from_env().is_allowed() {
             return format!("Playing “{title}”: {}", player_bar::HISTORY_GATE_OFF_NOTE);
         }
@@ -3961,13 +3973,22 @@ impl AppView {
                 if !picked.is_empty() {
                     meta = meta.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(picked));
                 }
+                // Real poster art for the spotlight when the cache holds it (the
+                // recommendation's TMDB poster URL is fetched at startup).
+                let hero_art = r
+                    .poster
+                    .as_deref()
+                    .and_then(|u| art::poster_for_url(&self.art_root, u));
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .w(relative(1.))
+                    .min_h(px(238.))
                     .p(px(24.))
                     .rounded(px(20.))
+                    .overflow_hidden()
                     .border_1()
                     .border_color(t.border)
                     .bg(linear_gradient(
@@ -4002,12 +4023,36 @@ impl AppView {
                                 .child(r.reason.clone()),
                         )
                     })
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(t.text_faint)
-                            .child("Poster art shows once the cache holds a poster for this title (Settings → poster cache); a gradient stands in until then — no fake image."),
-                    )
+                    .when(hero_art.is_none(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(t.text_faint)
+                                .child("Poster art shows once the cache holds a poster for this title (Settings → poster cache); a gradient stands in until then — no fake image."),
+                        )
+                    })
+                    .when(hero_art.is_some(), |d| {
+                        let file = hero_art.clone().unwrap();
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(20.))
+                                .right(px(24.))
+                                .w(px(132.))
+                                .h(px(198.))
+                                .rounded(px(12.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(t.border)
+                                .child(
+                                    img(file)
+                                        .w(relative(1.))
+                                        .h(relative(1.))
+                                        .object_fit(ObjectFit::Cover)
+                                        .image_cache(&self.art_cache),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
             Ok(None) => self.home_empty_card(

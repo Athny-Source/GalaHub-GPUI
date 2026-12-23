@@ -277,3 +277,5 @@ Fixed the live resolver/playback failures from the 22:05 round. Code: `crates/ap
 - **Home:** Source Hubs row removed; new "PICKED FOR YOU" row below Continue Watching from new `db::recommendations` (all rows, newest run first; +reader/tests), poster art by URL, reason line, source pill, click → resolve/play. `home::SOURCE_TILES`/`SourceTile` + its test removed.
 - Removed the temporary `[play] url=…` eprintln (kept `[resolve] PLAYABLE/FAILED`).
 - Gate: core 490 passed / 3 ignored; app 217 passed; `cargo check --workspace --all-targets` 0 warnings.
+
+- 22:15 cosmetic follow-ups: Home spotlight shows the recommendation poster art (clipped inside the hero) and drops the stale "Poster art shows once…" hint when art exists; resolved streams now carry a display label (`player_label` + mpv force-media-title) so the playing note reads the movie title instead of "Video stream". Live: spotlight poster rendered; resolved via cinejoy (1080p) again with the video child visible (IsWindowVisible=1). core 490/3, app 217, zero warnings.
