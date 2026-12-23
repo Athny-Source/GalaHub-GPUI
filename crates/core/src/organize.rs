@@ -10,11 +10,14 @@
 //! - `RenameProposal` preview: `propose_renames_with(dir, provider, tmdb_key)`
 //!   — scans, asks the providers, NEVER moves or writes anything.
 //!
-//! NOT ported yet: `apply_renames`, `organize_journal` list/revert — every
-//! applied rename is journaled in hub.db and repoints library rows in the same
-//! transaction, so that half waits for the write milestone U7 (queue item P3c).
+//! Also ported — the write half (P3c): `apply_renames`, `organize_journal_list`
+//! and `organize_revert`. Every applied rename is journaled in hub.db and
+//! repoints its `library_items` row in the same transaction; all hub.db writes
+//! go through `crate::writes` (the `WriteGate` refuses before touching anything
+//! when closed, `backup_db` snapshots hub.db first).
 //!
-//! No DB handle, no global state: the caller owns the provider and the key.
+//! No DB handle, no global state: the caller owns the provider, the db path,
+//! the gate and the clock.
 
 use serde::Serialize;
 
@@ -362,6 +365,27 @@ pub struct ApplyReport {
     pub renamed: Vec<RenameEntry>,
     pub skipped: usize,
     pub errors: Vec<String>,
+    /// Per-proposal outcome, in input order, so the UI can report honestly
+    /// which entries applied, which were skipped and which failed (and why).
+    pub results: Vec<ApplyEntryResult>,
+}
+
+/// What happened to one proposal during [`apply_renames`] / [`organize_revert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ApplyStatus {
+    Applied,
+    Skipped,
+    Failed,
+}
+
+/// One proposal's honest outcome.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApplyEntryResult {
+    pub from: String,
+    pub to: String,
+    pub status: ApplyStatus,
+    /// Present for `Skipped`/`Failed`: the reason (never a silent bool).
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1202,5 +1226,666 @@ mod propose_tests {
         assert_eq!(mv.title, "Unknown.2020");
         assert_eq!(mv.to, mv.from);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ===========================================================================
+// Apply + revert — the P3c write half. Ported from the reference
+// `apply_renames_impl` / `organize_journal_list` / `revert_impl`, but with the
+// Tauri globals removed: the caller passes the hub.db path, a [`WriteGate`] and
+// the current unix time. Every hub.db mutation reuses writes.rs conventions —
+// the gate refuses (before any file is touched) when closed, and `backup_db`
+// snapshots hub.db first. Each applied move is journaled and repoints the
+// matching `library_items.path` row in the SAME transaction.
+//
+// Differences from the reference, per the port brief:
+// - a taken destination is resolved to a NON-OVERWRITE numbered target
+//   (`name (1).mkv`) instead of refusing the whole entry;
+// - every entry is reported honestly (Applied / Skipped / Failed + reason) in
+//   `ApplyReport::results`, not collapsed to a bool.
+// ===========================================================================
+
+use rusqlite::{params, Connection};
+
+use crate::writes::{self, has_table, WriteError, WriteGate};
+
+/// Revertable journal schema (reference `organize_journal`).
+const JOURNAL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS organize_journal (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id  TEXT    NOT NULL,
+        from_path TEXT    NOT NULL,
+        to_path   TEXT    NOT NULL,
+        ts        INTEGER NOT NULL,
+        reverted  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_organize_batch ON organize_journal(batch_id);";
+
+/// True when a filesystem error means source and destination are on different
+/// volumes, which a plain `rename` cannot span: `EXDEV` on Unix (18) and
+/// `ERROR_NOT_SAME_DEVICE` on Windows (17); message checks are a fallback.
+fn is_cross_device(e: &std::io::Error) -> bool {
+    if matches!(e.raw_os_error(), Some(18) | Some(17)) {
+        return true;
+    }
+    let m = e.to_string().to_ascii_lowercase();
+    m.contains("cross-device")
+        || m.contains("cross device")
+        || m.contains("not the same device")
+        || m.contains("different disk")
+        || m.contains("different volume")
+}
+
+/// Move `from` to `to`. A same-volume `rename` is used when possible; a
+/// cross-volume move falls back to `copy` + `remove_file` (never a half-state:
+/// a failed copy leaves the source untouched). The caller guarantees `to` does
+/// not already exist.
+fn move_file(from: &Path, to: &Path) -> Result<(), String> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if is_cross_device(&e) => {
+            std::fs::copy(from, to)
+                .map_err(|ce| format!("cross-volume copy {} -> {}: {ce}", from.display(), to.display()))?;
+            std::fs::remove_file(from).map_err(|re| {
+                format!(
+                    "cross-volume move: copied {} -> {} but could not remove the source ({re})",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// `to` itself when free, otherwise `to (N)` inserted before the extension
+/// until a free name is found — the guard against ever overwriting a file.
+fn unique_target(to: &Path) -> PathBuf {
+    if !to.exists() {
+        return to.to_path_buf();
+    }
+    let parent = to.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = to.extension().map(|e| e.to_string_lossy().into_owned());
+    let mut n = 1u32;
+    loop {
+        let name = match &ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let cand = parent.join(name);
+        if !cand.exists() {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Open hub.db read-only (never creates it). Used to read journal rows before
+/// deciding whether an apply/revert actually has write work.
+fn open_ro(db: &Path) -> Result<Connection, WriteError> {
+    if !db.is_file() {
+        return Err(WriteError::DbMissing(db.display().to_string()));
+    }
+    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| WriteError::Db(format!("{}: {e}", db.display())))
+}
+
+/// Journal one applied rename and repoint its `library_items` row in one
+/// transaction (treat failure as fatal — never `let _ =`).
+fn journal_and_repoint(
+    conn: &Connection,
+    batch_id: &str,
+    from: &str,
+    to: &str,
+    has_library: bool,
+    now_unix: i64,
+) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("organize journal tx: {e}"))?;
+    tx.execute(
+        "INSERT INTO organize_journal (batch_id, from_path, to_path, ts, reverted)
+         VALUES (?1, ?2, ?3, ?4, 0)",
+        params![batch_id, from, to, now_unix],
+    )
+    .map_err(|e| format!("organize journal insert: {e}"))?;
+    if has_library {
+        tx.execute(
+            "UPDATE library_items SET path = ?1 WHERE path = ?2",
+            params![to, from],
+        )
+        .map_err(|e| format!("organize library path update: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("organize journal commit: {e}"))
+}
+
+fn entry_result(
+    from: &str,
+    to: &str,
+    status: ApplyStatus,
+    reason: Option<String>,
+) -> ApplyEntryResult {
+    ApplyEntryResult {
+        from: from.to_string(),
+        to: to.to_string(),
+        status,
+        reason,
+    }
+}
+
+fn empty_report(batch_id: String) -> ApplyReport {
+    ApplyReport {
+        batch_id,
+        renamed: Vec::new(),
+        skipped: 0,
+        errors: Vec::new(),
+        results: Vec::new(),
+    }
+}
+
+/// Apply accepted proposals: create the `Show/Season NN/` tree and move each
+/// file. NEVER deletes or overwrites — a taken destination is numbered. Each
+/// applied rename is journaled and its library row repointed in one
+/// transaction. Gate closed -> [`WriteError::Disabled`] before anything is
+/// touched; hub.db is backed up once before the batch.
+pub fn apply_renames(
+    db: &Path,
+    gate: WriteGate,
+    proposals: &[RenameProposal],
+    now_unix: i64,
+) -> Result<ApplyReport, WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    let batch_id = format!("{}-{}", now_unix, std::process::id());
+    let mut report = empty_report(batch_id.clone());
+
+    // Nothing to move (every entry is a self-rename): report and touch nothing.
+    if !proposals.iter().any(|p| p.from != p.to) {
+        for p in proposals {
+            report.skipped += 1;
+            report.results.push(entry_result(
+                &p.from,
+                &p.to,
+                ApplyStatus::Skipped,
+                Some("source and destination are the same".into()),
+            ));
+        }
+        return Ok(report);
+    }
+
+    // Gate is open and there is real work: open once and back up hub.db before
+    // any move, so the batch shares a single pre-write backup.
+    let (conn, _backup) = writes::open_write_session(db, gate, now_unix)?;
+    conn.execute_batch(JOURNAL_SCHEMA)
+        .map_err(|e| WriteError::Db(format!("create organize_journal: {e}")))?;
+    let has_library = has_table(&conn, "library_items")?;
+
+    for p in proposals {
+        if p.from == p.to {
+            report.skipped += 1;
+            report.results.push(entry_result(
+                &p.from,
+                &p.to,
+                ApplyStatus::Skipped,
+                Some("source and destination are the same".into()),
+            ));
+            continue;
+        }
+        let from = PathBuf::from(&p.from);
+        let to = PathBuf::from(&p.to);
+        if !from.exists() {
+            let reason = format!("source missing: {}", p.from);
+            report.errors.push(reason.clone());
+            report.results.push(entry_result(&p.from, &p.to, ApplyStatus::Failed, Some(reason)));
+            continue;
+        }
+        let target = unique_target(&to);
+        if let Some(parent) = target.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let reason = format!("mkdir {}: {e}", parent.display());
+                report.errors.push(reason.clone());
+                report.results.push(entry_result(&p.from, &p.to, ApplyStatus::Failed, Some(reason)));
+                continue;
+            }
+        }
+        let dest = target.to_string_lossy().into_owned();
+        match move_file(&from, &target) {
+            Ok(()) => match journal_and_repoint(&conn, &batch_id, &p.from, &dest, has_library, now_unix) {
+                Ok(()) => {
+                    report.renamed.push(RenameEntry { from: p.from.clone(), to: dest.clone() });
+                    report.results.push(entry_result(&p.from, &dest, ApplyStatus::Applied, None));
+                }
+                Err(e) => match move_file(&target, &from) {
+                    Ok(()) => {
+                        let reason = format!(
+                            "moved {} -> {} but the journal/library update failed ({e}); \
+                             the file was moved BACK and left unchanged",
+                            p.from, dest
+                        );
+                        report.errors.push(reason.clone());
+                        report.results.push(entry_result(&p.from, &dest, ApplyStatus::Failed, Some(reason)));
+                    }
+                    Err(rb) => {
+                        let reason = format!(
+                            "moved {} -> {} but the journal/library update failed ({e}); \
+                             the file is now at {} and could NOT be moved back ({rb}) — \
+                             it is NOT journaled for undo",
+                            p.from, dest, dest
+                        );
+                        report.errors.push(reason.clone());
+                        report.results.push(entry_result(&p.from, &dest, ApplyStatus::Failed, Some(reason)));
+                    }
+                },
+            }
+            Err(e) => {
+                let reason = format!("rename {} -> {}: {e}", p.from, p.to);
+                report.errors.push(reason.clone());
+                report.results.push(entry_result(&p.from, &p.to, ApplyStatus::Failed, Some(reason)));
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// List the journal, newest first. A hub.db without the table yet (nothing
+/// applied) is an empty list, not an error.
+pub fn organize_journal_list(conn: &Connection) -> Result<Vec<JournalEntry>, String> {
+    let mut stmt = match conn.prepare(
+        "SELECT id, batch_id, from_path, to_path, ts, reverted
+           FROM organize_journal ORDER BY id DESC",
+    ) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(e) => return Err(format!("journal prepare: {e}")),
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(JournalEntry {
+                id: r.get(0)?,
+                batch_id: r.get(1)?,
+                from_path: r.get(2)?,
+                to_path: r.get(3)?,
+                ts: r.get(4)?,
+                reverted: r.get::<_, i64>(5)? != 0,
+            })
+        })
+        .map_err(|e| format!("journal query: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("journal rows: {e}"))
+}
+
+/// Pending (not-yet-reverted) journal rows for `batch_id`, newest first.
+fn revert_entries(db: &Path, batch_id: &str) -> Result<Vec<(i64, String, String)>, WriteError> {
+    let conn = open_ro(db)?;
+    let mut stmt = match conn.prepare(
+        "SELECT id, from_path, to_path FROM organize_journal
+          WHERE batch_id = ?1 AND reverted = 0 ORDER BY id DESC",
+    ) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(e) => return Err(WriteError::Db(format!("revert prepare: {e}"))),
+    };
+    let rows = stmt
+        .query_map(params![batch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| WriteError::Db(format!("revert query: {e}")))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| WriteError::Db(format!("revert rows: {e}")))
+}
+
+/// Undo everything applied in `batch_id`: move each journaled file back to its
+/// original path (numbered if that path is now taken — never overwriting),
+/// mark the row reverted and repoint its library row in one transaction. Gated
+/// + backed up like any other write; a batch with nothing pending returns
+/// without opening for write.
+pub fn organize_revert(
+    db: &Path,
+    gate: WriteGate,
+    batch_id: &str,
+    now_unix: i64,
+) -> Result<ApplyReport, WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    let entries = revert_entries(db, batch_id)?;
+    if entries.is_empty() {
+        return Ok(empty_report(batch_id.to_string()));
+    }
+    let (conn, _backup) = writes::open_write_session(db, gate, now_unix)?;
+    let has_library = has_table(&conn, "library_items")?;
+    let mut report = empty_report(batch_id.to_string());
+
+    for (id, from_orig, to_moved) in entries {
+        let to_p = PathBuf::from(&to_moved);
+        let from_p = PathBuf::from(&from_orig);
+        if !to_p.exists() {
+            let reason = format!("cannot revert, moved file missing: {to_moved}");
+            report.errors.push(reason.clone());
+            report.results.push(entry_result(&to_moved, &from_orig, ApplyStatus::Failed, Some(reason)));
+            continue;
+        }
+        let target = unique_target(&from_p);
+        let restored = target.to_string_lossy().into_owned();
+        if let Some(parent) = target.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let reason = format!("mkdir {}: {e}", parent.display());
+                report.errors.push(reason.clone());
+                report.results.push(entry_result(&to_moved, &from_orig, ApplyStatus::Failed, Some(reason)));
+                continue;
+            }
+        }
+        match move_file(&to_p, &target) {
+            Ok(()) => {
+                let persisted = (|| -> Result<(), String> {
+                    let tx = conn.unchecked_transaction().map_err(|e| format!("revert tx: {e}"))?;
+                    tx.execute("UPDATE organize_journal SET reverted = 1 WHERE id = ?1", params![id])
+                        .map_err(|e| format!("revert journal update: {e}"))?;
+                    if has_library {
+                        tx.execute(
+                            "UPDATE library_items SET path = ?1 WHERE path = ?2",
+                            params![restored, to_moved],
+                        )
+                        .map_err(|e| format!("revert library path update: {e}"))?;
+                    }
+                    tx.commit().map_err(|e| format!("revert commit: {e}"))
+                })();
+                match persisted {
+                    Ok(()) => {
+                        report.renamed.push(RenameEntry { from: to_moved.clone(), to: restored.clone() });
+                        report.results.push(entry_result(&to_moved, &restored, ApplyStatus::Applied, None));
+                    }
+                    Err(e) => match move_file(&target, &to_p) {
+                        Ok(()) => {
+                            let reason = format!(
+                                "reverted {to_moved} -> {restored} but the journal/library update failed ({e}); \
+                                 the file was moved back to {to_moved}"
+                            );
+                            report.errors.push(reason.clone());
+                            report.results.push(entry_result(&to_moved, &restored, ApplyStatus::Failed, Some(reason)));
+                        }
+                        Err(rb) => {
+                            let reason = format!(
+                                "reverted {to_moved} -> {restored} but the journal/library update failed ({e}); \
+                                 the file is now at {restored} and could NOT be moved back ({rb})"
+                            );
+                            report.errors.push(reason.clone());
+                            report.results.push(entry_result(&to_moved, &restored, ApplyStatus::Failed, Some(reason)));
+                        }
+                    },
+                }
+            }
+            Err(e) => {
+                let reason = format!("revert {to_moved} -> {from_orig}: {e}");
+                report.errors.push(reason.clone());
+                report.results.push(entry_result(&to_moved, &from_orig, ApplyStatus::Failed, Some(reason)));
+            }
+        }
+    }
+    Ok(report)
+}
+
+// ===========================================================================
+// Apply + revert tests (temp dirs, temp SQLite hub.db — never the real one).
+// ===========================================================================
+
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+
+    const NOW: i64 = 1_798_000_000;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "galahub_apply_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_test()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn now_unix_test() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// A minimal hub.db holding the reference `library_items` shape.
+    fn seed_db_with_library(db: &Path, paths: &[&str]) {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE library_items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'video',
+                 added_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (i, p) in paths.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO library_items (path, title, kind, added_at) VALUES (?1, ?2, 'video', ?3)",
+                params![p, format!("Item {i}"), 100i64],
+            )
+            .unwrap();
+        }
+    }
+
+    fn library_paths(db: &Path) -> Vec<String> {
+        Connection::open(db)
+            .unwrap()
+            .prepare("SELECT path FROM library_items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn prop(from: &str, to: &str) -> RenameProposal {
+        RenameProposal {
+            from: from.into(),
+            to: to.into(),
+            show: "Severance".into(),
+            season: Some(1),
+            episode: Some(1),
+            source: "tvmaze".into(),
+            confidence: "high".into(),
+            kind: "episode".into(),
+            matched: true,
+            title: "Episode 1".into(),
+            note: "test".into(),
+        }
+    }
+
+    #[test]
+    fn apply_happy_path_moves_file_updates_library_backs_up_and_journals() {
+        let root = temp_root("happy");
+        let db = root.join("hub.db");
+        let src = root.join("Severance.S01E01.mkv");
+        std::fs::write(&src, b"video").unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+        let dst = root.join("Severance").join("Season 01").join("Severance S01E01.mkv");
+        let dst_s = dst.to_string_lossy().into_owned();
+        seed_db_with_library(&db, &[&src_s]);
+
+        let report = apply_renames(&db, WriteGate::Allowed, &[prop(&src_s, &dst_s)], NOW).unwrap();
+        assert_eq!(report.renamed.len(), 1, "errors: {:?}", report.errors);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.results[0].status, ApplyStatus::Applied);
+        assert_eq!(report.renamed[0].to, dst_s);
+        assert!(dst.exists());
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"video");
+        // library row follows the file.
+        assert_eq!(library_paths(&db), vec![dst_s.clone()]);
+        // journaled, newest first.
+        let conn = Connection::open(&db).unwrap();
+        let journal = organize_journal_list(&conn).unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].from_path, src_s);
+        assert_eq!(journal[0].to_path, dst_s);
+        assert!(!journal[0].reverted);
+        // a backup exists next to the db.
+        assert_eq!(crate::writes::list_backups(&db).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_is_taken_before_apply() {
+        let root = temp_root("backup");
+        let db = root.join("hub.db");
+        let src = root.join("a.mkv");
+        std::fs::write(&src, b"x").unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+        let dst_s = root.join("sub").join("a.mkv").to_string_lossy().into_owned();
+        seed_db_with_library(&db, &[&src_s]);
+
+        apply_renames(&db, WriteGate::Allowed, &[prop(&src_s, &dst_s)], NOW).unwrap();
+        let backups = crate::writes::list_backups(&db);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            backups[0].file_name().unwrap().to_string_lossy(),
+            crate::writes::backup_name(NOW)
+        );
+        // The backup holds the PRE-write state: library still points at the old
+        // path and no journal row exists yet.
+        assert_eq!(library_paths(&backups[0]), vec![src_s]);
+        assert!(!crate::writes::has_table(&Connection::open(&backups[0]).unwrap(), "organize_journal").unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn destination_collision_is_numbered_not_overwritten() {
+        let root = temp_root("collision");
+        let db = root.join("hub.db");
+        let src = root.join("Severance.S01E01.mkv");
+        std::fs::write(&src, b"new").unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+        let dst = root.join("Severance").join("Season 01").join("Severance S01E01.mkv");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, b"existing").unwrap();
+        let dst_s = dst.to_string_lossy().into_owned();
+        seed_db_with_library(&db, &[&src_s]);
+
+        let report = apply_renames(&db, WriteGate::Allowed, &[prop(&src_s, &dst_s)], NOW).unwrap();
+        assert_eq!(report.renamed.len(), 1, "errors: {:?}", report.errors);
+        let numbered = report.renamed[0].to.clone();
+        assert!(numbered.ends_with("Severance S01E01 (1).mkv"), "GOT {numbered}");
+        // The pre-existing destination is untouched; the source moved to the number.
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&numbered).unwrap(), b"new");
+        assert!(!src.exists());
+        assert_eq!(library_paths(&db), vec![numbered]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_restores_paths_and_library_rows() {
+        let root = temp_root("revert");
+        let db = root.join("hub.db");
+        let src = root.join("Severance.S01E01.mkv");
+        std::fs::write(&src, b"v").unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+        let dst_s = root.join("Severance").join("Season 01").join("Severance S01E01.mkv")
+            .to_string_lossy().into_owned();
+        seed_db_with_library(&db, &[&src_s]);
+
+        let applied = apply_renames(&db, WriteGate::Allowed, &[prop(&src_s, &dst_s)], NOW).unwrap();
+        assert_eq!(applied.renamed.len(), 1);
+
+        let rev = organize_revert(&db, WriteGate::Allowed, &applied.batch_id, NOW + 10).unwrap();
+        assert_eq!(rev.renamed.len(), 1, "errors: {:?}", rev.errors);
+        assert!(rev.errors.is_empty());
+        assert!(src.exists());
+        assert!(!Path::new(&dst_s).exists());
+        assert_eq!(std::fs::read(&src).unwrap(), b"v");
+        assert_eq!(library_paths(&db), vec![src_s.clone()]);
+        let conn = Connection::open(&db).unwrap();
+        assert!(organize_journal_list(&conn).unwrap()[0].reverted);
+        // Reverting again is a no-op (row already reverted).
+        let again = organize_revert(&db, WriteGate::Allowed, &applied.batch_id, NOW + 20).unwrap();
+        assert!(again.renamed.is_empty() && again.results.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_closed_writes_nothing_and_changes_no_file() {
+        let root = temp_root("gate");
+        let db = root.join("hub.db");
+        let src = root.join("a.mkv");
+        std::fs::write(&src, b"x").unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+        let dst_s = root.join("sub").join("a.mkv").to_string_lossy().into_owned();
+        seed_db_with_library(&db, &[&src_s]);
+        let before = std::fs::read(&db).unwrap();
+
+        let e = apply_renames(&db, WriteGate::Disabled, &[prop(&src_s, &dst_s)], NOW).unwrap_err();
+        assert!(matches!(e, WriteError::Disabled));
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(crate::writes::list_backups(&db).is_empty());
+        assert!(src.exists());
+        assert!(!Path::new(&dst_s).exists());
+
+        let e = organize_revert(&db, WriteGate::Disabled, "batch", NOW).unwrap_err();
+        assert!(matches!(e, WriteError::Disabled));
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_source_is_reported_as_failure_not_panic() {
+        let root = temp_root("missing");
+        let db = root.join("hub.db");
+        seed_db_with_library(&db, &[]);
+        let gone = root.join("not-there.mkv").to_string_lossy().into_owned();
+        let dst_s = root.join("sub").join("x.mkv").to_string_lossy().into_owned();
+
+        let report = apply_renames(&db, WriteGate::Allowed, &[prop(&gone, &dst_s)], NOW).unwrap();
+        assert!(report.renamed.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("source missing"), "{}", report.errors[0]);
+        assert_eq!(report.results[0].status, ApplyStatus::Failed);
+        assert!(report.results[0].reason.as_deref().unwrap().contains("source missing"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn self_renames_are_skipped_without_touching_the_db() {
+        let root = temp_root("skip");
+        let db = root.join("hub.db");
+        let src = root.join("a.mkv");
+        std::fs::write(&src, b"x").unwrap();
+        let src_s = src.to_string_lossy().into_owned();
+        seed_db_with_library(&db, &[&src_s]);
+        let before = std::fs::read(&db).unwrap();
+
+        let report = apply_renames(&db, WriteGate::Allowed, &[prop(&src_s, &src_s)], NOW).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.results[0].status, ApplyStatus::Skipped);
+        assert!(report.renamed.is_empty());
+        // No work -> no backup, no db change.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(crate::writes::list_backups(&db).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_list_is_empty_without_the_table_and_cross_device_is_recognised() {
+        let root = temp_root("jempty");
+        let db = root.join("hub.db");
+        seed_db_with_library(&db, &[]);
+        let conn = Connection::open(&db).unwrap();
+        assert!(organize_journal_list(&conn).unwrap().is_empty());
+
+        use std::io::{Error, ErrorKind};
+        assert!(is_cross_device(&Error::from_raw_os_error(17)));
+        assert!(is_cross_device(&Error::from_raw_os_error(18)));
+        assert!(!is_cross_device(&Error::from_raw_os_error(2)));
+        assert!(!is_cross_device(&Error::new(ErrorKind::NotFound, "nope")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

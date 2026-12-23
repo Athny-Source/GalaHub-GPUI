@@ -312,6 +312,25 @@ fn open_rw(db: &Path) -> Result<Connection, WriteError> {
     Connection::open(db).map_err(|e| WriteError::Db(format!("{}: {e}", db.display())))
 }
 
+/// Open hub.db read-write through the gate + backup path for a larger,
+/// caller-driven operation (the organizer, P3c). Refuses with
+/// [`WriteError::Disabled`] and touches nothing when the gate is closed;
+/// otherwise opens hub.db (missing -> [`WriteError::DbMissing`]) and copies the
+/// pre-write file to `hub.db.bak-<ts>`. The caller runs its own transaction(s)
+/// on the returned connection, so a whole batch shares one backup.
+pub fn open_write_session(
+    db: &Path,
+    gate: WriteGate,
+    now_unix: i64,
+) -> Result<(Connection, PathBuf), WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    let conn = open_rw(db)?;
+    let backup = backup_db(db, now_unix)?;
+    Ok((conn, backup))
+}
+
 fn is_no_such_table(e: &rusqlite::Error) -> bool {
     e.to_string().contains("no such table")
 }
@@ -494,7 +513,7 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Writ
     Ok(false)
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool, WriteError> {
+pub fn has_table(conn: &Connection, table: &str) -> Result<bool, WriteError> {
     conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![table],

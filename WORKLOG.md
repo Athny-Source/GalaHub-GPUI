@@ -229,3 +229,9 @@
 - `MediaPrefs` gained `Default` (derive only). No app UI change in this item; the bar over this session is split to MP3b.
 - Tests: new in-file `SimPipe` (scripted property map, loadfile/seek/quit simulation) — 9 new tests (player_args shape, missing-mpv honest error, idle poll, load+poll values, pause roundtrip, seek clamp+readback + framing, non-finite errors, volume clamp, quit/drop). `galahub-core` 273 passed / 0 failed / 2 ignored (was 264 / 2; +9); `galahub-gpui` 65 passed / 0 failed (unchanged). `cargo check --workspace` green, no warnings. Baseline: core 273, app 65.
 - Next: MP3b player bar UI.
+
+## 2026-12-23 16:25 — M3/M4 batch (10 parallel workers, deleg_2cb80aea)
+All ten remaining core/app modules landed in one fan-out on disjoint files (cron loop paused meanwhile, resumed/left paused):
+- `arbitration.rs` (MP4, 43 tests), `organize.rs` P3c-apply + `writes.rs` (+8 tests), `nepu.rs` (SRC2, 35 tests), `movy.rs` seed lifecycle (SRC3, +10), `stremio.rs` (36), `iptv.rs` (9, recorder not ported), `twitch.rs` (22), `plutotv.rs` (13), `archiveorg.rs` (13), `crates/app/src/webview.rs` (SRC1, 9 tests) and MP3b (`player_bar.rs` + `shell.rs`).
+- Parent gate on the combined tree: `galahub-core` **461 passed / 0 failed / 3 ignored**; `galahub-gpui` **85 passed / 0 failed**; `cargo check --workspace` green (removed one unused helper `kind_for_ext` in archiveorg.rs).
+- Honest gaps: `vendor/mpv/` still absent -> every PLAY shows "mpv not found at ..."; no WebView2 live smoke test; no GPUI source pages yet (W2-A..D queued in M4b).

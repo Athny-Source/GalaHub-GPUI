@@ -20,8 +20,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
 };
+use galahub_core::mpv_ipc::MediaPrefs;
 use galahub_core::mpv_window::{self, MpvWindow};
 use galahub_core::paths;
+use galahub_core::player::{PlayerSession, PlayState};
 use galahub_core::posters;
 use galahub_core::poster_store;
 use galahub_core::system::{self, SystemSnapshot};
@@ -29,7 +31,7 @@ use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ObjectFit, ParentElement as _, Render, StatefulInteractiveElement as _,
+    KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Render, StatefulInteractiveElement as _,
     Styled, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, relative,
 };
 
@@ -40,6 +42,7 @@ use crate::releases::{self, CalendarChip};
 use crate::settings;
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
+use crate::player_bar;
 use crate::theme::{self, Theme};
 
 pub const TITLE: &str = "GalaHub";
@@ -203,11 +206,22 @@ pub struct AppView {
     cal_month_offset: i32,
     /// Live CPU/RAM snapshot from Win32 (`None` = API unavailable).
     sys: Option<SystemSnapshot>,
-    /// Now-playing state owned by MP3; nothing plays yet, so the floating
-    /// pill stays hidden (never a fake "playing" bar).
+    /// The mpv child process + IPC client, once a PLAY has spawned one.
+    player: Option<PlayerSession>,
+    /// Latest poll of the session (time/duration/paused/volume). `None` until
+    /// the first poll after a load.
+    player_state: Option<PlayState>,
+    /// Now-playing flag, kept true between polls so the pill and the mpv child
+    /// window stay up; it only follows what mpv actually reports.
     player_playing: bool,
-    /// Seconds since the pointer last moved (updated once MP3 drives input).
-    player_idle_secs: f32,
+    /// Idle-hide state machine driving the pill (resets on pointer move over it).
+    player_idle: player_bar::IdleHide,
+    /// Honest note from the player: missing mpv, a save result, or a control error.
+    player_note: Option<String>,
+    /// Whether the 250 ms poll loop has been started (it is started once).
+    player_tick_started: bool,
+    /// Whether `history_upsert` has run for the current playback start.
+    player_history_written: bool,
     /// Real `settings` table rows (U6 Settings page), or the read error.
     settings_map: Result<BTreeMap<String, String>, String>,
     /// Honest note from a read-only Settings control click (U7 note).
@@ -266,8 +280,13 @@ impl AppView {
             watchlist: Ok(Vec::new()),
             cal_month_offset: 0,
             sys: None,
+            player: None,
+            player_state: None,
             player_playing: false,
-            player_idle_secs: 0.0,
+            player_idle: player_bar::IdleHide::new(),
+            player_note: None,
+            player_tick_started: false,
+            player_history_written: false,
             settings_map: Ok(BTreeMap::new()),
             settings_note: None,
             art_root: std::path::PathBuf::new(),
@@ -563,7 +582,7 @@ impl AppView {
                         this.discover_hover = None;
                         this.discover_note = None;
                         this.settings_note = None;
-                        this.player_idle_secs = 0.0;
+                        this.player_idle.pointer_over_bar();
                         if id == "home" {
                             this.sys = system::system_snapshot();
                         }
@@ -640,30 +659,363 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Floating pill now-playing bar. Renders only while playing and not
-    /// idle; with no player wired (MP3 pending) this is `None`.
-    fn render_player_pill(&self) -> Option<impl IntoElement> {
+    /// The floating navy/gold now-playing pill (MP3b). Paints only while
+    /// something actually plays and the pointer has not been idle over it for
+    /// `theme::PLAYER_IDLE_HIDE_SECS`; with no live player it is `None`.
+    ///
+    /// Every control is honest: the ±10 s / play-pause / volume buttons drive
+    /// the real `PlayerSession`, the progress line and `mm:ss` labels come from
+    /// the last poll, and the extra buttons (PiP / 3D / Ambient / Split) say
+    /// which item will wire them instead of faking a toggle. Fullscreen is wired
+    /// to the real window.
+    fn render_player_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme.clone();
-        if !theme::player_bar_visible(self.player_playing, self.player_idle_secs) {
+        if !self.player_idle.visible(self.player_playing) {
             return None;
         }
-        Some(
+        let st = self.player_state.clone();
+        let title = match &st {
+            Some(s) if !s.path.is_empty() => player_bar::media_title(&s.path),
+            _ => "Playing".to_string(),
+        };
+        let pos = st.as_ref().map(|s| s.position).unwrap_or(f64::NAN);
+        let dur = st.as_ref().map(|s| s.duration).unwrap_or(f64::NAN);
+        let paused = st.as_ref().map(|s| s.paused).unwrap_or(false);
+        let vol = st.as_ref().map(|s| s.volume).unwrap_or(f64::NAN);
+        let prog = st.as_ref().map(|s| s.progress()).unwrap_or(0.0) as f32;
+
+        let sk = player_bar::SKIP_SECS;
+        let vs = player_bar::VOLUME_STEP;
+
+        // A round icon button in the pill (honest: each has a real handler).
+        let icon_btn = |id: (&'static str, usize), glyph: &'static str| {
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(16.))
-                .py(px(8.))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(t.bg2)
+                .id(id)
+                .flex_none()
+                .w(px(30.))
+                .h(px(30.))
+                .rounded(px(15.))
+                .bg(t.bg3)
                 .border_1()
                 .border_color(t.border_strong)
-                .text_size(px(theme::TEXT_UI))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
                 .text_color(t.text)
-                .child(div().text_color(t.accent).child("▶"))
-                .child("Playing"),
-        )
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg4).text_color(t.accent))
+                .child(glyph)
+        };
+
+        let pill = div()
+            .id("player-pill")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(8.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border_strong)
+            .text_size(px(theme::TEXT_UI))
+            .text_color(t.text)
+            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, _window, _cx| {
+                this.player_idle.pointer_over_bar();
+            }))
+            .child(div().text_color(t.accent).child("▶"))
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .overflow_hidden()
+                    .text_color(t.text)
+                    .child(title),
+            )
+            // Skip back 10 s
+            .child(
+                icon_btn(("pb-back", 0), "⏮")
+                    .on_click(cx.listener(move |this, _, _, cx| this.player_seek(-sk, cx))),
+            )
+            // Play/pause
+            .child(
+                icon_btn(("pb-toggle", 1), if paused { "▶" } else { "⏸" })
+                    .on_click(cx.listener(|this, _, _, cx| this.player_toggle_pause(cx))),
+            )
+            // Skip forward 10 s
+            .child(
+                icon_btn(("pb-fwd", 2), "⏭")
+                    .on_click(cx.listener(move |this, _, _, cx| this.player_seek(sk, cx))),
+            )
+            // Progress line + mm:ss labels
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .h(px(4.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.bg4)
+                            .child(
+                                div()
+                                    .w(relative(prog))
+                                    .h(px(4.))
+                                    .rounded(px(theme::RADIUS_PILL))
+                                    .bg(t.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_dim)
+                            .child(format!(
+                                "{} / {}",
+                                player_bar::elapsed_label(pos),
+                                player_bar::fmt_time(dur)
+                            )),
+                    ),
+            )
+            // Volume down / up
+            .child(
+                icon_btn(("pb-voldn", 3), "−")
+                    .on_click(cx.listener(move |this, _, _, cx| this.player_volume(-vs, cx))),
+            )
+            .child(
+                div()
+                    .w(px(40.))
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .child(if vol.is_finite() { format!("vol {}", vol.round() as i64) } else { "vol --".into() }),
+            )
+            .child(
+                icon_btn(("pb-volup", 4), "+")
+                    .on_click(cx.listener(move |this, _, _, cx| this.player_volume(vs, cx))),
+            )
+            // Wired fullscreen.
+            .child(icon_btn(("pb-full", 5), "⛶").on_click(cx.listener(|_this, _, window, _cx| {
+                window.toggle_fullscreen();
+            })))
+            // Honest not-yet-wired buttons (each names the item that lands it).
+            .child(icon_btn(("pb-pip", 6), "PiP").on_click(cx.listener(|this, _, _, cx| {
+                this.player_note = Some("Picture-in-Picture needs a dedicated child-window mode (later MP item) — not wired yet.".into());
+                cx.notify();
+            })))
+            .child(icon_btn(("pb-3d", 7), "3D").on_click(cx.listener(|this, _, _, cx| {
+                this.player_note = Some("3D output lands with the mpv display filters (later MP item) — not wired yet.".into());
+                cx.notify();
+            })))
+            .child(icon_btn(("pb-amb", 8), "Amb").on_click(cx.listener(|this, _, _, cx| {
+                this.player_note = Some("Ambient lighting lands with the native backdrop effect (later MP item) — not wired yet.".into());
+                cx.notify();
+            })))
+            .child(icon_btn(("pb-split", 9), "Split").on_click(cx.listener(|this, _, _, cx| {
+                this.player_note = Some("Split view needs a second embedded child window (later MP item) — not wired yet.".into());
+                cx.notify();
+            })));
+
+        Some(pill.into_any_element())
+    }
+
+    /// Spawn (or reuse) the mpv session for `path`, then load it. The pill and
+    /// the child window only appear once mpv itself reports playback, and a
+    /// missing `mpv.exe` sets an honest note and keeps the bar hidden — nothing
+    /// is ever faked. `history_upsert` runs when playback actually starts (the
+    /// first active poll), through the U7 write gate.
+    fn play_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let exe = player_bar::mpv_exe_path();
+        if !exe.is_file() {
+            if let Some(mut s) = self.player.take() {
+                s.quit();
+            }
+            self.player_state = None;
+            self.player_playing = false;
+            if let VideoHost::Ready(h) = &self.video_host {
+                h.hide();
+            }
+            self.player_note = Some(player_bar::missing_mpv_note(&exe.display().to_string()));
+            cx.notify();
+            return;
+        }
+        // The MP2 child window's numeric HWND (player_args wraps it as --wid=<n>).
+        let wid = match &self.video_host {
+            VideoHost::Ready(h) => h.hwnd().to_string(),
+            _ => String::new(),
+        };
+        let prefs = MediaPrefs::default();
+        let mut session = match self.player.take() {
+            Some(s) => s,
+            None => match PlayerSession::spawn(&exe, &wid, &prefs) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.player_state = None;
+                    self.player_playing = false;
+                    self.player_note = Some(format!("mpv: {e}"));
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        if let Err(e) = session.load(&path) {
+            self.player_note = Some(format!("load failed: {e}"));
+            self.player = Some(session);
+            cx.notify();
+            return;
+        }
+        self.player = Some(session);
+        self.player_state = None;
+        self.player_playing = false; // confirmed by the poll tick, never assumed
+        self.player_history_written = false;
+        self.player_idle.pointer_over_bar();
+        self.player_note = None;
+        self.ensure_player_tick(cx);
+        cx.notify();
+    }
+
+    /// Start the ~250 ms poll loop once. Each tick reads the session and, when
+    /// the state changes or playback is active, repaints so the pill's progress
+    /// and the child-window visibility stay honest.
+    fn ensure_player_tick(&mut self, cx: &mut Context<Self>) {
+        if self.player_tick_started {
+            return;
+        }
+        self.player_tick_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| {
+                        view.player_tick(cx);
+                        true
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One poll of the live session (main thread). Updates the playing flag and
+    /// the last state, writes the watch_history row on the start transition,
+    /// and hides the child window when playback ends. Nothing is fabricated: a
+    /// poll error becomes an honest note.
+    fn player_tick(&mut self, cx: &mut Context<Self>) {
+        self.player_idle.tick(0.25);
+        if self.player.is_none() {
+            return;
+        }
+        let polled = self.player.as_mut().map(|s| s.poll());
+        match polled {
+            Some(Ok(st)) => {
+                let was = self.player_playing;
+                let now = st.active;
+                let path = st.path.clone();
+                self.player_playing = now;
+                self.player_state = Some(st);
+                if now && !self.player_history_written {
+                    self.player_history_written = true;
+                    let note = self.save_history_note(&path);
+                    self.player_note = Some(note);
+                }
+                if was && !now {
+                    if let VideoHost::Ready(h) = &self.video_host {
+                        h.hide();
+                    }
+                    self.player_idle.hide_now(); // hide the pill at once
+                    self.player_note = Some("Playback ended (mpv is idle) — the session is still open.".into());
+                }
+                if now || was {
+                    cx.notify();
+                }
+            }
+            Some(Err(e)) => {
+                self.player_note = Some(format!("player: {e}"));
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// `history_upsert` for the just-started playback, through the U7 write
+    /// gate. Returns the honest note (a save receipt when allowed, the gate-off
+    /// text when not) — never a fake "saved".
+    fn save_history_note(&self, path: &str) -> String {
+        let title = player_bar::media_title(path);
+        if !writes::WriteGate::from_env().is_allowed() {
+            return format!("Playing “{title}”: {}", player_bar::HISTORY_GATE_OFF_NOTE);
+        }
+        let dbp = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => return format!("Playing “{title}”: progress not saved — {e}"),
+        };
+        let write = writes::HistoryWrite {
+            path,
+            title: &title,
+            position_sec: 0.0,
+            duration_sec: 0.0,
+            completed: false,
+        };
+        match writes::history_upsert(&dbp, writes::WriteGate::Allowed, &write, writes::now_unix()) {
+            Ok(r) => {
+                let backup = r
+                    .backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                format!("Playing “{title}” · watch_history row #{}, pre-write backup {backup}", r.id)
+            }
+            Err(e) => format!("Playing “{title}” · progress not saved — {e}"),
+        }
+    }
+
+    fn player_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
+        if let Some(s) = self.player.as_mut() {
+            match s.seek_by(delta) {
+                Ok(pos) => {
+                    if let Some(st) = self.player_state.as_mut() {
+                        st.position = pos;
+                    }
+                }
+                Err(e) => self.player_note = Some(format!("seek: {e}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn player_toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.player.as_mut() {
+            match s.toggle_pause() {
+                Ok(paused) => {
+                    if let Some(st) = self.player_state.as_mut() {
+                        st.paused = paused;
+                    }
+                }
+                Err(e) => self.player_note = Some(format!("pause: {e}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn player_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        if let Some(s) = self.player.as_mut() {
+            match s.nudge_volume(delta) {
+                Ok(v) => {
+                    if let Some(st) = self.player_state.as_mut() {
+                        st.volume = player_bar::clamp_volume(v);
+                    }
+                }
+                Err(e) => self.player_note = Some(format!("volume: {e}")),
+            }
+        }
+        cx.notify();
     }
 
     fn page_heading(&self, title: &'static str, sub: Option<String>) -> AnyElement {
@@ -1074,6 +1426,28 @@ impl AppView {
                         .bg(t.bg4)
                         .child(div().w(relative(f)).h(px(3.)).bg(t.accent)),
                 )
+            })
+            // Play affordance (MP3b): spawns/loads the mpv session for this path.
+            .child({
+                let pp = item.path.clone();
+                div()
+                    .id(("card-play", id as usize))
+                    .absolute()
+                    .bottom(px(8.))
+                    .left(px(8.))
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(14.))
+                    .bg(t.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(t.on_accent)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.accent_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.play_path(pp.clone(), cx)))
+                    .child("▶")
             });
 
         div()
@@ -1422,7 +1796,28 @@ impl AppView {
                                             )
                                             .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(format!("{pct}%"))),
                                     ),
-                            ),
+                            )
+                            .child({
+                                let pp = e.path.clone();
+                                div()
+                                    .id(("cont-play", e.id as usize))
+                                    .flex_none()
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .rounded(px(15.))
+                                    .bg(t.accent_soft)
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent).text_color(t.on_accent))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.play_path(pp.clone(), cx)))
+                                    .child("▶")
+                            }),
                     );
                 }
                 row.into_any_element()
@@ -1657,7 +2052,7 @@ impl AppView {
             let bm_fav = item.favourite;
             let bm_glyph = if item.favourite { "★" } else { "☆" };
             let note_dl = "Downloads are wired in MP4 — the core queue (P8) is ported but not connected to this view yet.".to_string();
-            let note_play = "Playback needs the mpv player (MP1–MP3) — no player is wired in this build yet.".to_string();
+            let play_path_str = item.path.clone();
             poster = poster
                 .child(
                     div()
@@ -1730,8 +2125,7 @@ impl AppView {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.accent_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.discover_note = Some(note_play.clone());
-                            cx.notify();
+                            this.play_path(play_path_str.clone(), cx);
                         }))
                         .child("▶ PLAY"),
                 );
@@ -3664,7 +4058,10 @@ impl Render for AppView {
         let t = self.theme.clone();
         let rail = self.render_rail(cx);
         let main = self.render_main(window, cx);
-        let pill = self.render_player_pill();
+        let pill = self.render_player_pill(cx);
+        // The honest player note shows in the floating slot whenever the pill
+        // is not up (missing mpv, a save receipt, or a control error).
+        let note = if pill.is_none() { self.player_note.clone() } else { None };
         div()
             .relative()
             .flex()
@@ -3678,6 +4075,30 @@ impl Render for AppView {
             .child(main)
             .when_some(pill, |d, p| {
                 d.child(div().absolute().bottom(px(18.)).left(px(0.)).right(px(0.)).flex().justify_center().child(p))
+            })
+            .when_some(note, |d, n| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.))
+                        .left(px(0.))
+                        .right(px(0.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(720.))
+                                .px(px(14.))
+                                .py(px(8.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg2)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .text_size(px(theme::TEXT_TAG))
+                                .text_color(t.text_dim)
+                                .child(n),
+                        ),
+                )
             })
     }
 }

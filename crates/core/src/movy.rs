@@ -671,6 +671,445 @@ pub fn resolve_with(
 }
 
 // ---------------------------------------------------------------------------
+// Seed lifecycle + full resolve flow (SeedProvider seam; the webview host is
+// SRC3). The reference drove all of this through a Tauri WebView2; here the
+// page transport is a trait so the seed/ready logic stays pure and testable.
+// ---------------------------------------------------------------------------
+
+/// How long to wait for the resolver page to become ready (usually it is
+/// already cleared when reused).
+pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-request timeout inside the resolver page.
+pub const REQ_TIMEOUT: Duration = Duration::from_secs(25);
+/// Whole-lane-walk budget (all 19 lanes are rarely needed; a couple usually win).
+pub const LANE_BUDGET: Duration = Duration::from_secs(40);
+/// Default seed lifetime when the server omits `ttlMs` (matches the endpoint's
+/// documented `ttlMs:30000`).
+pub const SEED_TTL: Duration = Duration::from_secs(30);
+/// Hard cap on re-seeds within one resolve: a stale-seed `401` (or an expired
+/// seed) may trigger at most this many refresh round-trips before the walk
+/// gives up, so a permanently-`401` lane cannot loop the page transport.
+pub const MAX_RESEEDS: usize = 3;
+
+/// `GET {API}/seed?mediaId=…` — the seed endpoint URL (pure).
+pub fn seed_url(media_id: i64) -> String {
+    format!("{API}/seed?mediaId={media_id}")
+}
+
+/// `GET {API}/<lane>/sources?…` — the per-lane sources URL (pure), reusing
+/// [`build_sources_query`]. The reference built this inline in the webview
+/// layer; keeping it here lets the page transport stay a thin `fetch` wrapper.
+pub fn lane_url(lane: &str, req: &MovyRequest, seed: &str) -> String {
+    format!("{API}/{lane}/sources?{}", build_sources_query(req, seed))
+}
+
+/// A seed string with its server-supplied lifetime. `expires_at` is captured at
+/// construction, so [`Seed::is_expired`] needs no shared clock.
+#[derive(Debug, Clone)]
+pub struct Seed {
+    value: String,
+    expires_at: Instant,
+}
+
+impl Seed {
+    /// A seed fetched *now* with `ttl` remaining.
+    pub fn new(value: impl Into<String>, ttl: Duration) -> Self {
+        Self::at(value, ttl, Instant::now())
+    }
+    /// A seed considered fetched at `fetched_at`. Tests pass
+    /// `Instant::now() - age` to age a seed without sleeping.
+    pub fn at(value: impl Into<String>, ttl: Duration, fetched_at: Instant) -> Self {
+        Self {
+            value: value.into(),
+            expires_at: fetched_at + ttl,
+        }
+    }
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(Instant::now())
+    }
+}
+
+/// Whether a walk must (re)seed before making a lane request: no seed yet, the
+/// seed has outlived its TTL, or the last lane answered `401` (stale seed).
+pub fn needs_reseed(seed: Option<&Seed>, now: Instant, last_status: Option<u16>) -> bool {
+    match seed {
+        None => true,
+        Some(s) => last_status == Some(401) || s.is_expired_at(now),
+    }
+}
+
+/// Whether another re-seed is allowed under the bounded [`MAX_RESEEDS`] budget.
+pub fn reseed_allowed(used: usize) -> bool {
+    used < MAX_RESEEDS
+}
+
+/// A tiny per-resolve seed cache that honours the TTL: [`SeedCache::get`] never
+/// returns a stale seed, so a `Some` result is always reusable as-is.
+#[derive(Debug, Default)]
+pub struct SeedCache {
+    seed: Option<Seed>,
+}
+
+impl SeedCache {
+    pub fn get(&self, now: Instant) -> Option<&Seed> {
+        self.seed.as_ref().filter(|s| !s.is_expired_at(now))
+    }
+    pub fn put(&mut self, seed: Seed) {
+        self.seed = Some(seed);
+    }
+    pub fn clear(&mut self) {
+        self.seed = None;
+    }
+}
+
+/// Parse the `GET {API}/seed` body: the non-empty `seed` plus its `ttlMs`
+/// (defaulted to [`SEED_TTL`] when absent). Same error text as the reference.
+pub fn parse_seed_response(body: &str) -> Result<(String, Duration), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("parse seed JSON: {e}"))?;
+    let seed = v
+        .get("seed")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "seed response had no 'seed' field".to_string())?;
+    let ttl = v
+        .get("ttlMs")
+        .and_then(|t| t.as_u64())
+        .map(Duration::from_millis)
+        .unwrap_or(SEED_TTL);
+    Ok((seed, ttl))
+}
+
+/// The decoded `__movyReady()` probe result from the resolver page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageReady {
+    pub ready: bool,
+    pub blocked: bool,
+    pub kind: String,
+    pub title: String,
+    pub href: String,
+}
+
+/// Decode the JSON string `window.__movyReady()` returns. A malformed/empty
+/// result is treated as "not ready, not blocked" so a transport hiccup is
+/// retried rather than mistaken for a challenge.
+pub fn parse_ready(raw: &str) -> PageReady {
+    let v: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return PageReady::default(),
+    };
+    PageReady {
+        ready: v.get("ready").and_then(|b| b.as_bool()).unwrap_or(false),
+        blocked: v.get("blocked").and_then(|b| b.as_bool()).unwrap_or(false),
+        kind: v.get("kind").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        title: v.get("title").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        href: v.get("href").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+    }
+}
+
+/// Whether a page state means Cloudflare is still interposing (its `blocked`
+/// flag, or a challenge-shaped page title).
+pub fn is_page_challenge(blocked: bool, title: &str) -> bool {
+    blocked || is_challenge_title(title)
+}
+
+/// The page transport the seed lifecycle runs over. SRC3 implements it over the
+/// offscreen WebView2 resolver; tests use a fake. It mirrors the three things
+/// the reference webview layer did — evaluate a script, load a URL, watch the
+/// page title — so the seed/ready logic above stays pure and unit-testable.
+pub trait SeedProvider {
+    /// Evaluate `js` in the resolver page; return its JSON-serialized result.
+    fn eval_js(&mut self, js: &str) -> Result<String, String>;
+    /// Navigate/load `url` in the resolver page (a no-op if already there).
+    fn navigate(&mut self, url: &str) -> Result<(), String>;
+    /// The current page title.
+    fn page_title(&mut self) -> Result<String, String>;
+
+    /// Wait for the page to finish loading and any Cloudflare interstitial to
+    /// clear. The default polls the page's `__movyReady()` probe (and its
+    /// title); a transport with a native wait hook may override this. On timeout
+    /// the error names the challenge so a caller can prompt an interactive solve.
+    fn wait_ready(&mut self, timeout: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        let mut last = String::new();
+        loop {
+            let title = self.page_title().unwrap_or_default();
+            match self.eval_js("window.__movyReady && window.__movyReady()") {
+                Ok(raw) => {
+                    let r = parse_ready(&raw);
+                    let eff_title = if r.title.is_empty() { &title } else { &r.title };
+                    if r.ready && !is_challenge_title(eff_title) {
+                        return Ok(());
+                    }
+                    if is_page_challenge(r.blocked, eff_title) {
+                        last = format!("cloudflare challenge ({eff_title})");
+                    }
+                }
+                Err(e) => last = e,
+            }
+            if start.elapsed() >= timeout {
+                return Err(format!(
+                    "cloudflare-challenge: movy resolver page not ready after {}s{}",
+                    timeout.as_secs(),
+                    if last.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({last})")
+                    }
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+}
+
+/// Load the resolver page at `site` and block until it is ready (CF cleared).
+pub fn prepare_site(
+    sp: &mut dyn SeedProvider,
+    site: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    sp.navigate(site)?;
+    sp.wait_ready(timeout)
+}
+
+/// Run `__movyFetch(url)` in the page and poll `__movyPoll()` until it resolves,
+/// returning the raw `(status, body)`. Pure glue over [`SeedProvider`] — the page
+/// origin supplies the right `Origin`/`Referer` + CF clearance, as in the
+/// reference's hidden webview.
+pub fn fetch_via_page(
+    sp: &mut dyn SeedProvider,
+    url: &str,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let arg = serde_json::to_string(url).map_err(|e| e.to_string())?;
+    sp.eval_js(&format!("window.__movyFetch && window.__movyFetch({arg})"))?;
+    let start = Instant::now();
+    loop {
+        let raw = match sp.eval_js("window.__movyPoll && window.__movyPoll()") {
+            Ok(s) => s,
+            Err(_) => {
+                if start.elapsed() >= timeout {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let v: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                if start.elapsed() >= timeout {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        match v.get("state").and_then(|s| s.as_str()) {
+            Some("done") => {
+                let out = v
+                    .get("out")
+                    .and_then(|s| s.as_str())
+                    .ok_or("fetch produced no output")?;
+                let o: serde_json::Value =
+                    serde_json::from_str(out).map_err(|e| format!("parse fetch result: {e}"))?;
+                let status = o.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
+                let body = o
+                    .get("body")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Ok((status, body));
+            }
+            Some("error") => {
+                return Err(v
+                    .get("err")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("movy fetch error")
+                    .to_string())
+            }
+            _ => {}
+        }
+        if start.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("movy fetch timed out".into())
+}
+
+/// Fetch and parse a fresh seed through the page. Returns the [`Seed`] carrying
+/// its server TTL.
+pub fn fetch_seed_via(sp: &mut dyn SeedProvider, media_id: i64) -> Result<Seed, String> {
+    let (status, body) = fetch_via_page(sp, &seed_url(media_id), REQ_TIMEOUT)?;
+    if status != 200 {
+        return Err(format!(
+            "seed request failed: HTTP {status}{}",
+            if body.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", body.chars().take(160).collect::<String>())
+            }
+        ));
+    }
+    let (value, ttl) = parse_seed_response(&body)?;
+    Ok(Seed::new(value, ttl))
+}
+
+/// The final playable selection from a resolve: the chosen manifest URL, the
+/// mpv `http-header-fields` value, the source's quality label, and the full
+/// [`MovyResolved`] (all sources + subtitles) it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovyPlayable {
+    pub url: String,
+    pub headers: String,
+    pub quality: String,
+    pub resolved: MovyResolved,
+}
+
+/// Build the playable from a resolve, picking the best-quality source.
+pub fn playable_from(r: MovyResolved) -> MovyPlayable {
+    let best = r.sources.first().cloned().unwrap_or_default();
+    let url = if best.url.is_empty() {
+        r.m3u8_url.clone()
+    } else {
+        best.url.clone()
+    };
+    MovyPlayable {
+        url,
+        headers: mpv_header_fields(),
+        quality: best.quality,
+        resolved: r,
+    }
+}
+
+/// The full Movy resolve: load the resolver page, seed through it, then walk the
+/// lanes with a bounded re-seed budget. Combines a [`SeedProvider`] (page
+/// transport) with a [`LaneFetcher`] (lane transport) and returns the best
+/// playable source. `budget` caps the lane-walk wall-clock; `None` uses
+/// [`LANE_BUDGET`]. A stale-seed `401` re-seeds and retries that lane once; once
+/// the [`MAX_RESEEDS`] budget is spent the walk returns an error rather than
+/// looping the page transport.
+pub fn resolve_title(
+    sp: &mut dyn SeedProvider,
+    lf: &mut dyn LaneFetcher,
+    req: &MovyRequest,
+    budget: Option<Duration>,
+) -> Result<MovyPlayable, String> {
+    if req.tmdb_id <= 0 {
+        return Err("movy_resolve: a positive tmdb_id is required".into());
+    }
+    prepare_site(sp, SITE, READY_TIMEOUT)?;
+    let budget = budget.unwrap_or(LANE_BUDGET);
+    let start = Instant::now();
+    let mut cache = SeedCache::default();
+    let mut reseeds = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    // Seed once up-front, through the freshly-loaded page.
+    let first = fetch_seed_via(sp, req.tmdb_id)?;
+    let mut seed_str = first.value().to_string();
+    cache.put(first);
+
+    for lane in LANES {
+        if start.elapsed() >= budget {
+            errors.push("lane budget exceeded".to_string());
+            break;
+        }
+        // Refresh a seed that already outlived its TTL (bounded).
+        if needs_reseed(cache.get(Instant::now()), Instant::now(), None) {
+            if !reseed_allowed(reseeds) {
+                errors.push("re-seed budget exhausted".to_string());
+                break;
+            }
+            match fetch_seed_via(sp, req.tmdb_id) {
+                Ok(s) => {
+                    reseeds += 1;
+                    seed_str = s.value().to_string();
+                    cache.put(s);
+                }
+                Err(e) => {
+                    errors.push(format!("re-seed failed: {e}"));
+                    break;
+                }
+            }
+        }
+        match lf.fetch_lane(lane, req, &seed_str) {
+            Ok(Some((sources, subtitles))) => {
+                return Ok(playable_from(resolved_from(lane, sources, subtitles)));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                errors.push(e.to_string());
+                if e.status == Some(401) {
+                    if !reseed_allowed(reseeds) {
+                        errors.push("re-seed budget exhausted".to_string());
+                        break;
+                    }
+                    reseeds += 1;
+                    match fetch_seed_via(sp, req.tmdb_id) {
+                        Ok(s) => {
+                            seed_str = s.value().to_string();
+                            cache.put(s);
+                            match lf.fetch_lane(lane, req, &seed_str) {
+                                Ok(Some((sources, subtitles))) => {
+                                    return Ok(playable_from(resolved_from(
+                                        lane, sources, subtitles,
+                                    )));
+                                }
+                                Ok(None) => {}
+                                Err(retry) => {
+                                    errors.push(format!("retry after re-seed: {retry}"))
+                                }
+                            }
+                        }
+                        Err(reseed) => {
+                            errors.push(format!("re-seed failed: {reseed}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "movy: no lane returned sources for tmdbId {}{}",
+        req.tmdb_id,
+        if errors.is_empty() {
+            String::new()
+        } else {
+            format!(" (last: {})", errors.last().cloned().unwrap_or_default())
+        }
+    ))
+}
+
+/// Convenience for TV: resolve a specific season/episode. Forces
+/// `mediaType=tv` and the given season/episode on the request, then runs the
+/// full [`resolve_title`] walk.
+pub fn resolve_episode(
+    sp: &mut dyn SeedProvider,
+    lf: &mut dyn LaneFetcher,
+    req: &MovyRequest,
+    season: i64,
+    episode: i64,
+    budget: Option<Duration>,
+) -> Result<MovyPlayable, String> {
+    let mut r = req.clone();
+    r.media_type = Some("tv".to_string());
+    r.season = Some(season);
+    r.episode = Some(episode);
+    resolve_title(sp, lf, &r, budget)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1004,5 +1443,285 @@ mod tests {
         let e = resolve_with(&mut f, &req, &["miami"], Some(Duration::ZERO)).unwrap_err();
         assert!(e.contains("lane budget exceeded"), "{e}");
         assert!(f.lane_calls.is_empty());
+    }
+
+    // ---- seed lifecycle + full resolve (SeedProvider seam) ----
+
+    const READY_OK: &str =
+        r#"{"ready":true,"blocked":false,"title":"Movy","href":"https://www.movy.sc/"}"#;
+    const READY_CHALLENGE: &str =
+        r#"{"ready":false,"blocked":true,"kind":"challenge","title":"Just a moment...","href":"https://www.movy.sc/"}"#;
+
+    /// Scripted fake page transport. `eval_js` answers the three INIT_JS probes:
+    /// `__movyReady` replays `ready`, `__movyPoll` replays `fetches`, and
+    /// `__movyFetch` just starts. Uses the trait's default `wait_ready`, so the
+    /// ready sequence genuinely drives the wait loop.
+    #[derive(Default)]
+    struct FakeProvider {
+        ready: Vec<String>,
+        ready_calls: usize,
+        fetches: Vec<(u16, String)>,
+        fetch_calls: usize,
+        navigated: Vec<String>,
+    }
+
+    impl FakeProvider {
+        fn new() -> Self {
+            Self::default()
+        }
+        fn ready(mut self, seq: Vec<&str>) -> Self {
+            self.ready = seq.into_iter().map(str::to_string).collect();
+            self
+        }
+        fn fetch(mut self, status: u16, body: &str) -> Self {
+            self.fetches.push((status, body.to_string()));
+            self
+        }
+    }
+
+    impl SeedProvider for FakeProvider {
+        fn eval_js(&mut self, js: &str) -> Result<String, String> {
+            if js.contains("__movyReady") {
+                let i = self.ready_calls.min(self.ready.len().saturating_sub(1));
+                self.ready_calls += 1;
+                return Ok(self
+                    .ready
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| READY_OK.to_string()));
+            }
+            if js.contains("__movyPoll") {
+                let i = self.fetch_calls.min(self.fetches.len().saturating_sub(1));
+                self.fetch_calls += 1;
+                let (status, body) = self
+                    .fetches
+                    .get(i)
+                    .cloned()
+                    .unwrap_or((200, r#"{"seed":"seed0","ttlMs":30000}"#.to_string()));
+                let out = serde_json::json!({ "status": status, "body": body }).to_string();
+                return Ok(
+                    serde_json::json!({ "state": "done", "out": out, "err": null }).to_string(),
+                );
+            }
+            // __movyFetch start
+            Ok(r#"{"started":true}"#.to_string())
+        }
+        fn navigate(&mut self, url: &str) -> Result<(), String> {
+            self.navigated.push(url.to_string());
+            Ok(())
+        }
+        fn page_title(&mut self) -> Result<String, String> {
+            Ok("Movy".to_string())
+        }
+    }
+
+    /// Records the request each lane saw (so resolve_episode's forced tv fields
+    /// are observable) and answers one chosen lane.
+    struct RecordingFetcher {
+        seen: Vec<MovyRequest>,
+        hit_lane: &'static str,
+    }
+
+    impl LaneFetcher for RecordingFetcher {
+        fn fetch_seed(&mut self, _media_id: i64) -> Result<String, String> {
+            Ok("unused".into())
+        }
+        fn fetch_lane(&mut self, lane: &str, req: &MovyRequest, _seed: &str) -> LaneOut {
+            self.seen.push(req.clone());
+            if lane == self.hit_lane {
+                Ok(Some((vec![src("https://x/1.m3u8", "1080p")], vec![])))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn seed_expiry_and_reseed_budget_logic() {
+        let now = Instant::now();
+        let s = Seed::at("s", Duration::from_secs(30), now);
+        assert!(!s.is_expired_at(now));
+        assert!(!s.is_expired_at(now + Duration::from_secs(29)));
+        assert!(s.is_expired_at(now + Duration::from_secs(30))); // TTL boundary
+        assert!(s.is_expired_at(now + Duration::from_secs(31)));
+
+        // needs_reseed: no seed -> seed; fresh seed -> reuse; 401 or expiry -> reseed.
+        assert!(needs_reseed(None, now, None));
+        assert!(!needs_reseed(Some(&s), now, None));
+        assert!(needs_reseed(Some(&s), now, Some(401)));
+        assert!(needs_reseed(Some(&s), now + Duration::from_secs(30), None));
+        assert!(!needs_reseed(Some(&s), now, Some(500)));
+
+        // bounded re-seed budget
+        assert!(reseed_allowed(0));
+        assert!(reseed_allowed(MAX_RESEEDS - 1));
+        assert!(!reseed_allowed(MAX_RESEEDS));
+        assert!(!reseed_allowed(MAX_RESEEDS + 5));
+
+        // SeedCache honours the TTL and clears.
+        let mut c = SeedCache::default();
+        assert!(c.get(now).is_none());
+        c.put(Seed::at("abc", Duration::from_secs(30), now));
+        assert_eq!(c.get(now).unwrap().value(), "abc");
+        assert!(c.get(now + Duration::from_secs(30)).is_none());
+        c.clear();
+        assert!(c.get(now).is_none());
+    }
+
+    #[test]
+    fn parse_seed_response_reads_ttl_and_defaults_it() {
+        let (s, ttl) = parse_seed_response(r#"{"seed":"abc","ttlMs":15000}"#).unwrap();
+        assert_eq!(s, "abc");
+        assert_eq!(ttl, Duration::from_millis(15000));
+        let (s, ttl) = parse_seed_response(r#"{"seed":"abc"}"#).unwrap();
+        assert_eq!(s, "abc");
+        assert_eq!(ttl, SEED_TTL);
+        assert!(parse_seed_response(r#"{"seed":""}"#).is_err());
+        assert!(parse_seed_response(r#"{}"#).is_err());
+        assert!(parse_seed_response("not json").is_err());
+    }
+
+    #[test]
+    fn parse_ready_decodes_page_state() {
+        let r = parse_ready(READY_CHALLENGE);
+        assert!(!r.ready);
+        assert!(r.blocked);
+        assert_eq!(r.kind, "challenge");
+        assert!(is_page_challenge(r.blocked, &r.title));
+        let ok = parse_ready(READY_OK);
+        assert!(ok.ready);
+        assert!(!is_challenge_title(&ok.title));
+        assert!(!is_page_challenge(ok.blocked, &ok.title));
+        // a malformed probe is "not ready, not blocked" (retried, not mistaken
+        // for a challenge).
+        let bad = parse_ready("not json");
+        assert!(!bad.ready && !bad.blocked && bad.kind.is_empty());
+    }
+
+    #[test]
+    fn url_helpers_build_seed_and_lane_urls() {
+        assert_eq!(seed_url(27205), "https://api.wecollege.net/seed?mediaId=27205");
+        let req = MovyRequest {
+            tmdb_id: 550,
+            media_type: Some("movie".into()),
+            ..Default::default()
+        };
+        let u = lane_url("miami", &req, "abcd");
+        assert!(u.starts_with("https://api.wecollege.net/miami/sources?"), "{u}");
+        assert!(u.contains("tmdbId=550"), "{u}");
+        assert!(u.contains("seed=abcd"), "{u}");
+        assert!(u.contains("enc=2"), "{u}");
+    }
+
+    #[test]
+    fn resolve_title_happy_path_combines_seed_and_lane() {
+        let req = MovyRequest {
+            tmdb_id: 27205,
+            title: Some("Inception".into()),
+            ..Default::default()
+        };
+        let mut sp = FakeProvider::new()
+            .fetch(200, r#"{"seed":"S","ttlMs":30000}"#)
+            .ready(vec![READY_OK]);
+        let mut lf = Fake::new(vec![])
+            .lane("miami", Err(LaneError::new(Some(404), "miami: HTTP 404")))
+            .lane(
+                "boise",
+                Ok(Some((
+                    vec![src("https://b/720.m3u8", "720p"), src("https://b/4k.m3u8", "4K")],
+                    vec![],
+                ))),
+            );
+        let p = resolve_title(&mut sp, &mut lf, &req, None).unwrap();
+        assert_eq!(p.url, "https://b/4k.m3u8");
+        assert_eq!(p.quality, "4K");
+        assert_eq!(p.resolved.lane, "boise");
+        assert!(p
+            .headers
+            .starts_with("Referer: https://www.movy.sx/,User-Agent: Mozilla/5.0"));
+        assert_eq!(sp.navigated, vec![SITE.to_string()]);
+        assert_eq!(sp.fetch_calls, 1); // exactly one seed fetch
+        assert_eq!(lf.lane_calls, vec!["miami", "boise"]);
+    }
+
+    #[test]
+    fn resolve_title_waits_through_challenge_page_before_seeding() {
+        let req = MovyRequest { tmdb_id: 550, ..Default::default() };
+        let mut sp = FakeProvider::new()
+            .fetch(200, r#"{"seed":"S2","ttlMs":30000}"#)
+            .ready(vec![READY_CHALLENGE, READY_OK]);
+        let mut lf = Fake::new(vec![]).lane(
+            "miami",
+            Ok(Some((vec![src("https://a/1.m3u8", "1080p")], vec![]))),
+        );
+        let p = resolve_title(&mut sp, &mut lf, &req, None).unwrap();
+        assert_eq!(p.url, "https://a/1.m3u8");
+        assert_eq!(sp.ready_calls, 2); // the challenge, then the cleared page
+        assert_eq!(sp.fetch_calls, 1);
+    }
+
+    #[test]
+    fn resolve_title_errors_when_all_lanes_fail() {
+        let req = MovyRequest { tmdb_id: 550, ..Default::default() };
+        let mut sp = FakeProvider::new().fetch(200, r#"{"seed":"S","ttlMs":30000}"#);
+        let mut lf = Fake::new(vec![])
+            .lane("miami", Err(LaneError::new(Some(500), "miami: HTTP 500")))
+            .lane("boise", Ok(None));
+        let e = resolve_title(&mut sp, &mut lf, &req, None).unwrap_err();
+        assert!(e.contains("tmdbId 550"), "{e}");
+        assert!(e.contains("last: miami: HTTP 500"), "{e}");
+        // every lane was visited (the un-scripted ones answered Ok(None)).
+        assert_eq!(lf.lane_calls.len(), LANES.len());
+    }
+
+    #[test]
+    fn resolve_title_reseeds_on_401_and_errors_when_budget_exhausted() {
+        let req = MovyRequest { tmdb_id: 550, ..Default::default() };
+        let mut sp = FakeProvider::new().fetch(200, r#"{"seed":"S","ttlMs":30000}"#);
+        let mut lf = Fake::new(vec![]);
+        for lane in ["miami", "boise", "nashville", "chicago"] {
+            lf = lf.lane(lane, Err(LaneError::new(Some(401), format!("{lane}: HTTP 401"))));
+        }
+        let e = resolve_title(&mut sp, &mut lf, &req, None).unwrap_err();
+        assert!(e.contains("re-seed budget exhausted"), "{e}");
+        // one initial seed plus MAX_RESEEDS refreshes — never unbounded.
+        assert_eq!(sp.fetch_calls, 1 + MAX_RESEEDS);
+    }
+
+    #[test]
+    fn resolve_episode_forces_tv_season_and_episode() {
+        let req = MovyRequest {
+            tmdb_id: 1396,
+            title: Some("Breaking Bad".into()),
+            ..Default::default()
+        };
+        let mut sp = FakeProvider::new().fetch(200, r#"{"seed":"S","ttlMs":30000}"#);
+        let mut lf = RecordingFetcher {
+            seen: Vec::new(),
+            hit_lane: "miami",
+        };
+        let p = resolve_episode(&mut sp, &mut lf, &req, 2, 3, None).unwrap();
+        assert_eq!(p.url, "https://x/1.m3u8");
+        let r = &lf.seen[0];
+        assert_eq!(r.media_type.as_deref(), Some("tv"));
+        assert_eq!(r.season, Some(2));
+        assert_eq!(r.episode, Some(3));
+    }
+
+    #[test]
+    fn parsed_constants_are_unchanged() {
+        assert_eq!(LANES.len(), 19);
+        assert_eq!(LANES[0], "miami");
+        assert_eq!(LANES[1], "boise");
+        assert_eq!(*LANES.last().unwrap(), "anikoto");
+        assert_eq!(UA, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        assert_eq!(SITE, "https://www.movy.sc");
+        assert_eq!(API, "https://api.wecollege.net");
+        assert_eq!(MEDIA_REFERER, "https://www.movy.sx/");
+        assert_eq!(SEED_TTL, Duration::from_secs(30));
+        assert_eq!(MAX_RESEEDS, 3);
+        assert_eq!(READY_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(REQ_TIMEOUT, Duration::from_secs(25));
+        assert_eq!(LANE_BUDGET, Duration::from_secs(40));
     }
 }
