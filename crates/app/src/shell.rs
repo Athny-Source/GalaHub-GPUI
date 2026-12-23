@@ -3974,28 +3974,19 @@ impl AppView {
                     meta = meta.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(picked));
                 }
                 // Real poster art for the spotlight when the cache holds it (the
-                // recommendation's TMDB poster URL is fetched at startup).
+                // recommendation's TMDB poster URL is fetched at startup). The
+                // poster sits in normal flow beside the text (not an absolute
+                // overlay) so it can never spill outside the rounded card.
                 let hero_art = r
                     .poster
                     .as_deref()
                     .and_then(|u| art::poster_for_url(&self.art_root, u));
-                div()
-                    .relative()
+                let mut text_col = div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .w(relative(1.))
-                    .min_h(px(238.))
-                    .p(px(24.))
-                    .rounded(px(20.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(linear_gradient(
-                        115.,
-                        linear_color_stop(t.bg3, 0.),
-                        linear_color_stop(t.accent_soft, 1.),
-                    ))
+                    .flex_1()
+                    .min_w(px(0.))
                     .child(
                         div()
                             .text_size(px(10.))
@@ -4022,37 +4013,52 @@ impl AppView {
                                 .text_color(t.text_dim)
                                 .child(r.reason.clone()),
                         )
-                    })
-                    .when(hero_art.is_none(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(t.text_faint)
-                                .child("Poster art shows once the cache holds a poster for this title (Settings → poster cache); a gradient stands in until then — no fake image."),
-                        )
-                    })
-                    .when(hero_art.is_some(), |d| {
-                        let file = hero_art.clone().unwrap();
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(20.))
-                                .right(px(24.))
-                                .w(px(132.))
-                                .h(px(198.))
-                                .rounded(px(12.))
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(t.border)
-                                .child(
-                                    img(file)
-                                        .w(relative(1.))
-                                        .h(relative(1.))
-                                        .object_fit(ObjectFit::Cover)
-                                        .image_cache(&self.art_cache),
-                                ),
-                        )
-                    })
+                    });
+                if hero_art.is_none() {
+                    text_col = text_col.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.text_faint)
+                            .child("Poster art shows once the cache holds a poster for this title (Settings → poster cache); a gradient stands in until then — no fake image."),
+                    );
+                }
+                let mut hero_card = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(20.))
+                    .w(relative(1.))
+                    .p(px(24.))
+                    .rounded(px(20.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(linear_gradient(
+                        115.,
+                        linear_color_stop(t.bg3, 0.),
+                        linear_color_stop(t.accent_soft, 1.),
+                    ))
+                    .child(text_col);
+                if let Some(file) = hero_art {
+                    hero_card = hero_card.child(
+                        div()
+                            .flex_none()
+                            .w(px(132.))
+                            .h(px(198.))
+                            .rounded(px(12.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                img(file)
+                                    .w(relative(1.))
+                                    .h(relative(1.))
+                                    .object_fit(ObjectFit::Cover)
+                                    .image_cache(&self.art_cache),
+                            ),
+                    );
+                }
+                hero_card
                     .into_any_element()
             }
             Ok(None) => self.home_empty_card(
@@ -4157,13 +4163,16 @@ impl AppView {
                 "No picks stored yet. The recommender writes to the `recommendations` table in hub.db; until then there is nothing to suggest.",
             ),
             Ok(recs) => {
+                // Deliberately NOT a horizontal scroll container: a nested
+                // overflow_x_scroll inside the page's vertical scroll made the
+                // mouse wheel scroll both at once. The row wraps like Continue
+                // Watching instead, so the wheel only moves the page.
                 let mut row = div()
-                    .id("picked-scroll")
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap(px(12.))
-                    .w(relative(1.))
-                    .overflow_x_scroll();
+                    .w(relative(1.));
                 for (i, r) in recs.clone().into_iter().enumerate() {
                     let art = r
                         .poster
