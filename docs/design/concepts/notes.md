@@ -60,3 +60,14 @@ Prompts: `prompt-g1-home-stream.txt` … `prompt-g4-live-epg-stream.txt`.
 - G3: bottom poster rows clipped by pill bar.
 - G4: guide row 05 (Kids Orbit) is cut by the pill player.
 - Mock text can garble on close read; do not quote it as real copy. All titles/channels/dates are illustrative, not data from hub.db.
+
+## Set 4 — owner-revised targets (H1–H3, 2026-12-23)
+Model `google/gemini-nano-banana-3`, refs `ref-aura-navystream.png` + the corresponding G render. Chosen direction (see `../UI-DECISIONS.md`); G4 (Live TV/EPG) dropped — no Live TV tab.
+
+| file | screen | change from G | cost |
+|---|---|---|---|
+| `concept-h1-home-v2.png` | Home | No now-playing bar at all — player bar only appears while something plays and auto-hides on idle | $0.0665 |
+| `concept-h2-discover-v2.png` | Movies / Discover | No "All" chip; right detail sidebar removed (grid full width); hovered card shows bookmark + download icon buttons top-right and a gold "▶ PLAY" bar at the bottom; SOURCES pane kept | $0.0729 |
+| `concept-h3-library-v2.png` | Library | Top banner is a rotating movie showcase from the library (title, meta pills, carousel dots, Shuffle, ‹ › arrows); rest as G3 | $0.0806 |
+
+Prompts: `prompt-h1-home-v2.txt`, `prompt-h2-discover-v2.txt`, `prompt-h3-library-v2.txt`.
