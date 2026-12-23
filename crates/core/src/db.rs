@@ -464,6 +464,45 @@ pub fn watchlist_rows(conn: &Connection) -> Result<Vec<WatchItem>, DbError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| DbError::Query(e.to_string()))
 }
 
+/// Art keys the poster tiles need: `library_items.path` (or a NEPU / URL row
+/// path) -> TMDB image stem, read from the Tauri `poster_cache` /
+/// `backdrop_cache` tables (`status = 'ok'` rows with a TMDB image URL only).
+/// A hub.db that predates those tables yields empty maps (honest "no poster
+/// yet"); the stem is the same key `galahub-core::poster_store` stores files
+/// under (`posters/w342/<key>.jpg`, `posters/w780/<key>.jpg`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ArtKeys {
+    pub posters: HashMap<String, String>,
+    pub backdrops: HashMap<String, String>,
+}
+
+pub fn art_keys_by_path(conn: &Connection) -> Result<ArtKeys, DbError> {
+    let mut out = ArtKeys::default();
+    for (table, url_col, backdrop) in [
+        ("poster_cache", "poster_url", false),
+        ("backdrop_cache", "backdrop_url", true),
+    ] {
+        let sql = format!(
+            "SELECT path, {url_col} FROM {table} WHERE status = 'ok' AND {url_col} IS NOT NULL ORDER BY path ASC"
+        );
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(e) if e.to_string().contains("no such table") => continue,
+            Err(e) => return Err(DbError::Query(e.to_string())),
+        };
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        for row in rows {
+            let (path, url) = row.map_err(|e| DbError::Query(e.to_string()))?;
+            let Some(key) = crate::poster_store::key_from_url(&url) else { continue };
+            let map = if backdrop { &mut out.backdrops } else { &mut out.posters };
+            map.entry(path).or_insert(key);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,5 +955,36 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "Bare");
         assert!(!rows[0].notify && !rows[0].notified);
+    }
+    #[test]
+    fn art_keys_map_ok_tmdb_rows_by_path_and_ignore_misses() {
+        let c = Connection::open_in_memory().unwrap();
+        // Empty / old hub.db: no cache tables -> honest empty maps.
+        assert_eq!(art_keys_by_path(&c).unwrap(), ArtKeys::default());
+        c.execute_batch(
+            "CREATE TABLE poster_cache (path TEXT PRIMARY KEY, poster_url TEXT, title TEXT, status TEXT, updated_at INTEGER);
+             CREATE TABLE backdrop_cache (path TEXT PRIMARY KEY, backdrop_url TEXT, title TEXT, status TEXT, updated_at INTEGER);
+             INSERT INTO poster_cache VALUES
+               ('nepu:1', 'https://image.tmdb.org/t/p/w342/kWZ7RkvFqxjgmSzveIF4NwOG9qW.jpg', 'A', 'ok', 10),
+               ('nepu:2', 'https://image.tmdb.org/t/p/w342/q8IS76HrmnjwGAvMwcanxohNja4.jpg', 'B', 'miss', 11),
+               ('nepu:3', NULL, 'C', 'ok', 12),
+               ('nepu:4', 'https://example.com/w342/notmdb.jpg', 'D', 'ok', 13);
+             INSERT INTO backdrop_cache VALUES
+               ('nepu:1', 'https://image.tmdb.org/t/p/w780/abcDEF123.jpg', 'A', 'ok', 20),
+               ('nepu:2', 'https://image.tmdb.org/t/p/w780/xyz987.jpg', 'B', 'blocked', 21);",
+        )
+        .unwrap();
+        let keys = art_keys_by_path(&c).unwrap();
+        assert_eq!(
+            keys.posters.get("nepu:1").map(String::as_str),
+            Some("kWZ7RkvFqxjgmSzveIF4NwOG9qW")
+        );
+        assert_eq!(keys.posters.len(), 1, "miss / NULL / non-TMDB rows are not art");
+        assert!(keys.posters.get("nepu:4").is_none());
+        assert_eq!(
+            keys.backdrops.get("nepu:1").map(String::as_str),
+            Some("abcDEF123")
+        );
+        assert_eq!(keys.backdrops.len(), 1, "blocked backdrops are not art");
     }
 }

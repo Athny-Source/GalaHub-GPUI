@@ -23,11 +23,12 @@ use galahub_core::system::{self, SystemSnapshot};
 use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled, Window, div,
-    linear_color_stop, linear_gradient, px, relative,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ObjectFit, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, relative,
 };
 
+use crate::art;
 use crate::browse::{self, AnimeChip, TvChip};
 use crate::discover::{self, DiscoverChip, Sort};
 use crate::releases::{self, CalendarChip};
@@ -173,6 +174,12 @@ pub struct AppView {
     settings_map: Result<BTreeMap<String, String>, String>,
     /// Honest note from a read-only Settings control click (U7 note).
     settings_note: Option<String>,
+    /// U8b poster art: the data dir holding `posters/` (`posters/w342`,
+    /// `posters/w780`), the hub.db `path -> TMDB key` maps from
+    /// `poster_cache` / `backdrop_cache`, and the bounded decoded-texture LRU.
+    art_root: std::path::PathBuf,
+    art_keys: db::ArtKeys,
+    art_cache: Entity<art::ArtCache>,
 }
 
 impl AppView {
@@ -208,6 +215,9 @@ impl AppView {
             player_idle_secs: 0.0,
             settings_map: Ok(BTreeMap::new()),
             settings_note: None,
+            art_root: std::path::PathBuf::new(),
+            art_keys: db::ArtKeys::default(),
+            art_cache: art::ArtCache::new_entity(art::TEXTURE_BUDGET_BYTES, cx),
         };
         view.load();
         view
@@ -221,6 +231,9 @@ impl AppView {
         let opened = paths::default_db_path()
             .map(|p| {
                 self.db_path = p.display().to_string();
+                if let Some(dir) = p.parent() {
+                    self.art_root = dir.to_path_buf();
+                }
                 p
             })
             .and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string()));
@@ -248,8 +261,11 @@ impl AppView {
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
                 self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
                 self.settings_map = db::settings_all(&conn).map_err(|e| e.to_string());
+                // Missing cache tables = empty maps -> honest placeholder tiles.
+                self.art_keys = db::art_keys_by_path(&conn).unwrap_or_default();
             }
             Err(e) => {
+                self.art_keys = db::ArtKeys::default();
                 self.library = Err(e.clone());
                 self.progress.clear();
                 self.rec = Err(e.clone());
@@ -596,7 +612,11 @@ impl AppView {
             }))
             .child("›");
 
+        let backdrop = art::backdrop_for(&self.art_keys, &self.art_root, &item.path);
+        let scrim = t.bg;
         div()
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .justify_between()
@@ -611,6 +631,32 @@ impl AppView {
                 linear_color_stop(t.bg3, 0.),
                 linear_color_stop(t.accent_soft, 1.),
             ))
+            .when_some(backdrop, |d, file| {
+                d.child(
+                    img(file)
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .w(relative(1.))
+                        .h(relative(1.))
+                        .object_fit(ObjectFit::Cover)
+                        .image_cache(&self.art_cache),
+                )
+                .child(
+                    // Left-to-right scrim so the title stays readable on art.
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .w(relative(1.))
+                        .h(relative(1.))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(scrim.opacity(0.92), 0.),
+                            linear_color_stop(scrim.opacity(0.0), 1.),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -643,6 +689,41 @@ impl AppView {
                     .child(div().flex().flex_row().items_center().gap(px(6.)).child(prev).child(next)),
             )
             .into_any_element()
+    }
+
+    /// The 2:3 poster tile base shared by the Library and Discover walls:
+    /// real on-disk art (`img()` through the bounded texture LRU) when the U8a
+    /// store holds the file for this path, else the honest gradient +
+    /// "no poster yet" placeholder.
+    fn poster_tile(&self, path: &str) -> gpui_kit::Div {
+        let t = self.theme.clone();
+        let base = div()
+            .relative()
+            .w(relative(1.))
+            .aspect_ratio(2. / 3.)
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.bg2, 1.),
+            ));
+        match art::poster_for(&self.art_keys, &self.art_root, path) {
+            Some(file) => base.child(
+                img(file)
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            ),
+            None => base.flex().items_center().justify_center().child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("no poster yet"),
+            ),
+        }
     }
 
     /// Filter chip row (All, Movies, TV, Anime, NEPU, Local files, 4K, HDR,
@@ -767,24 +848,7 @@ impl AppView {
             "NEPU" => t.accent,
             _ => t.text_dim,
         };
-        let poster = div()
-            .relative()
-            .w(relative(1.))
-            .aspect_ratio(2. / 3.)
-            .bg(linear_gradient(
-                160.,
-                linear_color_stop(t.bg3, 0.),
-                linear_color_stop(t.bg2, 1.),
-            ))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_TAG))
-                    .text_color(t.text_faint)
-                    .child("no poster yet"),
-            )
+        let poster = self.poster_tile(&item.path)
             .child(
                 div()
                     .absolute()
@@ -1415,24 +1479,7 @@ impl AppView {
         } else {
             format!("{badge} · Added {added}")
         };
-        let mut poster = div()
-            .relative()
-            .w(relative(1.))
-            .aspect_ratio(2. / 3.)
-            .bg(linear_gradient(
-                160.,
-                linear_color_stop(t.bg3, 0.),
-                linear_color_stop(t.bg2, 1.),
-            ))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_TAG))
-                    .text_color(t.text_faint)
-                    .child("no poster yet"),
-            );
+        let mut poster = self.poster_tile(&item.path);
         if hovered {
             let bm_path = item.path.clone();
             let bm_title = item.title.clone();

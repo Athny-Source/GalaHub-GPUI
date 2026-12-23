@@ -1,5 +1,6 @@
 //! galahub-gpui — native GPUI rework of GalaHub (M0 shell).
 
+mod art;
 mod browse;
 mod discover;
 mod home;
