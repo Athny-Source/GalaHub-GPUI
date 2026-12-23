@@ -212,7 +212,7 @@ pub fn clean_query(title: &str) -> String {
     out.join(" ").trim().to_string()
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
