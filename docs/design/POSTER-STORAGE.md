@@ -55,3 +55,19 @@ A resumable **poster prefetch queue** in `galahub-core`:
 - Load from disk by path (`img()`), decode off the UI thread, keep an in-memory LRU of decoded textures (~64–128 MB); list rows query `poster-cache.db` in one `IN (...)` batch per page.
 - Library showcase (random rotation, see `UI-DECISIONS.md`) reads the backdrop file directly; if the picked title has no backdrop yet, it falls back to its poster, then to the gradient placeholder.
 - Offline: everything already fetched keeps rendering; misses stay placeholders until the next prefetch.
+
+## Implementation note (U8a, 2026-12-23) — key is the TMDB image stem, not a numeric id
+
+hub.db only stores `poster_cache(path, poster_url, …)` — the real database has
+no `tmdb_id` column and the reference app keeps no match cache, so a numeric id
+cannot be recovered from real data. `galahub-core::poster_store` therefore keys
+files by the **TMDB CDN image stem** (`https://image.tmdb.org/t/p/w342/<key>.jpg`
+→ `<key>`), which is immutable per image and dedupes exactly like a numeric id
+would. Files: `posters/w342/<key>.jpg`, `posters/w780/<key>.jpg`; index:
+`poster-cache.db` (`poster_files(key, kind, size, path, bytes, fetched_at,
+status)` + the unused `local_art` table). Everything else in this note holds
+(JPEG magic + >1 KB + `.part` rename, 30-day fresh-miss TTL, 404 = miss,
+429/5xx not persisted, 1–8 worker resumable queue seeded from the `ok` rows of
+`poster_cache`/`backdrop_cache`, keep-set LRU eviction). Still to do (U8b):
+GPUI texture loading + in-memory LRU, local embedded art, the Settings
+"Prefetch library posters" button.

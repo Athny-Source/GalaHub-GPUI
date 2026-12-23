@@ -14,6 +14,7 @@ pub mod downloads_runner;
 pub mod movy;
 pub mod organize;
 pub mod paths;
+pub mod poster_store;
 pub mod posters;
 pub mod subtitles;
 pub mod system;

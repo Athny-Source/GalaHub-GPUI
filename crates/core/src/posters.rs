@@ -28,7 +28,7 @@ const TMDB_IMG: &str = "https://image.tmdb.org/t/p/w342";
 /// TMDB image CDN — hero/backdrop art uses the 780px-wide variant (16:9).
 const TMDB_BACKDROP_IMG: &str = "https://image.tmdb.org/t/p/w780";
 /// A "no match" verdict is re-tried after this long (a hit never expires).
-const MISS_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 30);
+pub(crate) const MISS_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 30);
 
 /// Marker error string the frontend recognises as "TMDB key missing".
 pub const NOT_CONNECTED: &str = "NOT_CONNECTED";
