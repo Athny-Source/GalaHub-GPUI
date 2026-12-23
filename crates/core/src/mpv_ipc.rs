@@ -14,9 +14,9 @@
 //! error) is an honest `Err`, never a default number.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread;
+use std::io::Write;
+#[cfg(test)]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -53,6 +53,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wait for one line from a reader thread, returning a timeout error instead of
 /// blocking forever. Factored out so the timeout path is unit-testable without a
 /// real named pipe.
+#[cfg(test)]
 fn recv_line(rx: &Receiver<Result<String, String>>, timeout: Duration) -> Result<String, String> {
     match rx.recv_timeout(timeout) {
         Ok(r) => r,
@@ -112,12 +113,21 @@ pub fn media_prefs_mpv_props(alang: &str, slang: &str, passthrough: bool) -> Vec
 
 /// Named pipe path for an mpv instance owned by `pid` (the GPUI process).
 pub fn pipe_name(pid: u32) -> String {
-    format!(r"\.\pipe\galahub-mpv-{pid}")
+    format!(r"\\.\pipe\galahub-mpv-{pid}")
 }
 
 /// The mpv command-line option that turns the IPC server on.
 pub fn ipc_server_arg(pipe: &str) -> String {
     format!("--input-ipc-server={pipe}")
+}
+
+/// mpv on Windows adds the `\\.\pipe\` namespace itself, so it must be
+/// handed the **bare** name (`galahub-mpv-<pid>`). Passing the full
+/// `\\.\pipe\...` path makes it create a pipe literally named
+/// `pipe\galahub-mpv-<pid>`, which the client (opening `\\.\pipe\<name>`)
+/// can never connect to — the old "os error 3" playback failure.
+pub fn bare_pipe_name(pipe: &str) -> &str {
+    pipe.strip_prefix(r"\\.\pipe\").unwrap_or(pipe)
 }
 
 /// Byte-stream transport for one JSON line in, one JSON line out.
@@ -126,17 +136,35 @@ pub trait IpcTransport {
     fn read_line(&mut self) -> Result<String, String>;
 }
 
-/// Real Windows named-pipe transport: opens `\\.\pipe\<name>` read+write,
+/// Real Windows named-pipe transport: opens `\\\\.\\pipe\\<name>` read+write,
 /// retrying briefly while the freshly spawned mpv creates the pipe.
 ///
-/// Reads are performed by a dedicated reader thread that pushes decoded lines
-/// onto a channel; [`read_line`](IpcTransport::read_line) waits on that channel
-/// with [`READ_TIMEOUT`], so a hung mpv yields a timeout error rather than
-/// blocking the caller forever (finding A3-08).
+/// One handle, no reader thread. The earlier design duplicated the handle
+/// (`File::try_clone`) and parked a blocking `read_until` in a worker thread;
+/// measured against mpv v0.42 that wedged after the first reply: the pipe
+/// delivered EOF, then the next `WriteFile` blocked until the process died
+/// (the playback freeze seen live). Instead the pipe is **peeked**
+/// (`PeekNamedPipe`) and read only when bytes are available, inside a bounded
+/// wait; nothing ever blocks indefinitely (finding A3-08 kept).
 #[derive(Debug)]
 pub struct PipeTransport {
-    writer: std::fs::File,
-    rx: Receiver<Result<String, String>>,
+    file: std::fs::File,
+    /// Bytes read from the pipe that do not yet form a complete line.
+    pending: Vec<u8>,
+}
+
+#[cfg(windows)]
+mod win {
+    unsafe extern "system" {
+        pub fn PeekNamedPipe(
+            h: *mut core::ffi::c_void,
+            buf: *mut core::ffi::c_void,
+            n: u32,
+            read: *mut u32,
+            avail: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+    }
 }
 
 impl PipeTransport {
@@ -149,38 +177,8 @@ impl PipeTransport {
         let deadline = Instant::now() + timeout;
         loop {
             match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
-                Ok(f) => {
-                    let writer = f
-                        .try_clone()
-                        .map_err(|e| format!("duplicate {pipe}: {e}"))?;
-                    let (tx, rx) = mpsc::channel::<Result<String, String>>();
-                    // A dedicated thread absorbs the blocking pipe read; it ends
-                    // when the pipe closes or the receiver is dropped.
-                    thread::spawn(move || {
-                        let mut reader = BufReader::new(f);
-                        loop {
-                            let mut buf = Vec::with_capacity(256);
-                            match reader.read_until(b'\n', &mut buf) {
-                                Ok(0) => {
-                                    let _ = tx.send(Err("mpv ipc closed".to_string()));
-                                    break;
-                                }
-                                Ok(_) => {
-                                    if tx
-                                        .send(Ok(String::from_utf8_lossy(&buf).into_owned()))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(Err(format!("mpv ipc read: {e}")));
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                    return Ok(PipeTransport { writer, rx });
+                Ok(file) => {
+                    return Ok(PipeTransport { file, pending: Vec::new() });
                 }
                 Err(e) => {
                     if Instant::now() >= deadline {
@@ -195,15 +193,60 @@ impl PipeTransport {
 
 impl IpcTransport for PipeTransport {
     fn write_line(&mut self, line: &str) -> Result<(), String> {
-        self.writer
+        self.file
             .write_all(line.as_bytes())
-            .and_then(|_| self.writer.write_all(b"\n"))
-            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.file.write_all(b"\n"))
+            .and_then(|_| self.file.flush())
             .map_err(|e| format!("mpv ipc write: {e}"))
     }
 
     fn read_line(&mut self) -> Result<String, String> {
-        recv_line(&self.rx, READ_TIMEOUT)
+        let deadline = Instant::now() + READ_TIMEOUT;
+        loop {
+            // A complete line already buffered?
+            if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                return Ok(String::from_utf8_lossy(&line).into_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "mpv ipc read timed out after {}s",
+                    READ_TIMEOUT.as_secs()
+                ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                let h = self.file.as_raw_handle();
+                let mut avail: u32 = 0;
+                let ok = unsafe {
+                    win::PeekNamedPipe(
+                        h as *mut core::ffi::c_void,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut avail,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    // Broken pipe / mpv gone: report it honestly.
+                    return Err("mpv ipc closed".to_string());
+                }
+                if avail > 0 {
+                    let mut buf = [0u8; 4096];
+                    match std::io::Read::read(&mut self.file, &mut buf) {
+                        Ok(0) => return Err("mpv ipc closed".to_string()),
+                        Ok(n) => {
+                            self.pending.extend_from_slice(&buf[..n]);
+                            continue;
+                        }
+                        Err(e) => return Err(format!("mpv ipc read: {e}")),
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -857,8 +900,22 @@ mod tests {
     #[test]
     fn pipe_name_and_ipc_arg_shape() {
         let p = pipe_name(4321);
-        assert_eq!(p, r"\.\pipe\galahub-mpv-4321");
-        assert_eq!(ipc_server_arg(&p), r"--input-ipc-server=\.\pipe\galahub-mpv-4321");
+        // Windows named pipes live under the `\\.\pipe\` namespace: TWO leading
+        // backslashes. The old single-backslash form (`\.\pipe\...`) is a
+        // relative path — mpv created a pipe named `pipe\galahub-mpv-N` and the
+        // client open failed with os error 3 (verified with mpv v0.42).
+        assert_eq!(p, r"\\.\pipe\galahub-mpv-4321");
+        assert_eq!(ipc_server_arg(&p), r"--input-ipc-server=\\.\pipe\galahub-mpv-4321");
+    }
+
+    #[test]
+    fn bare_pipe_name_strips_the_namespace_prefix() {
+        let full = pipe_name(4321);
+        assert_eq!(full, r"\\.\pipe\galahub-mpv-4321");
+        assert_eq!(bare_pipe_name(&full), "galahub-mpv-4321");
+        // A bare name is returned unchanged, and so is an unrelated path.
+        assert_eq!(bare_pipe_name("galahub-mpv-9"), "galahub-mpv-9");
+        assert_eq!(bare_pipe_name(r"\\.\pipe\x"), "x");
     }
 
     #[test]

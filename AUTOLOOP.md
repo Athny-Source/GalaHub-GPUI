@@ -107,3 +107,7 @@ Each item: port the module from `E:/MediaHub/src-tauri/src/<name>.rs` into `crat
 - [x] **P3e core fix: IPTV/Stremio/Twitch writes behind WriteGate** — done (audit fix wave c08f0a9 + b7847d5): gated doors in iptv/stremio/subtitles/nepu/arbitration (WriteGate + backup_db + busy_timeout); old ungated writers refuse; twitch add/remove backed up via writes::open_write_session; IPTV '+ Add list from URL / from file' enabled in the shell through iptv_load_*_gated.
 - [x] **P3f vendor binaries** — done: tools/ has yt-dlp.exe, ffmpeg.exe, ffprobe.exe; vendor/mpv/ has mpv.exe (v0.42.0-269-gafd386480, shinchiro 20261210 build) + d3dcompiler_43.dll. All gitignored (tools/, vendor/).
 - [x] **DOC refresh** — PARITY.md pages rows for Sources/Downloads updated with a dated refresher note (command counts still the 16:26 audit; 'not-yet' bucket slightly overcounted).
+- [ ] **NEPU Cloudflare challenge in the hidden resolver host** — live test: `cloudflare-challenge: page not ready after 90s`. Decide: visible/interactive host on challenge, or document NEPU as best-effort.
+- [ ] **Pass a numeric TMDB id to Movy** — library rows carry `nepu:<id>` only; resolve title→TMDB id first (or read tmdb_id from the row) so Movy is not skipped with "a numeric tmdb id is required".
+- [ ] **Forward source headers to mpv** — `play_path` takes only a path; add a header-aware loadfile (`--http-header-fields=...`) for resolved streams.
+- [ ] **Re-test Cinejoy after HTTP 502** — live test returned 502; check whether transient.

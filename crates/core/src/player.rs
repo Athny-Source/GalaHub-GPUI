@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use crate::mpv_ipc::{
-    apply_media_prefs, ipc_server_arg, pipe_name, LoadMode, MediaPrefs, MpvIpc,
+    apply_media_prefs, bare_pipe_name, ipc_server_arg, pipe_name, LoadMode, MediaPrefs, MpvIpc,
     PipeTransport,
 };
 
@@ -109,7 +109,9 @@ impl PlayerSession {
             return Err(format!("mpv executable not found at {}", mpv_exe.display()));
         }
         let pipe = pipe_name(std::process::id());
-        let args = player_args(wid_arg, &pipe, None);
+        // mpv prepends `\\.\pipe\` itself: hand it the bare name, keep the
+        // full path for our own client connection.
+        let args = player_args(wid_arg, bare_pipe_name(&pipe), None);
         let mut cmd = Command::new(mpv_exe);
         cmd.args(&args)
             .stdin(Stdio::null())

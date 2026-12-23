@@ -643,7 +643,14 @@ impl AppView {
         };
         let size = window.viewport_size();
         let scale = window.scale_factor();
-        let rect = mpv_window::video_rect(size.width.as_f32(), size.height.as_f32(), scale);
+        // `viewport_size()` is LOGICAL px; `video_rect` (like `webview::content_rect`)
+        // lays out in PHYSICAL px and multiplies the rail/top/bar by `scale`.
+        // Passing the logical width made the child window 1/scale of its intended
+        // size at >100% DPI (measured: 1089x321 on a 300% display instead of
+        // 3652x1611) — the tiny corner video seen live.
+        let phys_w = size.width.as_f32() * scale;
+        let phys_h = size.height.as_f32() * scale;
+        let rect = mpv_window::video_rect(phys_w, phys_h, scale);
         let pixels = rect.to_pixels();
         if self.video_placed != Some(pixels) {
             if let Err(e) = host.set_rect(rect) {
@@ -1205,6 +1212,27 @@ impl AppView {
         cx.notify();
     }
 
+    /// One entry point for a card's ▶ click on Library/Home: play a direct
+    /// target (a media URL or an existing local file) as-is; otherwise resolve
+    /// the title through Cinejoy → Movy → NEPU. Previously those buttons called
+    /// `play_path` with a pseudo-path like `nepu:1574163`, so mpv was handed an
+    /// unplayable string, failed silently and the child window never showed.
+    fn play_target(&mut self, window: &mut Window, path: &str, title: &str, cx: &mut Context<Self>) {
+        if is_direct_target(path, std::path::Path::new(path).is_file()) {
+            self.play_path(path.to_string(), cx);
+            return;
+        }
+        let q = titles::search_query(title);
+        if q.is_empty() || q == titles::UNTITLED_FILE || q == titles::VIDEO_STREAM {
+            self.set_resolver_note(format!(
+                "Play “{title}”: no usable title to resolve — nothing was played."
+            ));
+            cx.notify();
+            return;
+        }
+        self.resolve_and_play(window, &q, None, None, &q, cx);
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
     // W2-D: the real source resolver (Cinejoy → Movy → NEPU) over the WebView2 host
     // ══════════════════════════════════════════════════════════════════════════
@@ -1234,7 +1262,13 @@ impl AppView {
         };
         let size = window.viewport_size();
         let scale = window.scale_factor();
-        let rect = webview::content_rect(size.width.as_f32(), size.height.as_f32(), scale);
+        // Same physical-px rule as the mpv video rect above: `content_rect`
+        // expects the client size in PHYSICAL pixels.
+        let rect = webview::content_rect(
+            size.width.as_f32() * scale,
+            size.height.as_f32() * scale,
+            scale,
+        );
         // Build each hidden host with its own inbox. The inbox only collects a
         // page's *own* `window.ipc` chatter; the eval reply path is the WebView2
         // `evaluate_script_with_callback` handler, not IPC. `about:blank` is only
@@ -1392,11 +1426,17 @@ impl AppView {
         self.resolver_gate.finish();
         match outcome {
             ResolveOutcome::Playable { url, headers, source, quality, resolved_from } => {
-                self.set_resolver_note(playable_note(title, &source, quality, &resolved_from, &headers));
+                let note = playable_note(title, &source, quality, &resolved_from, &headers);
+                // Operational log (stderr, same as [video-probe]): the resolve
+                // outcome is otherwise only visible as a transient note.
+                eprintln!("[resolve] PLAYABLE {title}: {note}");
+                self.set_resolver_note(note);
                 self.play_path(url, cx);
             }
             ResolveOutcome::Failed { attempts } => {
-                self.set_resolver_note(failed_note(title, &attempts));
+                let note = failed_note(title, &attempts);
+                eprintln!("[resolve] FAILED {title}: {note}");
+                self.set_resolver_note(note);
             }
         }
         cx.notify();
@@ -3573,6 +3613,7 @@ impl AppView {
             // Play affordance (MP3b): spawns/loads the mpv session for this path.
             .child({
                 let pp = item.path.clone();
+                let pt = item.title.clone();
                 div()
                     .id(("card-play", id as usize))
                     .absolute()
@@ -3589,7 +3630,7 @@ impl AppView {
                     .text_color(t.on_accent)
                     .cursor_pointer()
                     .hover(|s| s.bg(t.accent_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.play_path(pp.clone(), cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.play_target(window, &pp, &pt, cx)))
                     .child("▶")
             });
 
@@ -3786,6 +3827,24 @@ impl AppView {
             .min_h(px(0.))
             .overflow_y_scroll();
 
+        // A resolve/player note (e.g. "Resolving via Cinejoy → Movy → NEPU…" or
+        // the failure list) is shown on Home too, so a ▶ click on Continue
+        // Watching always has visible feedback.
+        if let Some(note) = self.discover_note.clone() {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note),
+            );
+        }
+
         // Library Spotlight hero
         let hero: AnyElement = match &self.rec {
             Ok(Some(r)) => {
@@ -3947,6 +4006,7 @@ impl AppView {
                             )
                             .child({
                                 let pp = e.path.clone();
+                                let pt = e.title.clone();
                                 div()
                                     .id(("cont-play", e.id as usize))
                                     .flex_none()
@@ -3963,7 +4023,7 @@ impl AppView {
                                     .text_color(t.accent)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.accent).text_color(t.on_accent))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.play_path(pp.clone(), cx)))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.play_target(window, &pp, &pt, cx)))
                                     .child("▶")
                             }),
                     );

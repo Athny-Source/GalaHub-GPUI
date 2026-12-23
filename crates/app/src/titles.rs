@@ -325,3 +325,81 @@ mod tests {
         assert!(!is_quality_token("Season 2"));
     }
 }
+
+/// A clean resolver search query from a raw library title: display title with
+/// bracketed quality tags (`[4K]`, `[HDR]`) and any ` — quality · tag` tail
+/// stripped. Used when a Play click has to fall back to source resolution.
+pub fn search_query(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut t = display_title(raw);
+    loop {
+        let trimmed = t.trim_end();
+        if let Some(open) = trimmed.rfind(" [") {
+            if trimmed.ends_with(']') {
+                let inner = &trimmed[open + 2..trimmed.len() - 1];
+                if looks_like_quality_tail(inner) {
+                    t = trimmed[..open].to_string();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    // Quality tails sometimes appear without brackets: `Title — 4K`.
+    for sep in [" — ", " - "] {
+        if let Some((head, tail)) = t.rsplit_once(sep) {
+            if looks_like_quality_tail(tail) {
+                t = head.trim().to_string();
+            }
+        }
+    }
+    t.trim().to_string()
+}
+
+fn looks_like_quality_tail(tail: &str) -> bool {
+    let lower = tail.to_ascii_lowercase();
+    ["4k", "1080p", "720p", "hdr", "full hd", "uhd", "·"]
+        .iter()
+        .any(|q| lower.contains(q))
+}
+
+#[cfg(test)]
+mod search_query_tests {
+    use super::*;
+
+    #[test]
+    fn strips_bracketed_quality_tags() {
+        assert_eq!(
+            search_query("The Lord of the Rings: The Return of the King [4K]"),
+            "The Lord of the Rings: The Return of the King"
+        );
+        assert_eq!(search_query("Blade Runner 2049 [4K] [HDR]"), "Blade Runner 2049");
+        assert_eq!(search_query("Dune [1080p]"), "Dune");
+    }
+
+    #[test]
+    fn strips_duplicated_quality_tail_then_tag() {
+        assert_eq!(
+            search_query("The Lord of the Rings: The Return of the King [4K] — 4K · 4K"),
+            "The Lord of the Rings: The Return of the King"
+        );
+        assert_eq!(search_query("Deadpool and Wolverine — Full HD · Full HD"), "Deadpool and Wolverine");
+    }
+
+    #[test]
+    fn leaves_real_brackets_and_plain_titles_alone() {
+        assert_eq!(search_query("Dexter S01E03 · Popping Cherry"), "Dexter S01E03 · Popping Cherry");
+        assert_eq!(search_query("Ed Sheeran - Shape of You (Official Music Video)"), "Ed Sheeran - Shape of You (Official Music Video)");
+        assert_eq!(search_query("A Quiet Place [Part II]"), "A Quiet Place [Part II]");
+        assert_eq!(search_query("  "), "");
+    }
+
+    #[test]
+    fn junk_titles_yield_empty_or_stream_label_not_a_query() {
+        // 32-hex stems become "Untitled file" — never a search query for a hash.
+        assert_eq!(search_query("1e50ec986bf8a5d72a3107b664f4c313.mp4"), UNTITLED_FILE);
+        assert_eq!(search_query("master.m3u8?advertisingId=&appName=web"), VIDEO_STREAM);
+    }
+}

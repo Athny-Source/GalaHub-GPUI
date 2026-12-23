@@ -46,3 +46,20 @@ Fix wave: `deleg_bc11cc4f` (F1–F4) + parent glue. Gate after fixes: `galahub-c
 - ~~`vendor/mpv/mpv.exe` missing~~ — **fixed:** mpv v0.42.0-269-gafd386480 (shinchiro 20261210 build) + d3dcompiler_43.dll in `vendor/mpv/`; `tools/` has yt-dlp, ffmpeg, ffprobe.
 - ~~No clippy~~ — **fixed:** `rustup component add clippy` for the pinned nightly; `cargo clippy --workspace --all-targets` → 0 errors, 115 style warnings (collapsible_if 40, doc indentation 20, type_complexity 6, field_reassign 5, minor lints); triaged — none functional (the only two logic-shaped lints are benign: iptv.rs referer/referrer branches set different fields; discover.rs `!(mib_s > 0.0)` is the intended NaN-safe check).
 - **Concept gaps (intentional):** TV/Anime have no hero banner; Sources has no per-card toggles / "Fastest lanes" panel; Settings has no theme picker (honest read-only).
+
+## Live verification round (2026-12-23 22:05) — after vendoring mpv
+
+Fixed live-only bugs (not visible to static audit):
+- `mpv_ipc::pipe_name()` used a single-backslash prefix → mpv created pipe `pipe\galahub-mpv-N`, client failed `os error 3`. Fixed to `\\.\pipe\...` + bare name to mpv.
+- mpv IPC reader-thread transport deadlocked after the first reply (write blocked forever = UI freeze on PLAY). Replaced with single-handle `PeekNamedPipe` polling inside the bounded read timeout.
+- Logical→physical px mix-up in `video_rect` / `content_rect` call sites (300% DPI) → embedded video was 1/3 size in a corner; fixed both.
+- Library card ▶ + Home Continue ▶ bypassed the resolver for non-direct rows (`nepu:<id>` handed to mpv). New `play_target()` routes direct vs resolve; `titles::search_query` strips quality tags; Home shows the note bar.
+
+Verified working live: embedded mpv video plays full-size inside the window, honest "writes are disabled" note, "playback ended" transition, app responsive throughout.
+Verified mechanically live: async resolve shows "Resolving … via Cinejoy → Movy → NEPU…", does not block the UI, and returns the real per-source failure list (`cinejoy: HTTP 502 · movy: numeric tmdb id required · nepu: cloudflare-challenge page not ready after 90s`).
+
+Still open / next:
+- **NEPU Cloudflare challenge in the hidden WebView2 host never clears** (needs visible/interactive host or a different challenge strategy).
+- **Movy needs a numeric TMDB id** — library rows store `nepu:<id>` only, so title-only resolves always skip Movy; pass a resolved TMDB id when available.
+- **Cinejoy returned HTTP 502** at test time (may be upstream/transient — re-test).
+- mpv still receives no source `Referer`/`User-Agent` headers from a resolved stream (`play_path` takes a path only).
