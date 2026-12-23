@@ -165,3 +165,9 @@
 - Not done here (→ U7c): wiring `favourite_set` / `watchlist_toggle` to the Library, Discover and Calendar buttons; `history_upsert` waits for MP3.
 - Tests: `galahub-core` 212 passed / 0 failed / 1 ignored (was 205; +7); `galahub-gpui` 52 passed / 0 failed. `cargo check --workspace` green, no warnings. Baseline: core 212, app 52.
 - Next: U7c watch-state UI wiring.
+
+## 2026-12-23 10:52 — U7c watch-state UI wiring (favourite toggle, Calendar Track/untrack)
+- `crates/app/src/shell.rs`: new `toggle_favourite(path, title, current, cx)` — gate closed → honest `WRITES_DISABLED_NOTE` line; open → `writes::favourite_set(..., !current, now)` → note naming the backup (or “already on/off”, or “no matching library_items row — nothing was written”) → `load()` when changed. New `toggle_watch(&WatchItem, cx)` — gated `writes::watchlist_toggle` via `WatchItemInput`, note says Tracked/Untracked (row kept, watched = 0) + backup, reloads the real `releases_watchlist` rows. Pure note helpers `favourite_note` / `watchlist_note` (unit-tested) so every outcome has honest copy.
+- UI: Library poster card footer now has a `☆`/`★` round button (gold when favourite) → `toggle_favourite`; Library page shows the action note strip (same pill as Discover/Calendar). Discover hover bookmark (`☆` → `★` when favourite) now calls `toggle_favourite` instead of the “lands with U7” placeholder. Calendar `+ Track` / `✓ Tracked` button calls `toggle_watch`; calendar copy updated (“track/untrack writes to hub.db only with GALAHUB_ALLOW_WRITES=1 (backup first)”; empty state no longer claims a U7 wait). `history_upsert` stays unwired until MP3 supplies real playback.
+- Tests: `galahub-core` 212 passed / 0 failed / 1 ignored (unchanged); `galahub-gpui` 54 passed / 0 failed (was 52; +2 note-honesty tests). `cargo check --workspace` green, no warnings. Baseline: core 212, app 54.
+- Next: U8 poster store on disk.

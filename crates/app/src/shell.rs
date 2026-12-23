@@ -51,6 +51,47 @@ fn now_seed() -> u64 {
     library::seed_from_nanos(now_nanos())
 }
 
+/// Honest note for a gated favourite toggle (U7c). `want` is the state the
+/// click asked for; the receipt comes straight from `writes::favourite_set`.
+pub fn favourite_note(title: &str, want: bool, r: &writes::ToggleReceipt) -> String {
+    let on = if want { "added to favourites" } else { "removed from favourites" };
+    if r.changed {
+        let backup = r
+            .backup
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "hub.db.bak".into());
+        return format!("“{title}”: {on} · pre-write backup {backup}");
+    }
+    if !r.found {
+        return format!("“{title}”: no matching library_items row — nothing was written.");
+    }
+    format!("“{title}”: favourite already {} — nothing was written.", if want { "on" } else { "off" })
+}
+
+/// Honest note for a gated Calendar Track/untrack (`writes::watchlist_toggle`).
+pub fn watchlist_note(title: &str, r: &writes::WatchlistReceipt) -> String {
+    if r.changed {
+        let backup = r
+            .backup
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "hub.db.bak".into());
+        return if r.on_list {
+            format!("Tracked “{title}” · pre-write backup {backup}")
+        } else {
+            format!("Untracked “{title}” (row kept with watched = 0) · pre-write backup {backup}")
+        };
+    }
+    if r.on_list {
+        format!("“{title}” is already tracked — nothing was written.")
+    } else {
+        format!("“{title}” was not tracked — nothing was written.")
+    }
+}
+
 #[derive(Clone, Copy)]
 struct NavItem {
     id: &'static str,
@@ -107,8 +148,9 @@ pub struct AppView {
     discover_sort: Sort,
     /// Discover card under the pointer (hover actions render only for it).
     discover_hover: Option<i64>,
-    /// Honest note from clicking PLAY / bookmark / download on a Discover card
-    /// (those actions wait for MP3 / U7 / MP4 — nothing is faked).
+    /// Honest note from the last action click: Discover bookmark / Library ★
+    /// (gated `favourite_set`, U7c), Calendar Track (gated `watchlist_toggle`,
+    /// U7c), or PLAY / download (still waiting for MP3 / MP4).
     discover_note: Option<String>,
     /// TV / Anime tab chip + sort state (U5).
     tv_chip: TvChip,
@@ -819,12 +861,46 @@ impl AppView {
             .child(poster)
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
                     .px(px(10.))
                     .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(t.text)
-                    .overflow_hidden()
-                    .child(title),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .overflow_hidden()
+                            .child(title),
+                    )
+                    .child({
+                        let fav = item.favourite;
+                        let fp = item.path.clone();
+                        let ft = item.title.clone();
+                        div()
+                            .id(("card-fav", id as usize))
+                            .flex_none()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(11.))
+                            .bg(if fav { t.accent_soft } else { t.bg })
+                            .border_1()
+                            .border_color(if fav { t.accent } else { t.border_strong })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(if fav { t.accent } else { t.text_dim })
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_favourite(fp.clone(), ft.clone(), fav, cx);
+                            }))
+                            .child(if fav { "★" } else { "☆" })
+                    }),
             )
             .into_any_element()
     }
@@ -911,19 +987,33 @@ impl AppView {
         if let Some((cur, n)) = banner {
             col = col.child(self.render_showcase(&cur, n, cx));
         }
-        col.child(chips)
-            .child(
+        col = col.child(chips);
+        if let Some(note) = &self.discover_note {
+            col = col.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(14.))
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(wall)
-                    .child(panel),
-            )
-            .into_any_element()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(14.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(wall)
+                .child(panel),
+        )
+        .into_any_element()
     }
 
     /// Home (H1): Library Spotlight hero (real `recommendations` top row),
@@ -1344,7 +1434,10 @@ impl AppView {
                     .child("no poster yet"),
             );
         if hovered {
-            let note_bm = "Bookmarking writes to hub.db and lands with the write milestone (U7) — nothing was written.".to_string();
+            let bm_path = item.path.clone();
+            let bm_title = item.title.clone();
+            let bm_fav = item.favourite;
+            let bm_glyph = if item.favourite { "★" } else { "☆" };
             let note_dl = "Downloads are wired in MP4 — the core queue (P8) is ported but not connected to this view yet.".to_string();
             let note_play = "Playback needs the mpv player (MP1–MP3) — no player is wired in this build yet.".to_string();
             poster = poster
@@ -1373,10 +1466,9 @@ impl AppView {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.bg4).text_color(t.accent))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.discover_note = Some(note_bm.clone());
-                                    cx.notify();
+                                    this.toggle_favourite(bm_path.clone(), bm_title.clone(), bm_fav, cx);
                                 }))
-                                .child("☆"),
+                                .child(bm_glyph),
                         )
                         .child(
                             div()
@@ -2079,7 +2171,7 @@ impl AppView {
                         div()
                             .text_size(px(10.5))
                             .text_color(t.text_faint)
-                            .child("Gold dot = a watchlist release on that day · gold ring = today (UTC). Track toggles write to hub.db in U7 — this build only reads."),
+                            .child("Gold dot = a watchlist release on that day · gold ring = today (UTC). Track/untrack writes to hub.db only with GALAHUB_ALLOW_WRITES=1 (backup first); otherwise the file is untouched."),
                     ),
             );
 
@@ -2119,7 +2211,7 @@ impl AppView {
             let msg = if searching {
                 format!("No releases match “{search_text}”.")
             } else if total == 0 {
-                "No rows in releases_watchlist yet — Track a title in the Tauri app (or wait for U7 writes) and it shows up here.".to_string()
+                "No rows in releases_watchlist yet — the Tauri app adds rows when you Track a release; this build can only flip the flag on rows that already exist.".to_string()
             } else {
                 format!("No {} rows in your watchlist.", self.cal_chip.label())
             };
@@ -2154,6 +2246,7 @@ impl AppView {
                         .unwrap_or_else(|| "TBA".to_string())
                 };
                 let tracked_row = w.watched;
+                let w_row = w.clone();
                 let track = div()
                     .id(("cal-track", id as usize))
                     .px(px(10.))
@@ -2172,11 +2265,8 @@ impl AppView {
                     .text_size(px(10.5))
                     .cursor_pointer()
                     .child(if tracked_row { "✓ Tracked" } else { "+ Track" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.discover_note = Some(
-                            "Tracking writes to hub.db and lands with the write milestone (U7) — nothing was written.".to_string(),
-                        );
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_watch(&w_row, cx);
                     }));
                 gcol = gcol.child(
                     div()
@@ -2276,6 +2366,76 @@ impl AppView {
             .into_any_element()
     }
 
+
+    /// Toggle `library_items.favourite` through the U7 write gate (U7c):
+    /// closed gate -> honest note, file untouched; open -> backup + UPDATE,
+    /// then reload from hub.db (no optimistic UI).
+    fn toggle_favourite(&mut self, path: String, title: String, current: bool, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.discover_note = Some(format!("Favourite: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let dbp = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.discover_note = Some(format!("Favourite: nothing written — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let want = !current;
+        let note = match writes::favourite_set(&dbp, writes::WriteGate::Allowed, &path, want, writes::now_unix()) {
+            Ok(r) => {
+                let n = favourite_note(&title, want, &r);
+                if r.changed {
+                    self.load();
+                }
+                n
+            }
+            Err(e) => format!("Favourite: nothing written — {e}"),
+        };
+        self.discover_note = Some(note);
+        cx.notify();
+    }
+
+    /// Calendar Track/untrack through the U7 write gate (U7c): flips
+    /// `releases_watchlist.watched` via `writes::watchlist_toggle`, then
+    /// reloads the real rows from hub.db.
+    fn toggle_watch(&mut self, item: &db::WatchItem, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.discover_note = Some(format!("Track: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let dbp = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.discover_note = Some(format!("Track: nothing written — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let input = writes::WatchItemInput {
+            kind: &item.kind,
+            id: item.id,
+            title: &item.title,
+            poster_path: item.poster_path.as_deref(),
+            release_date: &item.release_date,
+        };
+        let note = match writes::watchlist_toggle(&dbp, writes::WriteGate::Allowed, &input, writes::now_unix()) {
+            Ok(r) => {
+                let n = watchlist_note(&item.title, &r);
+                if r.changed {
+                    self.load();
+                }
+                n
+            }
+            Err(e) => format!("Track: nothing written — {e}"),
+        };
+        self.discover_note = Some(note);
+        cx.notify();
+    }
 
     /// Apply a Settings edit through the U7 write gate: env check -> backup ->
     /// set/unset -> reload from hub.db. Every outcome is an honest note.
@@ -3017,5 +3177,50 @@ mod tests {
         assert!(settings::WRITES_DISABLED_NOTE.contains("GALAHUB_ALLOW_WRITES=1"));
         assert!(settings::GATE_OFF_LINE.contains("read-only"));
         assert!(NAV.iter().any(|n| n.id == "settings"));
+    }
+
+    #[test]
+    fn favourite_note_is_honest_about_every_outcome() {
+        use std::path::PathBuf;
+        let ok = writes::ToggleReceipt {
+            backup: Some(PathBuf::from("hub.db.bak-20261223-100000")),
+            changed: true,
+            found: true,
+        };
+        let n = favourite_note("Dune", true, &ok);
+        assert!(n.contains("added to favourites"), "{n}");
+        assert!(n.contains("hub.db.bak-20261223-100000"), "{n}");
+        let n = favourite_note("Dune", false, &ok);
+        assert!(n.contains("removed from favourites"), "{n}");
+        let same = writes::ToggleReceipt { backup: None, changed: false, found: true };
+        let n = favourite_note("Dune", true, &same);
+        assert!(n.contains("already on") && n.contains("nothing was written"), "{n}");
+        let missing = writes::ToggleReceipt { backup: None, changed: false, found: false };
+        let n = favourite_note("Dune", true, &missing);
+        assert!(n.contains("no matching library_items row"), "{n}");
+    }
+
+    #[test]
+    fn watchlist_note_is_honest_about_every_outcome() {
+        use std::path::PathBuf;
+        let tracked = writes::WatchlistReceipt {
+            backup: Some(PathBuf::from("hub.db.bak-20261223-100001")),
+            changed: true,
+            on_list: true,
+        };
+        let n = watchlist_note("Dune Part Two", &tracked);
+        assert!(n.starts_with("Tracked “Dune Part Two”"), "{n}");
+        assert!(n.contains("hub.db.bak-20261223-100001"), "{n}");
+        let untracked = writes::WatchlistReceipt {
+            backup: Some(PathBuf::from("hub.db.bak-20261223-100002")),
+            changed: true,
+            on_list: false,
+        };
+        let n = watchlist_note("Dune Part Two", &untracked);
+        assert!(n.contains("Untracked") && n.contains("watched = 0"), "{n}");
+        let same_on = writes::WatchlistReceipt { backup: None, changed: false, on_list: true };
+        assert!(watchlist_note("X", &same_on).contains("already tracked"));
+        let same_off = writes::WatchlistReceipt { backup: None, changed: false, on_list: false };
+        assert!(watchlist_note("X", &same_off).contains("was not tracked"));
     }
 }
