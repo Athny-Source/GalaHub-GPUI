@@ -8,6 +8,7 @@
 pub mod adblock;
 pub mod cinejoy;
 pub mod db;
+pub mod movy;
 pub mod paths;
 pub mod posters;
 pub mod subtitles;
