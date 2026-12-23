@@ -6,11 +6,11 @@
 //! that state; until then it never shows).
 //!
 //! The Library page reads the real `%APPDATA%/media-hub/hub.db` read-only
-//! through `galahub-core`: rotating movie showcase banner, filter chips,
-//! 5-column poster wall with badges/progress/selection, and a right Downloads
-//! panel that is honestly empty until the download UI is wired (MP4). Poster
-//! art itself is NOT rendered yet — U8 stores posters on disk; tiles say
-//! "no poster yet" instead of faking an image.
+//! through `galahub-core`: rotating movie showcase banner, filter chips, and a
+//! 5-column poster wall with badges/progress/selection. The Downloads tab (W2-C)
+//! is wired to the real queue via `downloads_service`. Poster art is rendered
+//! from the on-disk poster cache when present; a tile with no art says "no
+//! poster yet" rather than faking an image.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use galahub_core::arbitration;
 use galahub_core::archiveorg;
+use galahub_core::downloads_runner::STATUS_PAUSED;
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
 };
@@ -46,6 +47,10 @@ use gpui_kit::{
 use crate::art;
 use crate::browse::{self, AnimeChip, TvChip};
 use crate::discover::{self, DiscoverChip, Sort};
+use crate::downloads_service::{DownloadsService, ResolvedJob, ServiceConfig};
+use crate::downloads_ui::{
+    counts_line, download_action, finished_ticks, DownloadAction, JobCard, QueueView, Section,
+};
 use crate::releases::{self, CalendarChip};
 use crate::settings;
 use crate::sources_ui::{self, SpeedSample};
@@ -353,6 +358,26 @@ pub struct AppView {
     archive_focus: FocusHandle,
     archive_results: Option<Result<archiveorg::ArchiveSearchResult, String>>,
     archive_loading: bool,
+    // ── W2-C Downloads tab: the real service + its live view-model ──
+    /// The download facade, built lazily on first visit. `Idle` until then.
+    downloads: DownloadsState,
+    /// Last `snapshot()` for the tab (compared for change to avoid repaints).
+    downloads_queue: QueueView,
+    /// Whether the ~500 ms poll loop is running (started once per visit).
+    downloads_tick_started: bool,
+    /// Whether the yt-dlp argv disclosure is open (header button).
+    downloads_args_open: bool,
+}
+
+/// Lazy lifecycle of the app-facing [`DownloadsService`].
+enum DownloadsState {
+    /// Not constructed yet — built on the first visit to the Downloads tab.
+    Idle,
+    /// A real service with the manager thread running.
+    Ready(DownloadsService),
+    /// The honest reason the service could not start (yt-dlp missing, or
+    /// hub.db unreadable). The tab shows this instead of inventing jobs.
+    Unavailable(String),
 }
 
 impl AppView {
@@ -433,6 +458,10 @@ impl AppView {
             archive_focus,
             archive_results: None,
             archive_loading: false,
+            downloads: DownloadsState::Idle,
+            downloads_queue: QueueView::default(),
+            downloads_tick_started: false,
+            downloads_args_open: false,
         };
         view.load();
         view
@@ -751,6 +780,9 @@ impl AppView {
                         this.player_idle.pointer_over_bar();
                         if id == "home" {
                             this.sys = system::system_snapshot();
+                        }
+                        if id == "downloads" {
+                            this.ensure_downloads(cx);
                         }
                         cx.notify();
                     }))
@@ -2753,9 +2785,8 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Right Downloads panel. The core runner (P8) is ported but no job queue
-    /// is wired to this view yet, so this is an honest empty state — no mock
-    /// rows, no invented speeds/percentages.
+    /// Right Downloads panel on the Library page. The live queue now lives on
+    /// the Downloads tab; this panel stays an honest pointer (never mock rows).
     fn render_downloads_panel(&self) -> AnyElement {
         let t = self.theme.clone();
         div()
@@ -2780,7 +2811,7 @@ impl AppView {
                 div()
                     .text_size(px(12.))
                     .text_color(t.text_faint)
-                    .child("No downloads are running. The download queue UI is wired in a later milestone (MP4) — this panel shows nothing rather than inventing jobs."),
+                    .child("The live queue is on the Downloads tab. Start a download from a Discover card's ⇩ button; nothing is invented here."),
             )
             .child(
                 div()
@@ -3161,7 +3192,7 @@ impl AppView {
                         div()
                             .text_size(px(10.))
                             .text_color(t.text_faint)
-                            .child("Pick artwork arrives with the poster store (U8) — gradient shown, no fake image."),
+                            .child("Poster art shows once the cache holds a poster for this title (Settings → poster cache); a gradient stands in until then — no fake image."),
                     )
                     .into_any_element()
             }
@@ -3281,10 +3312,10 @@ impl AppView {
         };
         col = col.child(self.home_section("CONTINUE WATCHING", cont));
 
-        // Downloads row (honest empty until MP4)
+        // Downloads row (honest pointer to the wired Downloads tab)
         let downloads = self.home_empty_card(
             "",
-            "No downloads are running. The queue UI lands with MP4; the core runner (P8) is ported but not wired to this view — no invented jobs here.",
+            "Nothing downloading. Start one from a Discover card's ⇩ button; the Downloads tab shows the live queue — no invented jobs here.",
         );
         col = col.child(self.home_section("DOWNLOADS", downloads));
 
@@ -3366,7 +3397,7 @@ impl AppView {
 
     /// Left SOURCES pane (H2, 240px): the known sources, each with its real
     /// `source_speed` lanes when that table exists — otherwise an honest
-    /// "not connected" (resolvers arrive with the WebView2 host, M4). The
+    /// "not connected" (the resolvers need the wry resolver host, W2-D). The
     /// fastest measured lane gets the gold left edge. Nothing here invents an
     /// "online" status.
     fn render_discover_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3470,7 +3501,7 @@ impl AppView {
                         .border_color(t.border)
                         .text_size(px(10.5))
                         .text_color(t.text_faint)
-                        .child("Resolvers (NEPU, Cinejoy, Movy) arrive with the WebView2 host in M4; speeds come from the real source_speed table when present."),
+                        .child("Resolvers (NEPU, Cinejoy, Movy) need the wry resolver host (W2-D); speeds come from the real source_speed table when present."),
                 );
             }
         }
@@ -3481,8 +3512,8 @@ impl AppView {
     /// One Discover wall tile (H2): 2:3 placeholder, quality pill top-right,
     /// and — only while hovered — the bookmark + download round buttons
     /// top-right and the gold PLAY bar across the bottom of the poster. The
-    /// three actions are honest: each says which milestone wires it instead of
-    /// pretending to play / bookmark / download.
+    /// ⇩ button enqueues a real download when the row carries a direct URL,
+    /// and otherwise says resolution needs the wry resolver host (W2-D).
     fn render_discover_card(
         &self,
         item: &LibraryItem,
@@ -3506,7 +3537,8 @@ impl AppView {
             let bm_title = item.title.clone();
             let bm_fav = item.favourite;
             let bm_glyph = if item.favourite { "★" } else { "☆" };
-            let note_dl = "Downloads are wired in MP4 — the core queue (P8) is ported but not connected to this view yet.".to_string();
+            let dl_path = item.path.clone();
+            let dl_title = item.title.clone();
             let play_path_str = item.path.clone();
             poster = poster
                 .child(
@@ -3555,8 +3587,7 @@ impl AppView {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.bg4).text_color(t.accent))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.discover_note = Some(note_dl.clone());
-                                    cx.notify();
+                                    this.download_item(dl_path.clone(), dl_title.clone(), None, cx);
                                 }))
                                 .child("⇩"),
                         ),
@@ -3647,7 +3678,7 @@ impl AppView {
     /// Discover / Movies page (H2): left SOURCES lane pane, chips starting at
     /// Movie (no "All") + Sort control, full-width 5-col poster wall with
     /// hover actions. No right detail sidebar. The wall filters real
-    /// `library_items` rows only — source search arrives with M4.
+    /// `library_items` rows only — source search needs the wry resolver host (W2-D).
     fn render_discover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let items: Vec<LibraryItem> = match &self.library {
@@ -3767,7 +3798,7 @@ impl AppView {
                 format!("No items match “{search_text}”.")
             } else {
                 format!(
-                    "No {} rows in your library yet. Source search (NEPU / Cinejoy / Movy) is not wired yet (M4) — this page filters your real library rows only.",
+                    "No {} rows in your library yet. Source search (NEPU / Cinejoy / Movy) still needs the wry resolver host (W2-D) — this page filters your real library rows only.",
                     self.discover_chip.label().to_lowercase()
                 )
             };
@@ -3965,7 +3996,7 @@ impl AppView {
                 format!("No items match “{search_text}”.")
             } else if total == 0 {
                 format!(
-                    "No {tab_label} rows in your library yet. Source search (NEPU / Cinejoy / Movy) is not wired yet (M4) — this page filters your real library rows only."
+                    "No {tab_label} rows in your library yet. Source search (NEPU / Cinejoy / Movy) still needs the wry resolver host (W2-D) — this page filters your real library rows only."
                 )
             } else {
                 format!("No {chip_label} rows in your {tab_label} rows.")
@@ -5455,6 +5486,710 @@ impl AppView {
             .into_any_element()
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // W2-C: the Downloads tab — real jobs via downloads_service + downloads_ui.
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Build the download service the first time the tab is shown. Idempotent;
+    /// on the honest `yt-dlp not found` (or unreadable hub.db) error it stores
+    /// the reason and never fakes a job.
+    fn ensure_downloads(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.downloads, DownloadsState::Idle) {
+            return;
+        }
+        let cfg = match paths::default_db_path() {
+            Ok(p) => ServiceConfig::from_db_path(&p),
+            Err(e) => Err(e),
+        };
+        self.downloads = match cfg {
+            Ok(c) => match DownloadsService::spawn(c) {
+                Ok(svc) => DownloadsState::Ready(svc),
+                Err(e) => DownloadsState::Unavailable(e),
+            },
+            Err(e) => DownloadsState::Unavailable(e),
+        };
+        if self.refresh_downloads() {
+            cx.notify();
+        }
+    }
+
+    /// Pull a fresh `snapshot()` from the service; true when it changed.
+    fn refresh_downloads(&mut self) -> bool {
+        if let DownloadsState::Ready(svc) = &self.downloads {
+            let view = svc.snapshot();
+            if view != self.downloads_queue {
+                self.downloads_queue = view;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Start the ~500 ms snapshot poll once. The loop ends itself when the page
+    /// is left or no service is running, and re-arms on the next visit.
+    fn ensure_downloads_tick(&mut self, cx: &mut Context<Self>) {
+        if self.downloads_tick_started {
+            return;
+        }
+        self.downloads_tick_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.downloads_poll_once(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn downloads_poll_once(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.page != "downloads" || !matches!(self.downloads, DownloadsState::Ready(_)) {
+            self.downloads_tick_started = false;
+            return false;
+        }
+        if self.refresh_downloads() {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Pause a running job or resume a paused one, by id.
+    fn dl_pause_toggle(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let DownloadsState::Ready(svc) = &self.downloads {
+            if let Some(job) = svc.queue().job(id) {
+                if job.status == STATUS_PAUSED {
+                    svc.resume(id);
+                } else {
+                    svc.pause(id);
+                }
+            }
+        }
+        self.refresh_downloads();
+        cx.notify();
+    }
+
+    fn dl_cancel(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let DownloadsState::Ready(svc) = &self.downloads {
+            svc.cancel(id);
+        }
+        self.refresh_downloads();
+        cx.notify();
+    }
+
+    fn dl_retry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let DownloadsState::Ready(svc) = &self.downloads {
+            svc.retry(id);
+        }
+        self.refresh_downloads();
+        cx.notify();
+    }
+
+    fn dl_prioritize(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let DownloadsState::Ready(svc) = &self.downloads {
+            svc.prioritize(id);
+        }
+        self.refresh_downloads();
+        cx.notify();
+    }
+
+    fn dl_toggle_pause_all(&mut self, cx: &mut Context<Self>) {
+        if let DownloadsState::Ready(svc) = &self.downloads {
+            let now = !svc.paused_all();
+            svc.set_paused_all(now);
+        }
+        cx.notify();
+    }
+
+    /// The Discover/Library ⇩ action: enqueue a real job for a direct URL, or
+    /// set an honest note when resolution still needs the wry resolver host.
+    fn download_item(
+        &mut self,
+        url: String,
+        title: String,
+        poster_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match download_action(Some(url.as_str())) {
+            DownloadAction::NeedsResolver => {
+                self.discover_note = Some(format!(
+                    "“{title}”: no direct URL — resolution needs the wry resolver host (W2-D); nothing was queued."
+                ));
+            }
+            DownloadAction::Queue => {
+                self.ensure_downloads(cx);
+                let note = match &self.downloads {
+                    DownloadsState::Ready(svc) => {
+                        let mut job = ResolvedJob::url(url);
+                        job.title = Some(title.clone());
+                        job.meta.poster_key = poster_key;
+                        match svc.enqueue_resolved(job) {
+                            Ok(_) => format!("queued · {title}"),
+                            Err(e) => format!("“{title}”: {e}"),
+                        }
+                    }
+                    DownloadsState::Unavailable(e) => format!("“{title}”: {e}"),
+                    DownloadsState::Idle => {
+                        format!("“{title}”: downloads are not available right now.")
+                    }
+                };
+                self.discover_note = Some(note);
+            }
+        }
+        cx.notify();
+    }
+
+    fn dl_chip(&self, label: &str, count: usize, gold: bool) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(theme::RADIUS_PILL))
+            .when(gold, |d| d.bg(t.accent).text_color(t.on_accent))
+            .when(!gold, |d| {
+                d.bg(t.bg3).border_1().border_color(t.border).text_color(t.text_dim)
+            })
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(format!("{label} {count}"))
+            .into_any_element()
+    }
+
+    /// A small pill: gold = source/fastest, amber = slow/failover, else grey.
+    fn dl_pill(&self, label: String, gold: bool, amber: bool) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(theme::RADIUS_PILL))
+            .when(gold || amber, |d| d.bg(t.accent_soft).text_color(t.accent))
+            .when(!gold && !amber, |d| d.bg(t.bg4).text_color(t.text_dim))
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+            .into_any_element()
+    }
+
+    /// A round icon button with a real handler bound by the caller.
+    fn dl_button(&self, id: (&'static str, usize), glyph: &str) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let t = self.theme.clone();
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(26.))
+            .h(px(26.))
+            .rounded(px(13.))
+            .bg(t.bg3)
+            .border_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(t.text)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.bg4).text_color(t.accent))
+            .child(glyph.to_string())
+    }
+
+    fn dl_section_header(&self, label: &'static str) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .pt(px(6.))
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text_faint)
+            .child(label)
+            .into_any_element()
+    }
+
+    /// An honest muted poster slot (poster files are not fetched yet). The
+    /// glyph differs when the job carries a poster key.
+    fn dl_poster(&self, card: &JobCard) -> AnyElement {
+        let t = self.theme.clone();
+        let glyph = if card.poster_key.is_some() { "◧" } else { "▤" };
+        div()
+            .flex_none()
+            .w(px(44.))
+            .h(px(64.))
+            .rounded(px(8.))
+            .bg(t.bg3)
+            .border_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(18.))
+            .text_color(t.text_faint)
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn render_active_card(&self, card: &JobCard, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let id = card.id;
+        let paused = card.paused;
+        let border = if card.failover_note.is_some() { t.accent } else { t.border };
+
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(self.dl_pill(card.source_pill.clone(), false, false));
+        if card.fastest {
+            pills = pills.child(self.dl_pill("⚡ fastest".into(), true, false));
+        }
+        if card.slow_lane {
+            let label = card.slow_lane_label.clone().unwrap_or_else(|| "slow".into());
+            pills = pills.child(self.dl_pill(label, false, true));
+        }
+        if paused {
+            pills = pills.child(self.dl_pill("Paused".into(), false, false));
+        }
+
+        let mut info = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .overflow_hidden()
+                    .child(card.title.clone()),
+            )
+            .child(pills);
+        if let Some(note) = &card.failover_note {
+            info = info.child(div().text_size(px(10.5)).text_color(t.accent).child(note.clone()));
+        }
+        info = info.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(5.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg4)
+                        .child(
+                            div()
+                                .w(relative((card.percent / 100.0) as f32))
+                                .h(px(5.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TAG))
+                        .text_color(t.text_dim)
+                        .child(card.status_line.clone()),
+                ),
+        );
+        if let Some(sp) = &card.season {
+            let mut season = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_size(px(10.5)).text_color(t.text_dim).child(sp.label()))
+                .child(
+                    div()
+                        .w(px(120.))
+                        .h(px(4.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg4)
+                        .child(
+                            div()
+                                .w(relative((sp.inner_percent / 100.0) as f32))
+                                .h(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent),
+                        ),
+                );
+            let ticks = finished_ticks(&sp.finished);
+            if !ticks.is_empty() {
+                season = season.child(div().text_size(px(10.)).text_color(t.ok).child(ticks));
+            }
+            info = info.child(season);
+        }
+
+        let pause_glyph = if paused { "▶" } else { "⏸" };
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(12.))
+            .p(px(12.))
+            .rounded(px(16.))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(border)
+            .child(self.dl_poster(card))
+            .child(info)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        self.dl_button(("dl-pause", id as usize), pause_glyph)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dl_pause_toggle(id, cx)
+                            })),
+                    )
+                    .child(
+                        self.dl_button(("dl-cancel", id as usize), "✕")
+                            .on_click(cx.listener(move |this, _, _, cx| this.dl_cancel(id, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_queued_card(&self, card: &JobCard, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let id = card.id;
+        let mut info = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .overflow_hidden()
+                    .child(card.title.clone()),
+            )
+            .child(self.dl_pill(card.source_pill.clone(), false, false));
+        if let Some(note) = &card.queued_note {
+            info = info.child(div().text_size(px(10.5)).text_color(t.text_faint).child(note.clone()));
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .p(px(12.))
+            .rounded(px(16.))
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.border)
+            .child(self.dl_poster(card))
+            .child(info)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        self.dl_button(("dl-prio", id as usize), "↑").on_click(
+                            cx.listener(move |this, _, _, cx| this.dl_prioritize(id, cx)),
+                        ),
+                    )
+                    .child(
+                        self.dl_button(("dl-qcancel", id as usize), "✕").on_click(
+                            cx.listener(move |this, _, _, cx| this.dl_cancel(id, cx)),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_completed_row(&self, card: &JobCard) -> AnyElement {
+        let t = self.theme.clone();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(div().text_color(t.ok).child("✓"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_color(t.text)
+                    .overflow_hidden()
+                    .child(card.title.clone()),
+            )
+            .child(self.dl_pill(card.source_pill.clone(), false, false));
+        if let Some(d) = &card.duration_label {
+            row = row.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(d.clone()));
+        }
+        row.into_any_element()
+    }
+
+    fn render_failed_row(&self, card: &JobCard, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let id = card.id;
+        let err = card.error.clone().unwrap_or_else(|| card.status_line.clone());
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(div().text_color(t.danger).child("✕"))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(220.))
+                    .text_color(t.text)
+                    .overflow_hidden()
+                    .child(card.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .overflow_hidden()
+                    .child(err),
+            )
+            .child(
+                self.dl_button(("dl-retry", id as usize), "↻")
+                    .on_click(cx.listener(move |this, _, _, cx| this.dl_retry(id, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The Downloads tab (concept `prompt-i4-downloads`): real header chips, the
+    /// Auto pill, and the four sections built from the live queue. A service-less
+    /// state shows the honest reason, never fake rows.
+    fn render_downloads(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_downloads(cx);
+        self.ensure_downloads_tick(cx);
+        let t = self.theme.clone();
+
+        if let DownloadsState::Unavailable(e) = &self.downloads {
+            let e = e.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .gap(px(12.))
+                .child(self.page_heading(
+                    "Downloads",
+                    Some("The download queue is not available on this machine".into()),
+                ))
+                .child(self.src_empty(&format!(
+                    "{e} — place yt-dlp.exe under tools/ in the repo root (the same path the Tauri app uses). Nothing is queued or invented until it is present."
+                )))
+                .into_any_element();
+        }
+
+        let (frags, jobs) = match &self.downloads {
+            DownloadsState::Ready(svc) => (svc.configured_fragments(), svc.concurrency()),
+            _ => (0, 0),
+        };
+        let paused_all =
+            matches!(&self.downloads, DownloadsState::Ready(svc) if svc.paused_all());
+        let args_line = if self.downloads_args_open {
+            match &self.downloads {
+                DownloadsState::Ready(svc) => {
+                    let dir = svc.downloads_dir().display().to_string();
+                    svc.preview_args(None)
+                        .map(|a| {
+                            format!(
+                                "yt-dlp: {} · output: {dir} · args: {}",
+                                svc.ytdlp().display(),
+                                a.join(" ")
+                            )
+                        })
+                        .unwrap_or_else(|e| {
+                            format!("yt-dlp: {} · args unavailable: {e}", svc.ytdlp().display())
+                        })
+                }
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+
+        let counts = self.downloads_queue.counts;
+        let sub = format!(
+            "{} · {} frags · {} concurrent jobs",
+            counts_line(&counts),
+            frags,
+            jobs
+        );
+
+        let chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(self.dl_chip("Active", counts.active, counts.active > 0))
+            .child(self.dl_chip("Queued", counts.queued, false))
+            .child(self.dl_chip("Completed", counts.completed, false))
+            .child(self.dl_chip("Failed", counts.failed, false))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.accent)
+                    .child("⚡ Auto · fastest source"),
+            )
+            .child(
+                div()
+                    .id(("dl-pause-all", 0usize))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if paused_all { t.accent } else { t.text_dim })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                    .on_click(cx.listener(|this, _, _, cx| this.dl_toggle_pause_all(cx)))
+                    .child(if paused_all { "▶ resume all" } else { "⏸ pause all" }),
+            )
+            .child(
+                div()
+                    .id(("dl-args", 0usize))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.downloads_args_open = !this.downloads_args_open;
+                        cx.notify();
+                    }))
+                    .child("yt-dlp args"),
+            );
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(self.page_heading("Downloads", Some(sub)))
+            .child(chips);
+        if !args_line.is_empty() {
+            col = col.child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(10.5))
+                    .text_color(t.text_faint)
+                    .child(args_line),
+            );
+        }
+
+        let q = self.downloads_queue.clone();
+        let mut body = div()
+            .id("dl-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        if let Some(note) = &self.discover_note {
+            body = body.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        if q.is_empty() {
+            body = body.child(self.src_empty(
+                "No downloads yet — downloads you start appear here.",
+            ));
+        } else {
+            for (section, cards) in q.sections() {
+                if cards.is_empty() {
+                    continue;
+                }
+                let header = match section {
+                    Section::Active => "ACTIVE",
+                    Section::Queued => "QUEUED",
+                    Section::Completed => "COMPLETED",
+                    Section::Failed => "FAILED",
+                };
+                body = body.child(self.dl_section_header(header));
+                for card in cards {
+                    body = body.child(match section {
+                        Section::Active => self.render_active_card(card, cx),
+                        Section::Queued => self.render_queued_card(card, cx),
+                        Section::Completed => self.render_completed_row(card),
+                        Section::Failed => self.render_failed_row(card, cx),
+                    });
+                }
+            }
+            body = body.child(
+                div()
+                    .pt(px(6.))
+                    .text_size(px(10.5))
+                    .text_color(t.text_faint)
+                    .child("Source order is measured, not fixed — NEPU is the last fallback."),
+            );
+        }
+        col = col.child(body);
+        col.into_any_element()
+    }
+
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let page = self.page;
@@ -5474,13 +6209,13 @@ impl AppView {
             self.render_settings(cx)
         } else if page == "sources" {
             self.render_sources(window, cx)
+        } else if page == "downloads" {
+            self.render_downloads(cx)
         } else if let Some(sp) = sources_ui::SourcePage::from_page(page) {
             self.render_source_page(sp, window, cx)
         } else {
-            let (title, note) = match page {
-                "downloads" => ("Downloads", "The download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view."),
-                _ => ("GalaHub", "Not ported yet."),
-            };
+            let title = "GalaHub";
+            let note = "Not ported yet.";
             div()
                 .flex()
                 .flex_col()
@@ -5507,6 +6242,15 @@ impl AppView {
             .child(self.render_top_strip(window, cx))
             .child(div().flex().flex_col().flex_1().min_h(px(0.)).p(px(22.)).child(content))
             .into_any_element()
+    }
+}
+
+impl Drop for AppView {
+    /// Stop the download manager thread cleanly on app exit.
+    fn drop(&mut self) {
+        if let DownloadsState::Ready(svc) = &mut self.downloads {
+            svc.shutdown();
+        }
     }
 }
 

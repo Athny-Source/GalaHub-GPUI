@@ -275,7 +275,10 @@ pub fn slow_lane_estimate(size_bytes: Option<u64>, mib_s: Option<f64>) -> Option
 /// Arbitration-derived metadata attached to a job id. The core `DownloadJob`
 /// does not carry any of this; the caller fills what it knows and leaves the
 /// rest at [`JobMeta::default`].
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// Note: not `PartialEq` — the raw [`SeasonPlan`] it may carry is not
+/// comparable, and nothing needs to compare two metas.
+#[derive(Debug, Clone, Default)]
 pub struct JobMeta {
     /// The candidate arbitration chose for this job (source + lane + quality).
     pub chosen: Option<Candidate>,
@@ -284,8 +287,16 @@ pub struct JobMeta {
     pub ranked: Vec<Candidate>,
     /// A precomputed failover note (`failover_note(...)`), when the job switched.
     pub failover_note: Option<String>,
+    /// The raw mid-flight switch (source switched away from + reason).
+    /// [`JobCard::build`] turns this into a [`failover_note`]; a precomputed
+    /// `failover_note` wins when both are set.
+    pub switch: Option<(SourceKind, SwitchReason)>,
     /// Season plan progress for a season job.
     pub season: Option<SeasonProgress>,
+    /// The raw season plan. [`JobCard::build`] turns this into a
+    /// [`SeasonProgress`] using the live job's percent; a precomputed `season`
+    /// wins when both are set.
+    pub season_plan: Option<SeasonPlan>,
     /// Estimated total bytes (drives the slow-lane ETA). `None` when unknown.
     pub size_bytes: Option<u64>,
     /// The chosen lane's measured/estimated speed in MiB/s (slow-lane ETA).
@@ -346,10 +357,23 @@ impl JobCard {
         let eta_label = format_eta_human(&job.eta);
 
         let slow = slow_lane_estimate(meta.size_bytes, meta.lane_mib_s);
-        let season = meta.season.clone().map(|mut s| {
-            // The inner bar tracks the live job's current-episode progress.
-            s.inner_percent = clamp_percent(job.progress_percent);
-            s
+        // Prefer a precomputed season; otherwise derive one from a raw plan.
+        let season = match (&meta.season, &meta.season_plan) {
+            (Some(s), _) => {
+                let mut s = s.clone();
+                // The inner bar tracks the live job's current-episode progress.
+                s.inner_percent = clamp_percent(job.progress_percent);
+                Some(s)
+            }
+            (None, Some(plan)) => Some(season_progress(plan, job.progress_percent)),
+            (None, None) => None,
+        };
+        // Prefer a precomputed failover note; otherwise derive it from the raw
+        // mid-flight switch (source switched away from + reason).
+        let failover = meta.failover_note.clone().or_else(|| {
+            meta.switch
+                .as_ref()
+                .map(|(from, reason)| failover_note(from, *reason))
         });
         let status_line = status_line(
             state,
@@ -367,7 +391,7 @@ impl JobCard {
             poster_key: meta.poster_key.clone(),
             source_pill: source_pill(state, meta),
             fastest: is_fastest(meta),
-            failover_note: meta.failover_note.clone(),
+            failover_note: failover,
             state,
             percent,
             speed_mib_s,
@@ -535,6 +559,47 @@ pub fn build_queue(
         jobs.iter()
             .map(|j| JobCard::build(j, &meta_for(j)))
             .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Download action (the shell's Discover/Library ⇩ button)
+// ---------------------------------------------------------------------------
+
+/// What the shell should do with a library row when the user clicks Download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadAction {
+    /// A direct http(s) URL — enqueue a real job through the queue.
+    Queue,
+    /// No direct URL (a bare id / local path) — needs the wry resolver host
+    /// (W2-D) to turn it into a URL, so nothing can be queued yet.
+    NeedsResolver,
+}
+
+/// Decide the download action for a media target. Only a direct http(s) URL is
+/// queued; anything else honestly reports that resolution is still pending.
+pub fn download_action(url: Option<&str>) -> DownloadAction {
+    match url {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => DownloadAction::Queue,
+        _ => DownloadAction::NeedsResolver,
+    }
+}
+
+/// The finished-episode tick list (`"✓1 ✓2 ✓3"`); empty when none are done.
+pub fn finished_ticks(finished: &[u32]) -> String {
+    finished
+        .iter()
+        .map(|e| format!("✓{e}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The page subtitle counts line:
+/// `"2 active · 1 queued · 14 completed · 0 failed"`.
+pub fn counts_line(c: &HeaderCounts) -> String {
+    format!(
+        "{} active · {} queued · {} completed · {} failed",
+        c.active, c.queued, c.completed, c.failed
     )
 }
 
@@ -1013,5 +1078,62 @@ mod tests {
             },
         );
         assert_eq!(card.poster_key.as_deref(), Some("tmdb-157336"));
+    }
+
+    // ---- download action / helpers ------------------------------------
+
+    #[test]
+    fn download_action_queues_only_direct_urls() {
+        assert_eq!(download_action(Some("https://cdn/x.m3u8")), DownloadAction::Queue);
+        assert_eq!(download_action(Some("http://cdn/x.mp4")), DownloadAction::Queue);
+        assert_eq!(download_action(Some("tt0111161")), DownloadAction::NeedsResolver);
+        assert_eq!(download_action(Some("")), DownloadAction::NeedsResolver);
+        assert_eq!(download_action(None), DownloadAction::NeedsResolver);
+    }
+
+    #[test]
+    fn counts_line_lists_all_four_buckets() {
+        let c = HeaderCounts { active: 2, queued: 1, completed: 14, failed: 0 };
+        assert_eq!(counts_line(&c), "2 active · 1 queued · 14 completed · 0 failed");
+    }
+
+    #[test]
+    fn finished_ticks_renders_tick_list() {
+        assert_eq!(finished_ticks(&[]), "");
+        assert_eq!(finished_ticks(&[1, 2, 3]), "✓1 ✓2 ✓3");
+    }
+
+    #[test]
+    fn build_derives_failover_note_from_raw_switch() {
+        let meta = JobMeta {
+            switch: Some((SourceKind::Cinejoy, SwitchReason::RateLimited)),
+            ..Default::default()
+        };
+        let card = JobCard::build(&job(1, STATUS_DOWNLOADING), &meta);
+        assert_eq!(card.failover_note.as_deref(), Some("switched from Cinejoy · 429"));
+    }
+
+    #[test]
+    fn precomputed_failover_note_wins_over_raw_switch() {
+        let meta = JobMeta {
+            failover_note: Some("switched from Movy · stalled".into()),
+            switch: Some((SourceKind::Cinejoy, SwitchReason::RateLimited)),
+            ..Default::default()
+        };
+        let card = JobCard::build(&job(1, STATUS_DOWNLOADING), &meta);
+        assert_eq!(card.failover_note.as_deref(), Some("switched from Movy · stalled"));
+    }
+
+    #[test]
+    fn build_derives_season_from_raw_plan() {
+        let mut plan = SeasonPlan::new(vec![Episode::new(1, 1), Episode::new(1, 2)]);
+        plan.start_next().unwrap();
+        let meta = JobMeta { season_plan: Some(plan), ..Default::default() };
+        let mut j = job(1, STATUS_DOWNLOADING);
+        j.progress_percent = 40.0;
+        let card = JobCard::build(&j, &meta);
+        let sp = card.season.expect("season derived from the raw plan");
+        assert_eq!(sp.total, 2);
+        assert_eq!(sp.inner_percent, 40.0);
     }
 }

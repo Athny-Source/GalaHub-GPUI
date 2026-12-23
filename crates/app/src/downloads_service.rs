@@ -164,7 +164,9 @@ impl DownloadsService {
 
     /// Construct the service **without** a manager thread (headless/test
     /// wiring). Enqueuing still works and shows up in [`Self::snapshot`], but
-    /// nothing runs until the caller wires a manager.
+    /// nothing runs until the caller wires a manager. The app itself always
+    /// uses [`Self::spawn`]; this is kept for tests and headless callers.
+    #[allow(dead_code)]
     pub fn inert(config: ServiceConfig) -> DownloadsService {
         DownloadsService {
             queue: Arc::new(DownloadQueue::new()),
