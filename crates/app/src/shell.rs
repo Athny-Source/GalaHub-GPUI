@@ -17,16 +17,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use galahub_core::arbitration;
+use galahub_core::archiveorg;
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
 };
+use galahub_core::iptv;
+use galahub_core::movy;
 use galahub_core::mpv_ipc::MediaPrefs;
 use galahub_core::mpv_window::{self, MpvWindow};
+use galahub_core::nepu;
 use galahub_core::paths;
 use galahub_core::player::{PlayerSession, PlayState};
+use galahub_core::plutotv;
 use galahub_core::posters;
 use galahub_core::poster_store;
+use galahub_core::stremio;
 use galahub_core::system::{self, SystemSnapshot};
+use galahub_core::twitch;
 use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -40,6 +48,7 @@ use crate::browse::{self, AnimeChip, TvChip};
 use crate::discover::{self, DiscoverChip, Sort};
 use crate::releases::{self, CalendarChip};
 use crate::settings;
+use crate::sources_ui::{self, SpeedSample};
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::player_bar;
@@ -58,6 +67,59 @@ fn now_nanos() -> u128 {
 
 fn now_seed() -> u64 {
     library::seed_from_nanos(now_nanos())
+}
+
+/// Edit a single-line text buffer from a key event — the same rules as the
+/// top-strip search field (append, Backspace, Escape clears, Space, cap 96).
+/// Returns whether the buffer changed. Shared by the Stremio/Archive source
+/// page inputs.
+fn edit_line(buf: &mut String, ev: &KeyDownEvent) -> bool {
+    let ks = &ev.keystroke;
+    match ks.key.as_str() {
+        "backspace" => return buf.pop().is_some(),
+        "escape" => {
+            if !buf.is_empty() {
+                buf.clear();
+                return true;
+            }
+            return false;
+        }
+        "enter" | "tab" | "up" | "down" | "left" | "right" | "home" | "end" | "delete" => {
+            return false;
+        }
+        "space" => {
+            if !ks.modifiers.control && !ks.modifiers.alt && buf.chars().count() < 96 {
+                buf.push(' ');
+                return true;
+            }
+            return false;
+        }
+        _ => {}
+    }
+    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+        let typed = ks.key_char.as_deref().or_else(|| {
+            if ks.key.chars().count() == 1 {
+                Some(ks.key.as_str())
+            } else {
+                None
+            }
+        });
+        if let Some(s) = typed {
+            if buf.chars().count() < 96 && !s.chars().any(|c| c.is_control()) {
+                buf.push_str(s);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Which source-page text field a [`AppView::source_field`] element edits.
+#[derive(Clone, Copy)]
+enum SourceField {
+    StremioTmdb,
+    ArchiveQuery,
+    TwitchChannel,
 }
 
 /// Honest note for a gated favourite toggle (U7c). `want` is the state the
@@ -249,11 +311,56 @@ pub struct AppView {
     /// visual check of the embedding). `None` in normal runs.
     video_probe_secs: Option<u64>,
     video_probe_reported: bool,
+    // ── W2 Sources: measured lane speeds + read-only hub.db source data ──
+    /// Real `source_speed` rows flattened for the card speed lines (from
+    /// `arbitration::load_all`, or `db::source_speeds` when that read is
+    /// unavailable). Empty = nothing measured (honest "no measurement yet").
+    speed_samples: Vec<SpeedSample>,
+    /// Stremio configured addon URLs + enabled count (pure hub.db read; the
+    /// manifest fetch behind `addons_get` is never run at render).
+    stremio_configured: Vec<String>,
+    stremio_enabled: usize,
+    /// The configured addon base URLs the owner switched OFF (`stremio::disabled_urls`).
+    stremio_disabled: Vec<String>,
+    /// Read-only `iptv_sources` rows (`Err` = tables absent / hub.db unreadable).
+    iptv_sources: Result<Vec<iptv::IptvSource>, String>,
+    /// Read-only `twitch_favorites` rows.
+    twitch_favs: Result<Vec<twitch::TwitchFavorite>, String>,
+    /// Honest note from a source-page action (write gate, missing host, …).
+    source_note: Option<String>,
+    /// Stremio page: TMDB input + focus + click-only resolve result.
+    stremio_tmdb: String,
+    stremio_focus: FocusHandle,
+    stremio_streams: Option<Result<Vec<stremio::StremioStream>, String>>,
+    stremio_loading: bool,
+    /// IPTV page: selected source id + its groups/channels (read on click).
+    iptv_sel: Option<i64>,
+    iptv_groups: Vec<iptv::IptvGroup>,
+    iptv_channels: Vec<iptv::IptvChannel>,
+    /// IPTV favourites across every source (read-only, from `load`).
+    iptv_fav_groups: Vec<iptv::IptvFavGroup>,
+    iptv_fav_channels: Vec<iptv::IptvChannel>,
+    /// Twitch page: `twitch_top_streams` result (click-only).
+    twitch_top: Option<twitch::TwitchTopStreams>,
+    /// Twitch page: add-a-favourite input + focus.
+    twitch_add: String,
+    twitch_add_focus: FocusHandle,
+    /// Pluto page: click-only channel load.
+    pluto_channels: Option<Result<Vec<plutotv::PlutoChannel>, String>>,
+    pluto_loading: bool,
+    /// Archive.org page: query input + focus + click-only results.
+    archive_query: String,
+    archive_focus: FocusHandle,
+    archive_results: Option<Result<archiveorg::ArchiveSearchResult, String>>,
+    archive_loading: bool,
 }
 
 impl AppView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let search_focus = cx.focus_handle();
+        let stremio_focus = cx.focus_handle();
+        let archive_focus = cx.focus_handle();
+        let twitch_add_focus = cx.focus_handle();
         let mut view = Self {
             theme: Theme::navy(),
             page: "home",
@@ -301,6 +408,31 @@ impl AppView {
             video_placed: None,
             video_probe_secs: None,
             video_probe_reported: false,
+            speed_samples: Vec::new(),
+            stremio_configured: Vec::new(),
+            stremio_enabled: 0,
+            stremio_disabled: Vec::new(),
+            iptv_sources: Ok(Vec::new()),
+            twitch_favs: Ok(Vec::new()),
+            source_note: None,
+            stremio_tmdb: String::new(),
+            stremio_focus,
+            stremio_streams: None,
+            stremio_loading: false,
+            iptv_sel: None,
+            iptv_groups: Vec::new(),
+            iptv_channels: Vec::new(),
+            iptv_fav_groups: Vec::new(),
+            iptv_fav_channels: Vec::new(),
+            twitch_top: None,
+            twitch_add: String::new(),
+            twitch_add_focus,
+            pluto_channels: None,
+            pluto_loading: false,
+            archive_query: String::new(),
+            archive_focus,
+            archive_results: None,
+            archive_loading: false,
         };
         view.load();
         view
@@ -450,9 +582,43 @@ impl AppView {
                 self.settings_map = db::settings_all(&conn).map_err(|e| e.to_string());
                 // Missing cache tables = empty maps -> honest placeholder tiles.
                 self.art_keys = db::art_keys_by_path(&conn).unwrap_or_default();
+                // W2: source-derived read-only data for the Sources page.
+                self.stremio_configured = stremio::configured_urls(&conn);
+                self.stremio_enabled = stremio::enabled_urls(&conn).len();
+                self.stremio_disabled = stremio::disabled_urls(&conn);
+                self.iptv_sources = iptv::iptv_sources(&conn).map_err(|e| e.to_string());
+                self.iptv_fav_groups = iptv::iptv_fav_groups(&conn).unwrap_or_default();
+                self.iptv_fav_channels = iptv::iptv_fav_channels(&conn, None, None, Some(200), Some(0))
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+                self.twitch_favs = twitch::twitch_list_favorites(&conn).map_err(|e| e.to_string());
+                // Prefer the arbitration reader; fall back to the read-only-safe
+                // `db::source_speeds` when the `source_speed` table is absent
+                // (load_all's `ensure_schema` cannot create it on a read-only db).
+                self.speed_samples = match arbitration::load_all(&conn) {
+                    Ok(rows) => SpeedSample::from_rows(&rows),
+                    Err(_) => db::source_speeds(&conn)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| SpeedSample {
+                            source: r.source,
+                            lane: r.lane,
+                            ewma_mib_s: r.ewma_mib_s,
+                            samples: r.samples,
+                        })
+                        .collect(),
+                };
             }
             Err(e) => {
                 self.art_keys = db::ArtKeys::default();
+                self.speed_samples.clear();
+                self.stremio_configured.clear();
+                self.stremio_enabled = 0;
+                self.stremio_disabled.clear();
+                self.iptv_sources = Err(e.clone());
+                self.iptv_fav_groups.clear();
+                self.iptv_fav_channels.clear();
+                self.twitch_favs = Err(e.clone());
                 self.library = Err(e.clone());
                 self.progress.clear();
                 self.rec = Err(e.clone());
@@ -603,6 +769,7 @@ impl AppView {
             .iter()
             .find(|n| n.id == self.page)
             .map(|n| n.label)
+            .or_else(|| sources_ui::source_tag(self.page))
             .unwrap_or("");
         let focused = self.search_focus.is_focused(window);
         let empty = self.search.is_empty();
@@ -1014,6 +1181,1294 @@ impl AppView {
                 }
                 Err(e) => self.player_note = Some(format!("volume: {e}")),
             }
+        }
+        cx.notify();
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // W2-A: the Sources card grid + W2-B: the thin source pages.
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Count of Pluto channels from the last click-only load.
+    fn pluto_count(&self) -> usize {
+        match &self.pluto_channels {
+            Some(Ok(v)) => v.len(),
+            _ => 0,
+        }
+    }
+
+    /// The sources-hub page id (cards open from here).
+    fn sources_home() -> &'static str {
+        sources_ui::SOURCES_PAGE
+    }
+
+    /// A small section card (uppercase tag + body).
+    fn src_section(&self, title: &'static str, body: AnyElement) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_faint)
+                    .child(title),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// An honest empty-state card.
+    fn src_empty(&self, msg: &str) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .p(px(12.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(12.))
+            .text_color(t.text_dim)
+            .child(msg.to_string())
+            .into_any_element()
+    }
+
+    /// A small pill badge (`on` = gold).
+    fn src_badge(&self, label: String, on: bool) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .px(px(7.))
+            .py(px(2.))
+            .rounded(px(theme::RADIUS_PILL))
+            .when(on, |d| d.bg(t.accent_soft).text_color(t.accent))
+            .when(!on, |d| d.bg(t.bg4).text_color(t.text_dim))
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+            .into_any_element()
+    }
+
+    /// A primary pill button whose click is handled by `on_click`.
+    fn src_button(
+        &self,
+        id: (&'static str, usize),
+        label: String,
+        cx: &mut Context<Self>,
+        on_click: fn(&mut Self, &mut Context<Self>),
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .id(id)
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.accent)
+            .text_color(t.on_accent)
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent_hover))
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            .child(label)
+            .into_any_element()
+    }
+
+    /// The honest note bar shown atop a source page after an action.
+    fn source_note_bar(&self, note: &str) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(10.))
+            .bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent)
+            .text_size(px(11.5))
+            .text_color(t.text)
+            .child(note.to_string())
+            .into_any_element()
+    }
+
+    /// The Sources hub (W2-A): one card per source in the navy/gold style, each
+    /// with an honest status line, a real `source_speed` line, and an open
+    /// button. No fake "online" dots — absence is "not probed yet".
+    fn render_sources(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let iptv_status = sources_ui::iptv_status(self.iptv_sources.as_ref().ok().map(|v| v.len()));
+        let twitch_status = sources_ui::twitch_status(self.twitch_favs.as_ref().ok().map(|v| v.len()));
+        let stremio_status = sources_ui::stremio_status(self.stremio_configured.len(), self.stremio_enabled);
+        let pluto_status = sources_ui::pluto_status(self.pluto_channels.is_some(), self.pluto_count());
+        let cinejoy_status =
+            sources_ui::cinejoy_status(sources_ui::measured_lanes(&self.speed_samples, "cinejoy").len());
+        let movy_status = sources_ui::movy_status(movy::LANES.len());
+        let nepu_status = sources_ui::nepu_status(nepu::DEFAULT_DOMAIN);
+        let archive_status = sources_ui::archive_status();
+
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(12.)).w(relative(1.));
+        for (i, spec) in sources_ui::CARDS.iter().enumerate() {
+            let spec = *spec;
+            let status = match spec.id {
+                "nepu" => nepu_status.clone(),
+                "cinejoy" => cinejoy_status.clone(),
+                "movy" => movy_status.clone(),
+                "stremio" => stremio_status.clone(),
+                "iptv" => iptv_status.clone(),
+                "twitch" => twitch_status.clone(),
+                "pluto" => pluto_status.clone(),
+                "archive" => archive_status.clone(),
+                _ => String::new(),
+            };
+            let speed = sources_ui::speed_line(&self.speed_samples, spec.id);
+            let page = spec.page;
+            grid = grid.child(
+                div()
+                    .id(("src-card", i))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w(px(300.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(t.bg2, 0.),
+                        linear_color_stop(t.bg3, 1.),
+                    ))
+                    .border_1()
+                    .border_color(t.border)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page = page;
+                        this.source_note = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(18.)).text_color(t.accent).child(spec.glyph))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(spec.name),
+                            ),
+                    )
+                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(status))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_faint)
+                            .child(format!("speed: {speed}")),
+                    )
+                    .child(div().pt(px(4.)).text_size(px(11.)).text_color(t.accent).child("Open →")),
+            );
+        }
+        let sub = "Eight sources — each card shows a real status and the fastest measured \
+                   source_speed lane (or an honest empty state).";
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(12.))
+            .child(self.page_heading("Sources", Some(sub.to_string())))
+            .when_some(self.source_note.clone(), |d, n| d.child(self.source_note_bar(&n)))
+            .child(
+                div()
+                    .id("sources-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(grid),
+            )
+            .into_any_element()
+    }
+
+    /// A source page subtitle line (honest status recap).
+    fn source_sub(&self, sp: sources_ui::SourcePage) -> String {
+        match sp {
+            sources_ui::SourcePage::Stremio => format!(
+                "{} configured · {} enabled · resolve is click-only",
+                self.stremio_configured.len(),
+                self.stremio_enabled
+            ),
+            sources_ui::SourcePage::Iptv => {
+                sources_ui::iptv_status(self.iptv_sources.as_ref().ok().map(|v| v.len()))
+            }
+            sources_ui::SourcePage::Twitch => {
+                sources_ui::twitch_status(self.twitch_favs.as_ref().ok().map(|v| v.len()))
+            }
+            sources_ui::SourcePage::Pluto => {
+                sources_ui::pluto_status(self.pluto_channels.is_some(), self.pluto_count())
+            }
+            sources_ui::SourcePage::Archive => sources_ui::archive_status(),
+            sources_ui::SourcePage::Nepu => sources_ui::nepu_status(nepu::DEFAULT_DOMAIN),
+            sources_ui::SourcePage::Movy => sources_ui::movy_status(movy::LANES.len()),
+            sources_ui::SourcePage::Cinejoy => {
+                sources_ui::cinejoy_status(sources_ui::measured_lanes(&self.speed_samples, "cinejoy").len())
+            }
+        }
+    }
+
+    /// The shared body of every source page: back affordance + heading + note +
+    /// a scrollable body.
+    fn render_source_page(
+        &mut self,
+        sp: sources_ui::SourcePage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let sub = self.source_sub(sp);
+        let back = div()
+            .id("src-back")
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(theme::TEXT_TAG))
+            .text_color(t.text_dim)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = Self::sources_home();
+                this.source_note = None;
+                cx.notify();
+            }))
+            .child(sources_ui::BACK_LABEL);
+
+        let body: AnyElement = match sp {
+            sources_ui::SourcePage::Stremio => self.stremio_body(window, cx),
+            sources_ui::SourcePage::Iptv => self.iptv_body(cx),
+            sources_ui::SourcePage::Twitch => self.twitch_body(window, cx),
+            sources_ui::SourcePage::Pluto => self.pluto_body(cx),
+            sources_ui::SourcePage::Archive => self.archive_body(window, cx),
+            sources_ui::SourcePage::Nepu => self.nepu_body(cx),
+            sources_ui::SourcePage::Movy => self.movy_body(cx),
+            sources_ui::SourcePage::Cinejoy => self.cinejoy_body(cx),
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(back)
+            .child(self.page_heading(sp.name(), Some(sub)));
+        if let Some(note) = self.source_note.clone() {
+            col = col.child(self.source_note_bar(&note));
+        }
+        col.child(
+            div()
+                .id("src-scroll")
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .into_any_element()
+    }
+
+    /// A single-line input bound to one of the source-page buffers.
+    fn source_field(
+        &self,
+        field: SourceField,
+        text: &str,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let focus_handle = match field {
+            SourceField::StremioTmdb => self.stremio_focus.clone(),
+            SourceField::ArchiveQuery => self.archive_focus.clone(),
+            SourceField::TwitchChannel => self.twitch_add_focus.clone(),
+        };
+        let focused = focus_handle.is_focused(window);
+        let empty = text.is_empty();
+        let shown = if empty { placeholder.to_string() } else { text.to_string() };
+        let text_color = if empty { t.text_faint } else { t.text };
+        div()
+            .id(match field {
+                SourceField::StremioTmdb => "src-stremio-input",
+                SourceField::ArchiveQuery => "src-archive-input",
+                SourceField::TwitchChannel => "src-twitch-input",
+            })
+            .track_focus(&focus_handle)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(240.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(text_color)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let f = match field {
+                    SourceField::StremioTmdb => this.stremio_focus.clone(),
+                    SourceField::ArchiveQuery => this.archive_focus.clone(),
+                    SourceField::TwitchChannel => this.twitch_add_focus.clone(),
+                };
+                window.focus(&f, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    match field {
+                        SourceField::StremioTmdb => this.run_stremio(cx),
+                        SourceField::ArchiveQuery => this.run_archive(cx),
+                        SourceField::TwitchChannel => {
+                            let ch = this.twitch_add.clone();
+                            this.twitch_write(true, ch, cx);
+                        }
+                    }
+                    return;
+                }
+                let buf = match field {
+                    SourceField::StremioTmdb => &mut this.stremio_tmdb,
+                    SourceField::ArchiveQuery => &mut this.archive_query,
+                    SourceField::TwitchChannel => &mut this.twitch_add,
+                };
+                if edit_line(buf, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .into_any_element()
+    }
+
+    // ── Stremio page ─────────────────────────────────────────────────────────
+
+    fn stremio_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut rows = div().flex().flex_col().gap(px(6.)).w(relative(1.));
+        if self.stremio_configured.is_empty() {
+            rows = rows.child(self.src_empty(
+                "No Stremio addons are configured in hub.db (settings key `stremio_addons`). \
+                 Nothing to list — this is an honest empty state, not an error.",
+            ));
+        } else {
+            for (i, url) in self.stremio_configured.clone().into_iter().enumerate() {
+                let enabled = !self
+                    .stremio_disabled
+                    .iter()
+                    .any(|d| stremio::normalize_base(d) == stremio::normalize_base(&url));
+                rows = rows.child(
+                    div()
+                        .id(("src-stremio-addon", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .py(px(3.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(px(theme::TEXT_UI))
+                                .text_color(t.text)
+                                .child(url.clone()),
+                        )
+                        .child(self.src_badge(
+                            if enabled { "enabled".into() } else { "disabled".into() },
+                            enabled,
+                        )),
+                );
+            }
+        }
+
+        let resolve_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(self.source_field(SourceField::StremioTmdb, &self.stremio_tmdb, "TMDB id (movies)", window, cx))
+            .child(self.src_button(("src-stremio-run", 0), "Resolve".into(), cx, |this, cx| this.run_stremio(cx)))
+            .when(self.stremio_loading, |d| {
+                d.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("resolving…"))
+            });
+
+        let mut results = div().flex().flex_col().gap(px(6.)).w(relative(1.));
+        match &self.stremio_streams {
+            None => {}
+            Some(Err(e)) => results = results.child(self.src_empty(&format!("Resolve failed — {e}"))),
+            Some(Ok(streams)) if streams.is_empty() => {
+                results = results.child(self.src_empty("No streams returned by any enabled addon."))
+            }
+            Some(Ok(streams)) => {
+                for (i, s) in streams.clone().into_iter().enumerate() {
+                    let title = if !s.title.is_empty() {
+                        s.title.clone()
+                    } else if !s.name.is_empty() {
+                        s.name.clone()
+                    } else {
+                        s.note.clone()
+                    };
+                    let playable = sources_ui::is_direct_url(s.url.as_deref());
+                    let url = s.url.clone();
+                    let mut row = div()
+                        .id(("src-stream", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(10.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(title))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_TAG))
+                                        .text_color(t.text_faint)
+                                        .child(format!("{} · {}", s.addon, s.note)),
+                                ),
+                        );
+                    if playable {
+                        let u = url.clone().unwrap_or_default();
+                        row = row.child(
+                            div()
+                                .id(("src-stream-play", i))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(px(theme::TEXT_TAG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| this.play_path(u.clone(), cx)))
+                                .child("▶ PLAY"),
+                        );
+                    } else {
+                        row = row.child(
+                            div()
+                                .text_size(px(theme::TEXT_TAG))
+                                .text_color(t.text_faint)
+                                .child(if s.info_hash.is_some() {
+                                    "torrent — needs a debrid service (not integrated)"
+                                } else {
+                                    "no direct url"
+                                }),
+                        );
+                    }
+                    results = results.child(row);
+                }
+            }
+        }
+
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+        col = col.child(self.src_section("CONFIGURED ADDONS", rows.into_any_element()));
+        let mut resolve_body = div().flex().flex_col().gap(px(8.));
+        resolve_body = resolve_body.child(resolve_row).child(
+            div()
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_faint)
+                .child(
+                    "Resolve queries every enabled addon's stream resource (network) — click-only. \
+                     Needs a TMDB API key in hub.db; without one the IMDb id cannot be resolved.",
+                ),
+        );
+        if self.stremio_streams.is_some() {
+            resolve_body = resolve_body.child(results);
+        }
+        col = col.child(self.src_section("RESOLVE STREAMS (CLICK-ONLY)", resolve_body.into_any_element()));
+        col.into_any_element()
+    }
+
+    // ── IPTV page ────────────────────────────────────────────────────────────
+
+    fn iptv_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+
+        // Sources list.
+        let sources: Vec<iptv::IptvSource> = match &self.iptv_sources {
+            Ok(v) => v.clone(),
+            Err(_) => Vec::new(),
+        };
+        let mut body = div().flex().flex_col().gap(px(6.)).w(relative(1.));
+        match &self.iptv_sources {
+            Err(e) => {
+                body = body.child(self.src_empty(&format!(
+                    "IPTV tables not readable in hub.db — no list loaded ({e})."
+                )));
+            }
+            Ok(srcs) if srcs.is_empty() => {
+                body = body.child(self.src_empty(
+                    "No IPTV sources loaded. Add a list from the Tauri app; this build holds hub.db \
+                     read-only and cannot write new sources.",
+                ));
+            }
+            Ok(_) => {
+                for (i, s) in sources.iter().enumerate() {
+                    let id = s.id;
+                    let active = self.iptv_sel == Some(id);
+                    body = body.child(
+                        div()
+                            .id(("src-iptv-src", i))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .p(px(10.))
+                            .rounded(px(theme::RADIUS_CARD))
+                            .bg(if active { t.bg4 } else { t.bg2 })
+                            .border_1()
+                            .border_color(if active { t.accent } else { t.border })
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.border_strong))
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_iptv(id, cx)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(s.name.clone()))
+                                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).overflow_hidden().child(s.url.clone())),
+                            )
+                            .child(self.src_badge(format!("{} ch", s.channel_count), active)),
+                    );
+                }
+            }
+        }
+        col = col.child(self.src_section("SOURCES", body.into_any_element()));
+
+        // Selected source: groups + channels.
+        if let Some(sel) = self.iptv_sel {
+            let mut gbody = div().flex().flex_col().gap(px(4.)).w(relative(1.));
+            if self.iptv_groups.is_empty() && self.iptv_channels.is_empty() {
+                gbody = gbody.child(self.src_empty("This source has no groups or channels loaded."));
+            }
+            for (i, g) in self.iptv_groups.iter().enumerate() {
+                gbody = gbody.child(
+                    div()
+                        .id(("src-iptv-grp", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(3.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child(g.name.clone()))
+                        .child(if g.favorited { self.src_badge("★".into(), true) } else { self.src_badge(format!("{}", g.count), false) }),
+                );
+            }
+            let mut chrow = div().flex().flex_col().gap(px(4.)).w(relative(1.)).pt(px(6.)).border_t_1().border_color(t.border);
+            for (i, c) in self.iptv_channels.iter().enumerate() {
+                let url = c.url.clone();
+                let group = c.group_name.clone().unwrap_or_default();
+                chrow = chrow.child(
+                    div()
+                        .id(("src-iptv-ch", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .py(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(c.name.clone()))
+                                .child(div().text_size(px(10.)).text_color(t.text_faint).overflow_hidden().child(group)),
+                        )
+                        .when(c.favorited, |d| d.child(self.src_badge("★".into(), true)))
+                        .child(
+                            div()
+                                .id(("src-iptv-play", i))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(px(theme::TEXT_TAG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| this.play_path(url.clone(), cx)))
+                                .child("▶"),
+                        ),
+                );
+            }
+            let gbody = gbody.child(chrow).child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_faint)
+                    .child("Channels show the first 200 for this source; every Play loads the channel URL directly into mpv."),
+            );
+            col = col.child(self.src_section("GROUPS & CHANNELS", gbody.into_any_element()));
+            let _ = sel;
+        }
+
+        // Favourites (across all sources).
+        let mut favbody = div().flex().flex_col().gap(px(3.)).w(relative(1.));
+        if self.iptv_fav_groups.is_empty() && self.iptv_fav_channels.is_empty() {
+            favbody = favbody.child(self.src_empty("No IPTV favourites yet."));
+        } else {
+            if !self.iptv_fav_groups.is_empty() {
+                favbody = favbody.child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint).child("FAVOURITE GROUPS"));
+            }
+            for g in &self.iptv_fav_groups {
+                favbody = favbody.child(
+                    div().flex().flex_row().items_center().gap(px(8.)).py(px(2.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child(format!("{} · {}", g.source_name, g.name)))
+                        .child(self.src_badge(format!("{}", g.count), false)),
+                );
+            }
+            if !self.iptv_fav_channels.is_empty() {
+                favbody = favbody.child(
+                    div().pt(px(4.)).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint).child("FAVOURITE CHANNELS"),
+                );
+            }
+            for (i, c) in self.iptv_fav_channels.iter().enumerate() {
+                let url = c.url.clone();
+                favbody = favbody.child(
+                    div().id(("src-iptv-fav", i)).flex().flex_row().items_center().gap(px(8.)).py(px(2.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child(c.name.clone()))
+                        .child(
+                            div().id(("src-iptv-fav-play", i)).px(px(10.)).py(px(3.)).rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg3).border_1().border_color(t.border).text_size(px(theme::TEXT_TAG)).text_color(t.text)
+                                .cursor_pointer().hover(|s| s.border_color(t.accent).text_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| this.play_path(url.clone(), cx)))
+                                .child("▶"),
+                        ),
+                );
+            }
+        }
+        col = col.child(self.src_section("FAVOURITES", favbody.into_any_element()));
+
+        // Add-list buttons (honestly disabled — the core writes hub.db ungated).
+        let add = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(self.src_button(("src-iptv-add-url", 0), "+ Add list from URL".into(), cx, |this, cx| {
+                this.iptv_add_note(cx)
+            }))
+            .child(self.src_button(("src-iptv-add-file", 0), "Add from file".into(), cx, |this, cx| {
+                this.iptv_add_note(cx)
+            }));
+        col = col.child(self.src_section(
+            "ADD A LIST",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(add)
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_faint)
+                        .child(sources_ui::IPTV_ADD_DISABLED),
+                )
+                .into_any_element(),
+        ));
+        col.into_any_element()
+    }
+
+    // ── Twitch page ──────────────────────────────────────────────────────────
+
+    fn twitch_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let gate_open = writes::WriteGate::from_env().is_allowed();
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+
+        // Favourites list.
+        let mut body = div().flex().flex_col().gap(px(6.)).w(relative(1.));
+        match &self.twitch_favs {
+            Err(e) => body = body.child(self.src_empty(&format!("Twitch favourites unreadable — {e}"))),
+            Ok(favs) if favs.is_empty() => {
+                body = body.child(self.src_empty("No Twitch favourites yet — add a channel below."))
+            }
+            Ok(favs) => {
+                for (i, f) in favs.clone().into_iter().enumerate() {
+                    let channel = f.channel.clone();
+                    body = body.child(
+                        div()
+                            .id(("src-twitch-fav", i))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .py(px(3.))
+                            .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child(channel.clone()))
+                            .when(gate_open, |d| {
+                                let rem = channel.clone();
+                                d.child(
+                                    div()
+                                        .id(("src-twitch-rm", i))
+                                        .px(px(9.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_PILL))
+                                        .bg(t.bg3)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(px(theme::TEXT_TAG))
+                                        .text_color(t.text_dim)
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(t.danger).text_color(t.danger))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.twitch_write(false, rem.clone(), cx)))
+                                        .child("Remove"),
+                                )
+                            })
+                            .when(!gate_open, |d| {
+                                d.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("read-only"))
+                            }),
+                    );
+                }
+            }
+        }
+        col = col.child(self.src_section("FAVOURITES", body.into_any_element()));
+
+        // Add a channel (gated).
+        let add_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(self.source_field(SourceField::TwitchChannel, &self.twitch_add, "channel or @handle", window, cx))
+            .child(self.src_button(("src-twitch-add", 0), "Add".into(), cx, |this, cx| {
+                let ch = this.twitch_add.clone();
+                this.twitch_write(true, ch, cx);
+            }));
+        let gate_line = if gate_open {
+            "Adding/removing a favourite opens a short-lived read-write hub.db connection and writes \
+             the twitch_favorites table (no pre-write backup — the core twitch API takes a Connection, \
+             not the WriteGate path)."
+        } else {
+            "Adding/removing needs GALAHUB_ALLOW_WRITES=1 and a restart — this build holds hub.db read-only."
+        };
+        col = col.child(self.src_section(
+            "ADD A CHANNEL",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(add_row)
+                .child(div().text_size(px(10.)).text_color(t.text_faint).child(gate_line))
+                .into_any_element(),
+        ));
+
+        // Top streams (click-only).
+        let mut top = div().flex().flex_col().gap(px(6.)).w(relative(1.)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(self.src_button(("src-twitch-top", 0), "Load top streams".into(), cx, |this, cx| {
+                    this.run_twitch_top(cx)
+                }))
+                .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("no network at startup — click-only")),
+        );
+        if let Some(top_res) = &self.twitch_top {
+            top = top
+                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text_dim).child(top_res.message.clone()))
+                .child(if top_res.available {
+                    self.src_badge(format!("{} streams", top_res.items.len()), true)
+                } else {
+                    self.src_badge("not available".into(), false)
+                });
+        }
+        col = col.child(self.src_section("TOP STREAMS (CLICK-ONLY)", top.into_any_element()));
+        col.into_any_element()
+    }
+
+    // ── Pluto page ───────────────────────────────────────────────────────────
+
+    fn pluto_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+        let load = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(self.src_button(("src-pluto-load", 0), "Load channels".into(), cx, |this, cx| {
+                this.load_pluto(cx)
+            }))
+            .when(self.pluto_loading, |d| {
+                d.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("loading…"))
+            })
+            .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("click-only network fetch"));
+        col = col.child(self.src_section("CHANNELS", load.into_any_element()));
+
+        let mut list = div().flex().flex_col().gap(px(4.)).w(relative(1.));
+        match &self.pluto_channels {
+            None => list = list.child(self.src_empty(sources_ui::NOT_PROBED)),
+            Some(Err(e)) => list = list.child(self.src_empty(&format!("Pluto TV load failed — {e}"))),
+            Some(Ok(chans)) if chans.is_empty() => {
+                list = list.child(self.src_empty("Pluto TV returned no channels."))
+            }
+            Some(Ok(chans)) => {
+                for (i, ch) in chans.clone().into_iter().enumerate() {
+                    let url = ch.stream_url.clone();
+                    let current = ch.current.as_ref().map(|c| c.title.clone()).unwrap_or_default();
+                    let mut row = div()
+                        .id(("src-pluto-ch", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .py(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(format!("{}  ·  ch {}", ch.name, ch.number)))
+                                .child(div().text_size(px(10.)).text_color(t.text_faint).overflow_hidden().child(if current.is_empty() { "schedule not available".into() } else { current })),
+                        );
+                    if sources_ui::is_direct_url(url.as_deref()) {
+                        let u = url.clone().unwrap_or_default();
+                        row = row.child(
+                            div()
+                                .id(("src-pluto-play", i))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(px(theme::TEXT_TAG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| this.play_path(u.clone(), cx)))
+                                .child("▶"),
+                        );
+                    } else {
+                        row = row.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("no stream"));
+                    }
+                    list = list.child(row);
+                }
+            }
+        }
+        col = col.child(self.src_section("LOADED CHANNELS", list.into_any_element()));
+        col.into_any_element()
+    }
+
+    // ── Archive.org page ─────────────────────────────────────────────────────
+
+    fn archive_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+        let search = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(self.source_field(SourceField::ArchiveQuery, &self.archive_query, "search archive.org", window, cx))
+            .child(self.src_button(("src-archive-run", 0), "Search".into(), cx, |this, cx| this.run_archive(cx)))
+            .when(self.archive_loading, |d| {
+                d.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("searching…"))
+            });
+        col = col.child(self.src_section(
+            "SEARCH (CLICK-ONLY)",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(search)
+                .child(div().text_size(px(10.)).text_color(t.text_faint).child("Keyless archive.org advanced search — real results, nothing fabricated."))
+                .into_any_element(),
+        ));
+
+        let mut list = div().flex().flex_col().gap(px(4.)).w(relative(1.));
+        match &self.archive_results {
+            None => list = list.child(self.src_empty("No search yet — type a query and submit.")),
+            Some(Err(e)) => list = list.child(self.src_empty(&format!("Archive.org search failed — {e}"))),
+            Some(Ok(res)) if res.items.is_empty() => {
+                list = list.child(self.src_empty("No archive.org results for that query."))
+            }
+            Some(Ok(res)) => {
+                list = list.child(div().text_size(px(10.)).text_color(t.text_faint).child(format!("{} results · {} shown", res.total, res.items.len())));
+                for (i, it) in res.items.iter().enumerate() {
+                    let ident = it.identifier.clone();
+                    let year = it.year.map(|y| y.to_string()).unwrap_or_default();
+                    let meta = if year.is_empty() { it.mediatype.clone() } else { format!("{} · {}", it.mediatype, year) };
+                    list = list.child(
+                        div()
+                            .id(("src-archive-item", i))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .p(px(10.))
+                            .rounded(px(theme::RADIUS_CARD))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(it.title.clone()))
+                                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(meta)),
+                            )
+                            .child(
+                                div()
+                                    .id(("src-archive-resolve", i))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_PILL))
+                                    .bg(t.accent)
+                                    .text_color(t.on_accent)
+                                    .text_size(px(theme::TEXT_TAG))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.resolve_archive(ident.clone(), cx)))
+                                    .child("▶ Resolve & play"),
+                            ),
+                    );
+                }
+            }
+        }
+        col = col.child(self.src_section("RESULTS", list.into_any_element()));
+        col.into_any_element()
+    }
+
+    // ── NEPU / Movy / Cinejoy pages ──────────────────────────────────────────
+
+    fn nepu_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let _ = cx;
+        let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Default: "))
+                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text_dim).child(nepu::DEFAULT_DOMAIN)),
+        );
+        rows = rows.child(div().pt(px(4.)).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint).child("KNOWN DOMAINS"));
+        for d in nepu::KNOWN_DOMAINS {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(2.))
+                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text_dim).child((*d).to_string()))
+                    .child(self.src_badge(sources_ui::NOT_PROBED.into(), false)),
+            );
+        }
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+        col = col.child(self.src_section("DOMAINS", rows.into_any_element()));
+        col = col.child(self.src_section(
+            "BROWSE & RESOLVE",
+            self.src_empty(
+                "NEPU sits behind a Cloudflare managed challenge — browse/search/resolve need the wry \
+                 resolver host (W2-D). Not wired in this build; no fake results are shown.",
+            ),
+        ));
+        col.into_any_element()
+    }
+
+    fn movy_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let _ = cx;
+        let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
+        for (i, lane) in movy::LANES.iter().enumerate() {
+            let speed = sources_ui::speed_line(&self.speed_samples, "movy");
+            let _ = i;
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(2.))
+                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child((*lane).to_string()))
+                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(speed)),
+            );
+        }
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+        col = col.child(self.src_section("LANES (19)", rows.into_any_element()));
+        col = col.child(self.src_section(
+            "RESOLVE",
+            self.src_empty(
+                "Movy resolves through api.wecollege.net which is Cloudflare-gated — it needs the wry \
+                 resolver host (W2-D). Lane speeds above come from the real source_speed table.",
+            ),
+        ));
+        col.into_any_element()
+    }
+
+    fn cinejoy_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let _ = cx;
+        let lanes = sources_ui::measured_lanes(&self.speed_samples, "cinejoy");
+        let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
+        if lanes.is_empty() {
+            rows = rows.child(self.src_empty(
+                "No Cinejoy lanes measured yet — the lane list is fetched from api.wing.st on demand \
+                 (network, click-only in the reference). Nothing to show.",
+            ));
+        } else {
+            for lane in &lanes {
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .py(px(2.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).flex_1().min_w(px(0.)).child(lane.clone()))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sources_ui::speed_line(&self.speed_samples, "cinejoy"))),
+                );
+            }
+        }
+        let mut col = div().flex().flex_col().gap(px(12.)).w(relative(1.));
+        col = col.child(self.src_section("MEASURED LANES", rows.into_any_element()));
+        col = col.child(self.src_section(
+            "RESOLVE",
+            self.src_empty(
+                "Cinejoy resolves through a sealed gateway (enc-dec.app oracle) — that flow is not wired \
+                 to a button in this build. Only real source_speed rows are shown.",
+            ),
+        ));
+        col.into_any_element()
+    }
+
+    // ── click-only actions (network only fires here) ─────────────────────────
+
+    /// Stremio resolve (click-only): `stremio::streams` over a fresh read-only
+    /// hub.db connection, on a background thread.
+    fn run_stremio(&mut self, cx: &mut Context<Self>) {
+        let tmdb = self.stremio_tmdb.trim().to_string();
+        if tmdb.is_empty() {
+            self.source_note = Some("Stremio: enter a TMDB id first.".into());
+            cx.notify();
+            return;
+        }
+        if self.stremio_loading {
+            return;
+        }
+        self.stremio_loading = true;
+        self.source_note = None;
+        cx.notify();
+        let dbp = paths::default_db_path();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                match dbp {
+                    Err(e) => Err(e),
+                    Ok(p) => match db::open_read_only(&p) {
+                        Err(e) => Err(e.to_string()),
+                        Ok(conn) => stremio::streams(&conn, &tmdb, "movie", None, None),
+                    },
+                }
+            });
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.stremio_loading = false;
+                view.stremio_streams = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Read a selected IPTV source's groups + first channel page (read-only).
+    fn select_iptv(&mut self, source_id: i64, cx: &mut Context<Self>) {
+        self.iptv_sel = Some(source_id);
+        match paths::default_db_path().and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string())) {
+            Ok(conn) => {
+                self.iptv_groups = iptv::iptv_groups(&conn, Some(source_id)).unwrap_or_default();
+                self.iptv_channels = iptv::iptv_list_channels(&conn, Some(source_id), None, None, Some(200), Some(0))
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+            }
+            Err(e) => {
+                self.source_note = Some(format!("IPTV: nothing read — {e}"));
+                self.iptv_groups.clear();
+                self.iptv_channels.clear();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Twitch favourite add/remove through the U7 write gate.
+    fn twitch_write(&mut self, add: bool, channel: String, cx: &mut Context<Self>) {
+        let channel = channel.trim().to_string();
+        if channel.is_empty() {
+            self.source_note = Some("Twitch: enter a channel first.".into());
+            cx.notify();
+            return;
+        }
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.source_note = Some(format!("Twitch favourites: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        match twitch::open_db() {
+            Ok(conn) => {
+                let res = if add {
+                    twitch::twitch_add_favorite(&conn, &channel).map(|_| "added")
+                } else {
+                    twitch::twitch_remove_favorite(&conn, &channel).map(|_| "removed")
+                };
+                match res {
+                    Ok(what) => {
+                        self.source_note = Some(format!("Twitch favourite {what}: “{channel}”. hub.db updated."));
+                        if add {
+                            self.twitch_add.clear();
+                        }
+                        self.load();
+                    }
+                    Err(e) => self.source_note = Some(format!("Twitch favourite: nothing written — {e}")),
+                }
+            }
+            Err(e) => self.source_note = Some(format!("Twitch favourite: nothing written — {e}")),
+        }
+        cx.notify();
+    }
+
+    /// `twitch_top_streams` (honest not-available — no Helix credentials).
+    fn run_twitch_top(&mut self, cx: &mut Context<Self>) {
+        self.twitch_top = Some(twitch::twitch_top_streams());
+        cx.notify();
+    }
+
+    /// IPTV add is disabled (the core writes hub.db ungated) — honest note.
+    fn iptv_add_note(&mut self, cx: &mut Context<Self>) {
+        self.source_note = Some(sources_ui::IPTV_ADD_DISABLED.into());
+        cx.notify();
+    }
+
+    /// Pluto TV channel load (click-only network, background thread).
+    fn load_pluto(&mut self, cx: &mut Context<Self>) {
+        if self.pluto_loading {
+            return;
+        }
+        self.pluto_loading = true;
+        self.source_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move { plutotv::pluto_channels() });
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.pluto_loading = false;
+                view.pluto_channels = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Archive.org search (click-only network, background thread).
+    fn run_archive(&mut self, cx: &mut Context<Self>) {
+        let q = self.archive_query.trim().to_string();
+        if q.is_empty() {
+            self.source_note = Some("Archive.org: type a search first.".into());
+            cx.notify();
+            return;
+        }
+        if self.archive_loading {
+            return;
+        }
+        self.archive_loading = true;
+        self.source_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move { archiveorg::archiveorg_search(&q, None) });
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.archive_loading = false;
+                view.archive_results = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Resolve one archive.org identifier to a direct file URL, then play it
+    /// (click-only network, background thread).
+    fn resolve_archive(&mut self, identifier: String, cx: &mut Context<Self>) {
+        self.source_note = Some(format!("Resolving archive.org/{identifier}…"));
+        cx.notify();
+        let ident = identifier.clone();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move { archiveorg::archiveorg_resolve(&ident) });
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| view.finish_archive_play(result, cx));
+        })
+        .detach();
+    }
+
+    /// Apply a finished archive.org resolve: play the direct URL, or an honest
+    /// "no playable file" note.
+    fn finish_archive_play(&mut self, result: Result<archiveorg::ArchiveResolve, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(r) => match r.play_url {
+                Some(url) => {
+                    let name = r.filename.unwrap_or_default();
+                    self.source_note = Some(format!("Playing “{}” ({name}) — direct archive.org file URL.", r.title));
+                    self.play_path(url, cx);
+                }
+                None => {
+                    self.source_note = Some(format!(
+                        "archive.org “{}”: {}",
+                        r.title,
+                        r.reason.unwrap_or_else(|| "no playable file".into())
+                    ));
+                }
+            },
+            Err(e) => self.source_note = Some(format!("archive.org resolve failed — {e}")),
         }
         cx.notify();
     }
@@ -4017,9 +5472,12 @@ impl AppView {
             self.render_calendar(cx)
         } else if page == "settings" {
             self.render_settings(cx)
+        } else if page == "sources" {
+            self.render_sources(window, cx)
+        } else if let Some(sp) = sources_ui::SourcePage::from_page(page) {
+            self.render_source_page(sp, window, cx)
         } else {
             let (title, note) = match page {
-                "sources" => ("Sources", "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4."),
                 "downloads" => ("Downloads", "The download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view."),
                 _ => ("GalaHub", "Not ported yet."),
             };
