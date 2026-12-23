@@ -235,3 +235,9 @@ All ten remaining core/app modules landed in one fan-out on disjoint files (cron
 - `arbitration.rs` (MP4, 43 tests), `organize.rs` P3c-apply + `writes.rs` (+8 tests), `nepu.rs` (SRC2, 35 tests), `movy.rs` seed lifecycle (SRC3, +10), `stremio.rs` (36), `iptv.rs` (9, recorder not ported), `twitch.rs` (22), `plutotv.rs` (13), `archiveorg.rs` (13), `crates/app/src/webview.rs` (SRC1, 9 tests) and MP3b (`player_bar.rs` + `shell.rs`).
 - Parent gate on the combined tree: `galahub-core` **461 passed / 0 failed / 3 ignored**; `galahub-gpui` **85 passed / 0 failed**; `cargo check --workspace` green (removed one unused helper `kind_for_ext` in archiveorg.rs).
 - Honest gaps: `vendor/mpv/` still absent -> every PLAY shows "mpv not found at ..."; no WebView2 live smoke test; no GPUI source pages yet (W2-A..D queued in M4b).
+## 2026-12-23 17:00 — M4b wave (deleg_45ec4562, deleg_c05e41dd, deleg_373ce999)
+- Sources tab + 8 source pages (sources_ui.rs, 15 tests) — real hub.db/arbitration data; IPTV add-list buttons disabled because core iptv_load_* bypasses WriteGate (P3e queued).
+- Downloads tab wired (downloads_service.rs 11 tests, downloads_ui.rs 39 tests, shell.rs): lazy service, 500 ms poll, real controls, honest yt-dlp-missing panel; Discover hover download enqueues direct-URL rows.
+- resolver_host.rs: PageHost seam + WebviewPageHost + ResolverService (Cinejoy -> Movy -> NEPU, arbitration-ranked) — 17 tests; shell wiring dispatched.
+- Tools copied locally (gitignored): tools/yt-dlp.exe, tools/ffmpeg.exe, tools/ffprobe.exe. vendor/mpv/mpv.exe still missing.
+- Gate: galahub-gpui 168 passed, 0 warnings; core 461 passed / 3 ignored.
