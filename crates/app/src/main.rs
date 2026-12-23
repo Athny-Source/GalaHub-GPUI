@@ -1,5 +1,6 @@
 //! galahub-gpui — native GPUI rework of GalaHub (M0 shell).
 
+mod library;
 mod shell;
 mod theme;
 
@@ -24,7 +25,7 @@ fn main() {
             ..Default::default()
         };
 
-        let view = cx.new(|_| shell::AppView::new());
+        let view = cx.new(|cx| shell::AppView::new(cx));
         gpui_kit::open_window(options, cx, move |_, _| view).detach_and_log_err(cx);
     });
 }

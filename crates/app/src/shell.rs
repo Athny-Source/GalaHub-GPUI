@@ -1,26 +1,46 @@
-//! GalaHub GPUI shell — navy/gold "stream" chrome (U1).
+//! GalaHub GPUI shell — navy/gold "stream" chrome (U1) + Library page (U2).
 //!
-//! Slim 64px icon-only rail, page top strip (`GALA HUB / <TAB>` tag + search
-//! field), and a floating now-playing pill that only renders while something
-//! is actually playing (MP3 supplies that state; until then it never shows).
+//! Slim 64px icon-only rail, page top strip (`GALA HUB / <TAB>` tag + a real
+//! search field wired to `db::list_library_page`), and a floating now-playing
+//! pill that only renders while something is actually playing (MP3 supplies
+//! that state; until then it never shows).
+//!
 //! The Library page reads the real `%APPDATA%/media-hub/hub.db` read-only
-//! through `galahub-core`; an error or an empty table is shown honestly. The
-//! other pages are honest "not ported yet" cards — no mock rows, no invented
-//! stats.
+//! through `galahub-core`: rotating movie showcase banner, filter chips,
+//! 5-column poster wall with badges/progress/selection, and a right Downloads
+//! panel that is honestly empty until the download UI is wired (MP4). Poster
+//! art itself is NOT rendered yet — U8 stores posters on disk; tiles say
+//! "no poster yet" instead of faking an image.
 
-use galahub_core::db::{self, LibraryItem};
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use galahub_core::db::{self, LibraryItem, WatchProgress};
 use galahub_core::paths;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled, Window, div, px, relative,
+    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled, Window, div,
+    linear_color_stop, linear_gradient, px, relative,
 };
 
+use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::theme::{self, Theme};
 
 pub const TITLE: &str = "GalaHub";
 /// Tag shown at the left of every page top strip.
 pub const TAG_ROOT: &str = "GALA HUB";
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn now_seed() -> u64 {
+    library::seed_from_nanos(now_nanos())
+}
 
 #[derive(Clone, Copy)]
 struct NavItem {
@@ -52,19 +72,20 @@ pub fn page_tag(page: &'static str) -> String {
     }
 }
 
-#[allow(dead_code)]
-enum LibraryState {
-    Loading,
-    Loaded(Vec<LibraryItem>),
-    Failed(String),
-}
-
 pub struct AppView {
     theme: Theme,
     page: &'static str,
     db_path: String,
-    library: LibraryState,
+    /// Search-filtered rows from `db::list_library_page` (or the read error).
+    library: Result<Vec<LibraryItem>, String>,
+    /// Latest `watch_history` progress per path (progress bars / Unwatched).
+    progress: HashMap<String, WatchProgress>,
+    chip: Chip,
     selected: Option<i64>,
+    search: String,
+    search_focus: FocusHandle,
+    /// Rotating banner over the library's movie rows.
+    showcase: Showcase,
     /// Now-playing state owned by MP3; nothing plays yet, so the floating
     /// pill stays hidden (never a fake "playing" bar).
     player_playing: bool,
@@ -73,30 +94,111 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new() -> Self {
-        let (db_path, library) = match paths::default_db_path() {
-            Ok(p) => {
-                let shown = p.display().to_string();
-                match db::open_read_only(&p).and_then(|c| db::list_library(&c)) {
-                    Ok(items) => (shown, LibraryState::Loaded(items)),
-                    Err(e) => (shown, LibraryState::Failed(e.to_string())),
-                }
-            }
-            Err(e) => ("(no path)".into(), LibraryState::Failed(e)),
-        };
-        Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let search_focus = cx.focus_handle();
+        let mut view = Self {
             theme: Theme::navy(),
             page: "library",
-            db_path,
-            library,
+            db_path: "(no path)".into(),
+            library: Err("not loaded yet".into()),
+            progress: HashMap::new(),
+            chip: Chip::All,
             selected: None,
+            search: String::new(),
+            search_focus,
+            showcase: Showcase::default(),
             player_playing: false,
             player_idle_secs: 0.0,
+        };
+        view.load();
+        view
+    }
+
+    /// (Re)read hub.db read-only: paged/search rows + per-path progress.
+    fn load(&mut self) {
+        let needle = self.search.trim().to_string();
+        let outcome = paths::default_db_path().and_then(|p| {
+            self.db_path = p.display().to_string();
+            let conn = db::open_read_only(&p).map_err(|e| e.to_string())?;
+            let search = if needle.is_empty() { None } else { Some(needle.as_str()) };
+            let items = db::list_library_page(&conn, 500, 0, search).map_err(|e| e.to_string())?;
+            let progress = db::watch_progress(&conn).map_err(|e| e.to_string())?;
+            Ok((items, progress))
+        });
+        match outcome {
+            Ok((items, progress)) => {
+                self.library = Ok(items);
+                self.progress = progress;
+            }
+            Err(e) => {
+                self.library = Err(e);
+                self.progress.clear();
+            }
+        }
+        let n = self.showcase_count();
+        if n != self.showcase.len() {
+            self.showcase.reshape(n, now_seed());
+        }
+    }
+
+    fn showcase_count(&self) -> usize {
+        match &self.library {
+            Ok(items) => library::showcase_candidates(items).len(),
+            Err(_) => 0,
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load();
+        cx.notify();
+    }
+
+    /// Typing in the top-strip search field: plain characters append,
+    /// Backspace deletes, Escape clears. Each change re-queries
+    /// `db::list_library_page` against the real hub.db.
+    fn on_search_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let mut changed = false;
+        match ks.key.as_str() {
+            "backspace" => changed = self.search.pop().is_some(),
+            "escape" => {
+                if !self.search.is_empty() {
+                    self.search.clear();
+                    changed = true;
+                }
+            }
+            "enter" | "tab" | "up" | "down" | "left" | "right" | "home" | "end" | "delete" => {}
+            "space" => {
+                if !ks.modifiers.control && !ks.modifiers.alt && self.search.chars().count() < 64 {
+                    self.search.push(' ');
+                    changed = true;
+                }
+            }
+            _ => {
+                if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                    let typed = ks.key_char.as_deref().or_else(|| {
+                        if ks.key.chars().count() == 1 {
+                            Some(ks.key.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(s) = typed {
+                        if self.search.chars().count() < 64 && !s.chars().any(|c| c.is_control()) {
+                            self.search.push_str(s);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.reload(cx);
         }
     }
 
     /// Slim icon-only rail: active icon sits in a gold square.
-    fn render_rail(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let mut rail = div()
             .flex()
@@ -157,17 +259,20 @@ impl AppView {
         rail.into_any_element()
     }
 
-    /// Page top strip: `GALA HUB / <TAB>` tag on the left, search field on
-    /// the right. The field is visual chrome only until U2 wires it to
-    /// `db::list_library_page` — its placeholder says so instead of faking
-    /// a working search.
-    fn render_top_strip(&self) -> impl IntoElement {
+    /// Page top strip: `GALA HUB / <TAB>` tag on the left, the working search
+    /// field on the right (click to focus, type to filter via
+    /// `db::list_library_page`, Esc clears).
+    fn render_top_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let active_label = NAV
             .iter()
             .find(|n| n.id == self.page)
             .map(|n| n.label)
             .unwrap_or("");
+        let focused = self.search_focus.is_focused(window);
+        let empty = self.search.is_empty();
+        let shown = if empty { "Search your library…".to_string() } else { self.search.clone() };
+        let text_color = if empty { t.text_faint } else { t.text };
         div()
             .flex()
             .flex_row()
@@ -191,6 +296,8 @@ impl AppView {
             )
             .child(
                 div()
+                    .id("search-field")
+                    .track_focus(&self.search_focus)
                     .flex()
                     .flex_row()
                     .items_center()
@@ -200,11 +307,21 @@ impl AppView {
                     .rounded(px(theme::RADIUS_PILL))
                     .bg(t.input_bg)
                     .border_1()
-                    .border_color(t.input_border)
+                    .border_color(if focused { t.accent } else { t.input_border })
                     .text_size(px(theme::TEXT_UI))
-                    .text_color(t.text_faint)
-                    .child("Search — wired in U2"),
+                    .text_color(text_color)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.search_focus, cx);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        this.on_search_key(ev, cx);
+                    }))
+                    .child(shown)
+                    .when(focused && !empty, |d| d.child(div().text_color(t.accent).child("▏"))),
             )
+            .into_any_element()
     }
 
     /// Floating pill now-playing bar. Renders only while playing and not
@@ -233,7 +350,7 @@ impl AppView {
         )
     }
 
-    fn page_heading(&self, title: &'static str, sub: Option<String>) -> impl IntoElement {
+    fn page_heading(&self, title: &'static str, sub: Option<String>) -> AnyElement {
         let t = self.theme.clone();
         div()
             .flex()
@@ -242,114 +359,489 @@ impl AppView {
             .pb(px(14.))
             .child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
             .when_some(sub, |d, s| d.child(div().text_size(px(12.)).text_color(t.text_faint).child(s)))
+            .into_any_element()
     }
 
-    fn render_library(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Rotating movie-showcase banner (H3): real library movie + honest meta
+    /// derived from the row only. No art yet (U8 supplies backdrops/posters),
+    /// so the right side is a warm navy→gold gradient instead of fake art.
+    fn render_showcase(&self, item: &LibraryItem, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let body: gpui_kit::AnyElement = match &self.library {
-            LibraryState::Loading => div().text_color(t.text_dim).child("Loading your library…").into_any_element(),
-            LibraryState::Failed(msg) => div()
+        let pos = self.showcase.pos();
+        let mut meta: Vec<String> = vec![library::badge(item).to_string()];
+        if library::has_4k(item) {
+            meta.push("4K".into());
+        }
+        if library::has_hdr(item) {
+            meta.push("HDR".into());
+        }
+        let added = library::fmt_date(item.added_at);
+        if !added.is_empty() {
+            meta.push(format!("Added {added}"));
+        }
+        if item.favourite {
+            meta.push("★ Favourite".into());
+        }
+        let mut pills = div().flex().flex_row().items_center().gap(px(6.));
+        for m in meta {
+            pills = pills.child(
+                div()
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg4)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .child(m),
+            );
+        }
+
+        let mut dots = div().flex().flex_row().items_center().gap(px(5.));
+        for i in 0..count {
+            let active = i == pos;
+            dots = dots.child(
+                div()
+                    .id(("sc-dot", i))
+                    .w(px(if active { 18. } else { 6. }))
+                    .h(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(if active { t.accent } else { t.border_strong })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.showcase.jump(i);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let shuffle = div()
+            .id("sc-shuffle")
+            .ml(px(6.))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(theme::TEXT_TAG))
+            .text_color(t.text)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.accent))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.showcase.reshuffle(now_seed());
+                cx.notify();
+            }))
+            .child("↻ Shuffle");
+
+        let chevron_style = |active: bool| {
+            div()
+                .w(px(30.))
+                .h(px(30.))
+                .rounded(px(theme::RADIUS_PILL))
                 .flex()
-                .flex_col()
-                .gap(px(6.))
-                .p(px(14.))
-                .rounded(px(theme::RADIUS_CARD))
+                .items_center()
+                .justify_center()
                 .bg(t.bg2)
                 .border_1()
                 .border_color(t.border)
-                .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
-                .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
-                .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
-                .into_any_element(),
-            LibraryState::Loaded(items) if items.is_empty() => div()
-                .text_color(t.text_dim)
-                .child("Nothing in your library yet — the Tauri app adds rows to hub.db; this view only reads.")
-                .into_any_element(),
-            LibraryState::Loaded(items) => {
-                let mut grid = div().flex().flex_row().flex_wrap().items_start().gap(px(10.));
-                for it in items.iter() {
-                    let id = it.id;
-                    let active = self.selected == Some(id);
-                    let title = it.title.clone();
-                    let badge = match it.kind.as_str() {
-                        "nepu" => "NEPU",
-                        "url" => "URL",
-                        _ => "FILE",
-                    };
-                    grid = grid.child(
-                        div()
-                            .id(("card", id as usize))
-                            .w(px(180.))
-                            .p(px(12.))
-                            .rounded(px(theme::RADIUS_CARD))
-                            .bg(if active { t.bg4 } else { t.bg2 })
-                            .border_1()
-                            .border_color(if active { t.border_strong } else { t.border })
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(t.border_strong))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected = Some(id);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded(px(theme::RADIUS_PILL))
-                                    .bg(t.accent_soft)
-                                    .text_size(px(10.))
-                                    .text_color(t.accent)
-                                    .child(badge),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(6.))
-                                    .text_size(px(13.))
-                                    .text_color(t.text)
-                                    .overflow_hidden()
-                                    .child(title),
-                            ),
-                    );
-                }
-                grid.into_any_element()
-            }
+                .text_color(if active { t.text } else { t.text_faint })
         };
-
-        let count_line = match &self.library {
-            LibraryState::Loaded(items) => Some(format!("{} item(s) · {}", items.len(), self.db_path)),
-            _ => Some(self.db_path.clone()),
-        };
-        let selected_line = self.selected.and_then(|sel| match &self.library {
-            LibraryState::Loaded(items) => items.iter().find(|i| i.id == sel).map(|i| i.title.clone()),
-            _ => None,
-        });
+        let prev = chevron_style(true)
+            .id("sc-prev")
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.accent))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.showcase.prev();
+                cx.notify();
+            }))
+            .child("‹");
+        let next = chevron_style(true)
+            .id("sc-next")
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.accent))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.showcase.next();
+                cx.notify();
+            }))
+            .child("›");
 
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(px(10.))
-            .child(self.page_heading("Library", count_line))
-            .child(div().id("library-scroll").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().child(body))
-            .when_some(selected_line, |d, title| {
-                d.child(
-                    div()
-                        .pt(px(8.))
-                        .border_t_1()
-                        .border_color(t.border)
-                        .text_size(px(12.))
-                        .text_color(t.text_dim)
-                        .child(format!("Selected: {title} · playback is wired in a later milestone (no player yet)")),
-                )
-            })
+            .justify_between()
+            .w(relative(1.))
+            .h(px(190.))
+            .p(px(22.))
+            .rounded(px(20.))
+            .border_1()
+            .border_color(t.border)
+            .bg(linear_gradient(
+                115.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.accent_soft, 1.),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child("FROM YOUR LIBRARY"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text)
+                            .overflow_hidden()
+                            .child(item.title.clone()),
+                    )
+                    .child(pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().flex().flex_row().items_center().gap(px(5.)).child(dots).child(shuffle))
+                    .child(div().flex().flex_row().items_center().gap(px(6.)).child(prev).child(next)),
+            )
+            .into_any_element()
     }
 
-    fn render_main(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    /// Filter chip row (All, Movies, TV, Anime, NEPU, Local files, 4K, HDR,
+    /// Unwatched) + an honest "N shown · M in library" count.
+    fn render_chips(&self, shown: usize, total: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, chip) in CHIPS.iter().enumerate() {
+            let chip = *chip;
+            let active = self.chip == chip;
+            row = row.child(
+                div()
+                    .id(("chip", i))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chip = chip;
+                        cx.notify();
+                    }))
+                    .child(chip.label()),
+            );
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(row)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child(format!("{shown} shown · {total} in library")),
+            )
+            .into_any_element()
+    }
+
+    /// Right Downloads panel. The core runner (P8) is ported but no job queue
+    /// is wired to this view yet, so this is an honest empty state — no mock
+    /// rows, no invented speeds/percentages.
+    fn render_downloads_panel(&self) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(300.))
+            .gap(px(8.))
+            .p(px(16.))
+            .rounded(px(theme::RADIUS_PANEL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .child("DOWNLOADS"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_faint)
+                    .child("No downloads are running. The download queue UI is wired in a later milestone (MP4) — this panel shows nothing rather than inventing jobs."),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .child("RECENTLY IMPORTED"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_faint)
+                    .child("Not tracked in this view yet."),
+            )
+            .into_any_element()
+    }
+
+    /// One poster-wall tile: 2:3 placeholder (U8 adds real art), corner badge,
+    /// gold progress bar when `watch_history` has progress, gold outline +
+    /// check when selected.
+    fn render_card(
+        &self,
+        item: &LibraryItem,
+        progress: Option<&WatchProgress>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let id = item.id;
+        let title = item.title.clone();
+        let badge = library::badge(item);
+        let active = self.selected == Some(id);
+        let frac = progress.map(|p| p.fraction()).filter(|f| *f > 0.0);
+        let watched = progress.map(|p| p.completed).unwrap_or(false);
+        let badge_bg = match badge {
+            "NEPU" => t.accent_soft,
+            "URL" => t.bg4,
+            _ => t.bg4,
+        };
+        let badge_fg = match badge {
+            "NEPU" => t.accent,
+            _ => t.text_dim,
+        };
+        let poster = div()
+            .relative()
+            .w(relative(1.))
+            .aspect_ratio(2. / 3.)
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.bg2, 1.),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("no poster yet"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(badge_bg)
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(badge_fg)
+                    .child(badge),
+            )
+            .when(active, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(9.))
+                        .bg(t.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(t.on_accent)
+                        .child("✓"),
+                )
+            })
+            .when(watched, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.))
+                        .right(px(8.))
+                        .text_size(px(10.))
+                        .text_color(t.ok)
+                        .child("watched"),
+                )
+            })
+            .when_some(frac, |d, f| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .left(px(0.))
+                        .right(px(0.))
+                        .h(px(3.))
+                        .bg(t.bg4)
+                        .child(div().w(relative(f)).h(px(3.)).bg(t.accent)),
+                )
+            });
+
+        div()
+            .id(("card", id as usize))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(if active { t.bg4 } else { t.bg2 })
+            .border_1()
+            .border_color(if active { t.accent } else { t.border })
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border_strong))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = Some(id);
+                cx.notify();
+            }))
+            .child(poster)
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(t.text)
+                    .overflow_hidden()
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    fn render_library(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let items: Vec<LibraryItem> = match &self.library {
+            Ok(v) => v.clone(),
+            Err(msg) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
+                    .into_any_element();
+            }
+        };
+
+        // Showcase banner: current slide of the shuffled movie candidates.
+        let candidates = library::showcase_candidates(&items);
+        let banner: Option<(LibraryItem, usize)> = if candidates.is_empty() {
+            None
+        } else {
+            let n = candidates.len();
+            let idx = self.showcase.current().filter(|i| *i < n).unwrap_or(0);
+            Some((candidates[idx].clone(), n))
+        };
+
+        let shown: Vec<LibraryItem> = items
+            .iter()
+            .filter(|i| self.chip.matches(i, self.progress.get(&i.path)))
+            .cloned()
+            .collect();
+        let total = items.len();
+        let searching = !self.search.trim().is_empty();
+        let search_text = self.search.trim().to_string();
+        let chips = self.render_chips(shown.len(), total, cx);
+        let panel = self.render_downloads_panel();
+
+        let mut wall = div()
+            .id("library-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        if shown.is_empty() {
+            let msg = if searching {
+                format!("No items match “{search_text}”.")
+            } else {
+                "Nothing in your library yet — the Tauri app adds rows to hub.db; this view only reads.".to_string()
+            };
+            wall = wall.child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.text_dim)
+                    .child(msg),
+            );
+        } else {
+            for row in library::card_rows(shown, POSTER_COLS) {
+                let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
+                for it in &row {
+                    let prog = self.progress.get(&it.path);
+                    r = r.child(self.render_card(it, prog, cx));
+                }
+                wall = wall.child(r);
+            }
+        }
+
+        let mut col = div().flex().flex_col().flex_1().min_h(px(0.)).gap(px(12.));
+        if let Some((cur, n)) = banner {
+            col = col.child(self.render_showcase(&cur, n, cx));
+        }
+        col.child(chips)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(14.))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(wall)
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let page = self.page;
-        let content: gpui_kit::AnyElement = if page == "library" {
-            self.render_library(cx).into_any_element()
+        let content: AnyElement = if page == "library" {
+            self.render_library(cx)
         } else {
             let (title, note) = match page {
                 "home" => ("Home", "Dashboard widgets (recently watched, system stats) are not ported yet."),
@@ -383,17 +875,17 @@ impl AppView {
             .flex_1()
             .min_w(px(0.))
             .h(relative(1.))
-            .child(self.render_top_strip())
+            .child(self.render_top_strip(window, cx))
             .child(div().flex().flex_col().flex_1().min_h(px(0.)).p(px(22.)).child(content))
             .into_any_element()
     }
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
         let rail = self.render_rail(cx);
-        let main = self.render_main(cx);
+        let main = self.render_main(window, cx);
         let pill = self.render_player_pill();
         div()
             .relative()
@@ -442,5 +934,14 @@ mod tests {
         // Default state: nothing playing -> hidden regardless of idle time.
         assert!(!player_bar_visible(false, 0.0));
         assert!(!player_bar_visible(false, 0.5));
+    }
+
+    #[test]
+    fn library_page_starts_on_the_all_chip_with_empty_search() {
+        // The page opens on Library, All chip, no search text: the state the
+        // H3 concept shows before any filtering.
+        assert_eq!(Chip::All.label(), "All");
+        assert_eq!(CHIPS[0], Chip::All);
+        assert_eq!(POSTER_COLS, 5);
     }
 }

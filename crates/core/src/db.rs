@@ -5,7 +5,7 @@
 //! real library while the two apps coexist (see `docs/PORT-PLAN.md` — a write
 //! story is a later, explicit milestone with a backup step).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -28,6 +28,9 @@ pub struct LibraryItem {
     pub kind: String,
     pub added_at: i64,
     pub last_played_at: Option<i64>,
+    /// `library_items.favourite` (0/1). `false` on an old hub.db that predates
+    /// the additive column (see `has_column`).
+    pub favourite: bool,
 }
 
 /// One `watch_history` row (same columns as the Tauri `db.rs` HistoryEntry).
@@ -58,31 +61,89 @@ pub fn open_read_only(path: &Path) -> Result<Connection, DbError> {
     .map_err(|e| DbError::Open(format!("{}: {e}", path.display())))
 }
 
+/// Whether `table` has a column named `column` (old hub.db files predate the
+/// additive `library_items.favourite` migration the Tauri app applies on open;
+/// this reader is read-only so it tolerates the missing column instead).
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    for name in rows.flatten() {
+        if name.eq_ignore_ascii_case(column) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `favourite` select expression: the real column when present, else literal 0.
+fn favourite_expr(conn: &Connection) -> &'static str {
+    if has_column(conn, "library_items", "favourite") {
+        "favourite"
+    } else {
+        "0"
+    }
+}
+
+fn map_library_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryItem> {
+    Ok(LibraryItem {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        title: r.get(2)?,
+        kind: r.get(3)?,
+        added_at: r.get(4)?,
+        last_played_at: r.get(5)?,
+        favourite: r.get::<_, i64>(6)? != 0,
+    })
+}
+
 /// All library rows, newest first. A missing table is an honest error.
 pub fn list_library(conn: &Connection) -> Result<Vec<LibraryItem>, DbError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, path, title, kind, added_at, last_played_at \
-             FROM library_items ORDER BY added_at DESC, id DESC",
-        )
-        .map_err(|e| DbError::Query(e.to_string()))?;
+    let fav = favourite_expr(conn);
+    let sql = format!(
+        "SELECT id, path, title, kind, added_at, last_played_at, {fav} FROM library_items ORDER BY added_at DESC, id DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| DbError::Query(e.to_string()))?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok(LibraryItem {
-                id: r.get(0)?,
-                path: r.get(1)?,
-                title: r.get(2)?,
-                kind: r.get(3)?,
-                added_at: r.get(4)?,
-                last_played_at: r.get(5)?,
-            })
-        })
+        .query_map([], map_library_row)
         .map_err(|e| DbError::Query(e.to_string()))?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|e| DbError::Query(e.to_string()))?);
     }
     Ok(out)
+}
+
+/// Per-path watch progress derived from `watch_history` (latest row per path,
+/// `watched_at DESC, id DESC`). The Library page draws a gold bar from
+/// [`WatchProgress::fraction`] and treats a started-but-unfinished row as
+/// watched (not "Unwatched").
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WatchProgress {
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub completed: bool,
+}
+
+impl WatchProgress {
+    /// 0.0..=1.0 progress fraction. A completed row is full; unknown duration is 0.
+    pub fn fraction(&self) -> f32 {
+        if self.completed {
+            return 1.0;
+        }
+        if self.duration_sec <= 0.0 || self.position_sec <= 0.0 {
+            return 0.0;
+        }
+        (self.position_sec / self.duration_sec).clamp(0.0, 1.0) as f32
+    }
+
+    /// Started but not finished (draws a partial gold bar).
+    pub fn in_progress(&self) -> bool {
+        !self.completed && self.fraction() > 0.0
+    }
 }
 
 /// Look up one `settings` row. `Ok(None)` when the key is absent; a missing
@@ -158,36 +219,59 @@ pub fn list_library_page(
     search: Option<&str>,
 ) -> Result<Vec<LibraryItem>, DbError> {
     let needle = search.map(str::trim).filter(|s| !s.is_empty());
+    let fav = favourite_expr(conn);
     let sql = match needle {
-        Some(_) => {
-            "SELECT id, path, title, kind, added_at, last_played_at                FROM library_items               WHERE instr(lower(title), lower(?1)) > 0 OR instr(lower(path), lower(?1)) > 0               ORDER BY added_at DESC, id DESC               LIMIT ?2 OFFSET ?3"
-        }
-        None => {
-            "SELECT id, path, title, kind, added_at, last_played_at                FROM library_items               ORDER BY added_at DESC, id DESC               LIMIT ?1 OFFSET ?2"
-        }
+        Some(_) => format!(
+            "SELECT id, path, title, kind, added_at, last_played_at, {fav} FROM library_items WHERE instr(lower(title), lower(?1)) > 0 OR instr(lower(path), lower(?1)) > 0 ORDER BY added_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+        ),
+        None => format!(
+            "SELECT id, path, title, kind, added_at, last_played_at, {fav} FROM library_items ORDER BY added_at DESC, id DESC LIMIT ?1 OFFSET ?2"
+        ),
     };
-    let mut stmt = conn.prepare(sql).map_err(|e| DbError::Query(e.to_string()))?;
-    let map = |r: &rusqlite::Row<'_>| {
-        Ok(LibraryItem {
-            id: r.get(0)?,
-            path: r.get(1)?,
-            title: r.get(2)?,
-            kind: r.get(3)?,
-            added_at: r.get(4)?,
-            last_played_at: r.get(5)?,
-        })
-    };
+    let mut stmt = conn.prepare(&sql).map_err(|e| DbError::Query(e.to_string()))?;
     let rows = match needle {
         Some(n) => stmt
-            .query_map(params![n, limit, offset], map)
+            .query_map(params![n, limit, offset], map_library_row)
             .map_err(|e| DbError::Query(e.to_string()))?,
         None => stmt
-            .query_map(params![limit, offset], map)
+            .query_map(params![limit, offset], map_library_row)
             .map_err(|e| DbError::Query(e.to_string()))?,
     };
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|e| DbError::Query(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+/// Latest `watch_history` row for every path that has ever been played. A
+/// missing `watch_history` table yields an empty map (older/partial hub.db —
+/// the library still renders, just without progress bars), other errors
+/// propagate honestly.
+pub fn watch_progress(conn: &Connection) -> Result<HashMap<String, WatchProgress>, DbError> {
+    let mut out = HashMap::new();
+    let mut stmt = match conn.prepare(
+        "SELECT path, duration_sec, position_sec, completed FROM watch_history ORDER BY watched_at DESC, id DESC",
+    ) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(out),
+        Err(e) => return Err(DbError::Query(e.to_string())),
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                WatchProgress {
+                    duration_sec: r.get(1)?,
+                    position_sec: r.get(2)?,
+                    completed: r.get::<_, i64>(3)? != 0,
+                },
+            ))
+        })
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    for row in rows {
+        let (path, prog) = row.map_err(|e| DbError::Query(e.to_string()))?;
+        out.entry(path).or_insert(prog);
     }
     Ok(out)
 }
@@ -366,4 +450,74 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_dir(&dir);
     }
+
+    #[test]
+    fn favourite_is_read_and_missing_column_is_tolerated() {
+        // Old schema: no `favourite` column at all -> all false, no error.
+        let c = fixture();
+        assert!(list_library(&c).unwrap().iter().all(|i| !i.favourite));
+        assert!(list_library_page(&c, 10, 0, None).unwrap().iter().all(|i| !i.favourite));
+
+        // Current schema: the column is read.
+        let cur = Connection::open_in_memory().unwrap();
+        cur.execute_batch(
+            "CREATE TABLE library_items (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'video', added_at INTEGER NOT NULL,
+                last_played_at INTEGER, favourite INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO library_items (path, title, kind, added_at, last_played_at, favourite) VALUES
+               ('a.mp4', 'Starred', 'local', 10, NULL, 1),
+               ('b.mp4', 'Plain', 'local', 20, 5, 0);",
+        )
+        .unwrap();
+        let all = list_library(&cur).unwrap();
+        assert_eq!(all[0].title, "Plain");
+        assert!(!all[0].favourite);
+        assert_eq!(all[1].title, "Starred");
+        assert!(all[1].favourite);
+        let page = list_library_page(&cur, 10, 0, Some("star")).unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(page[0].favourite);
+    }
+
+    #[test]
+    fn watch_progress_keeps_latest_row_per_path() {
+        let c = fixture_full();
+        let p = watch_progress(&c).unwrap();
+        // 'a.mp4' has one row (20/100, incomplete).
+        assert!((p["a.mp4"].fraction() - 0.2).abs() < 1e-6);
+        assert!(p["a.mp4"].in_progress());
+        // 'https://nepu/1' completed -> full, not in progress.
+        assert!(p["https://nepu/1"].completed);
+        assert_eq!(p["https://nepu/1"].fraction(), 1.0);
+        assert!(!p["https://nepu/1"].in_progress());
+        // tie-a / tie-b each present; tie-b has position 0 -> not started.
+        assert!(p["tie-a.mp4"].in_progress());
+        assert_eq!(p["tie-b.mp4"].fraction(), 0.0);
+        assert!(!p["tie-b.mp4"].in_progress());
+    }
+
+    #[test]
+    fn watch_progress_latest_wins_and_missing_table_is_empty() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE watch_history (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL DEFAULT 'local', title TEXT NOT NULL, path TEXT NOT NULL,
+                duration_sec REAL NOT NULL DEFAULT 0, position_sec REAL NOT NULL DEFAULT 0,
+                watched_at INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO watch_history (title, path, duration_sec, position_sec, watched_at, completed) VALUES
+               ('x', 'x.mp4', 100.0, 10.0, 100, 0),
+               ('x', 'x.mp4', 100.0, 60.0, 200, 0),
+               ('x', 'x.mp4', 100.0, 100.0, 50, 1);",
+        )
+        .unwrap();
+        let p = watch_progress(&c).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!((p["x.mp4"].fraction() - 0.6).abs() < 1e-6);
+
+        // Missing table -> empty map, not an error.
+        let bare = Connection::open_in_memory().unwrap();
+        assert!(watch_progress(&bare).unwrap().is_empty());
+    }
 }
+
