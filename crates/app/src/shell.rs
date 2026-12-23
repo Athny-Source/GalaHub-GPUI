@@ -2323,6 +2323,46 @@ impl AppView {
         cx.notify();
     }
 
+    /// Restore a hub.db backup through the U7 write gate (U7b). Closed gate ->
+    /// honest note, file untouched. Open -> `writes::restore_backup` saves the
+    /// current file as hub.db.pre-rollback-<ts> first, then reloads from hub.db.
+    fn settings_restore(&mut self, backup: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.settings_note = Some(format!("Restore: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let name = backup
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let path = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.settings_note = Some(format!("Restore: nothing restored — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let now = writes::now_unix();
+        match writes::restore_backup(&path, &backup, now) {
+            Ok(r) => {
+                let pre = r
+                    .pre_rollback
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string());
+                self.settings_note = Some(match pre {
+                    Some(p) => format!("Restored hub.db from {name} · previous file saved as {p}. Restart the Tauri app if it is open so it re-reads the file."),
+                    None => format!("Restored hub.db from {name} (no previous hub.db existed)."),
+                });
+                self.load();
+            }
+            Err(e) => self.settings_note = Some(format!("Restore: nothing restored — {e}")),
+        }
+        cx.notify();
+    }
+
     /// `↺ default` chip shown next to a stored arbitration/concurrency value:
     /// deletes the row so the documented default applies again (gated).
     fn reset_chip(&self, key: &'static str, cx: &mut Context<Self>) -> AnyElement {
@@ -2678,6 +2718,57 @@ impl AppView {
                     .into_any_element(),
             ));
         }
+
+        // ── Backups & rollback (U7b) ──────────────────────────────────
+        let backups: Vec<std::path::PathBuf> = paths::default_db_path()
+            .map(|p| {
+                let mut b = writes::list_backups(&p);
+                b.reverse();
+                b
+            })
+            .unwrap_or_default();
+        let mut bk = div().flex().flex_col().gap(px(6.));
+        if backups.is_empty() {
+            bk = bk.child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .child("No backups yet — the first gated write copies hub.db to hub.db.bak-<timestamp> next to it."),
+            );
+        } else {
+            for b in backups {
+                let name = b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let target = b.clone();
+                bk = bk.child(
+                    div()
+                        .flex().flex_row().items_center().gap(px(10.))
+                        .py(px(3.))
+                        .child(div().flex_1().min_w(px(0.)).text_size(px(theme::TEXT_UI)).text_color(t.text).child(name))
+                        .child(
+                            div()
+                                .id(format!("restore-{}", target.display()))
+                                .px(px(9.)).py(px(3.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg3)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(10.5))
+                                .text_color(if gate_open { t.text } else { t.text_dim })
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(t.border_strong))
+                                .on_click(cx.listener(move |this, _, _, cx| this.settings_restore(target.clone(), cx)))
+                                .child("Restore"),
+                        ),
+                );
+            }
+            bk = bk.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_faint)
+                    .child("Restore copies the backup over hub.db and saves the current file as hub.db.pre-rollback-<timestamp> first. Restart the Tauri app if it is open so it re-reads the file."),
+            );
+        }
+        col = col.child(self.settings_card("BACKUPS & ROLLBACK", bk.into_any_element()));
 
         col = col.child(
             div()

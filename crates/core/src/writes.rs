@@ -89,6 +89,8 @@ pub enum WriteError {
     NotABackup(String),
     #[error("backup file not found: {0}")]
     NoBackup(String),
+    #[error("invalid value: {0}")]
+    BadValue(String),
 }
 
 /// Result of a settings write. `changed == false` means the database already
@@ -395,6 +397,356 @@ pub fn settings_unset(
     Ok(WriteReceipt { backup: Some(backup), changed: true })
 }
 
+// ── watch-state writes (U7b) ────────────────────────────────────────────
+//
+// Favourite toggle, watch_history append and the Calendar watchlist all go
+// through the same gate + backup path as settings: gate closed = nothing is
+// opened or written; a real change copies hub.db to `hub.db.bak-<ts>` first
+// (reusing the newest backup inside the reuse window); an unchanged state is
+// `changed: false` with no backup.
+
+/// Outcome of [`favourite_set`]. `found == false` means no `library_items`
+/// row has that path (the reference `set_favourite` returns `Ok(false)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToggleReceipt {
+    pub backup: Option<PathBuf>,
+    pub changed: bool,
+    pub found: bool,
+}
+
+/// One playback-progress write (reference `record_progress`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryWrite<'a> {
+    pub path: &'a str,
+    pub title: &'a str,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub completed: bool,
+}
+
+/// Outcome of [`history_upsert`]: the new watch_history row id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryReceipt {
+    pub backup: PathBuf,
+    pub id: i64,
+}
+
+/// One Calendar watchlist item (reference `watchlist_toggle` arguments).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchItemInput<'a> {
+    pub kind: &'a str,
+    pub id: i64,
+    pub title: &'a str,
+    pub poster_path: Option<&'a str>,
+    pub release_date: &'a str,
+}
+
+/// Outcome of a watchlist write. `on_list` is the resulting watched flag
+/// (reference semantics: untracking sets `watched = 0`, the row is kept).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WatchlistReceipt {
+    pub backup: Option<PathBuf>,
+    pub changed: bool,
+    pub on_list: bool,
+}
+
+/// Reference watch_history schema (E:/MediaHub/src-tauri/src/db.rs init).
+const WATCH_HISTORY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS watch_history (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        source       TEXT    NOT NULL DEFAULT 'local',
+        title        TEXT    NOT NULL,
+        path         TEXT    NOT NULL,
+        duration_sec REAL    NOT NULL DEFAULT 0,
+        position_sec REAL    NOT NULL DEFAULT 0,
+        watched_at   INTEGER NOT NULL,
+        completed    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_watch_history_path ON watch_history(path);";
+
+/// Reference releases_watchlist schema (E:/MediaHub/src-tauri/src/releases.rs).
+const WATCHLIST_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS releases_watchlist (
+        kind         TEXT    NOT NULL,
+        id           INTEGER NOT NULL,
+        title        TEXT    NOT NULL,
+        poster_path  TEXT,
+        release_date TEXT    NOT NULL DEFAULT '',
+        watched      INTEGER NOT NULL DEFAULT 1,
+        added_at     INTEGER NOT NULL,
+        PRIMARY KEY (kind, id)
+    );";
+
+/// Reference `derive_source`: URL rows when the path carries a scheme.
+pub fn derive_source(path: &str) -> &'static str {
+    if path.contains("://") { "url" } else { "local" }
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, WriteError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(|e| WriteError::Db(format!("table_info {table}: {e}")))?;
+    let mut rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| WriteError::Db(format!("table_info {table}: {e}")))?;
+    for c in &mut rows {
+        if c.map_err(|e| WriteError::Db(format!("table_info {table}: {e}")))? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool, WriteError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| WriteError::Db(format!("sqlite_master {table}: {e}")))
+}
+
+/// Mark/unmark `library_items.favourite` for `path` (reference `set_favourite`:
+/// a plain UPDATE, never a delete). An old hub.db without the `favourite`
+/// column gets it added (reference additive migration) only when a row is
+/// actually found and the value changes.
+pub fn favourite_set(
+    db: &Path,
+    gate: WriteGate,
+    path: &str,
+    favourite: bool,
+    now_unix: i64,
+) -> Result<ToggleReceipt, WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(WriteError::BadValue("favourite path is empty".into()));
+    }
+    let conn = open_rw(db)?;
+    if !has_table(&conn, "library_items")? {
+        return Ok(ToggleReceipt { backup: None, changed: false, found: false });
+    }
+    let has_col = has_column(&conn, "library_items", "favourite")?;
+    let current: Option<i64> = if has_col {
+        conn.query_row(
+            "SELECT COALESCE(favourite, 0) FROM library_items WHERE path = ?1",
+            params![path],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| WriteError::Db(format!("favourite lookup: {e}")))?
+    } else {
+        conn.query_row("SELECT 0 FROM library_items WHERE path = ?1", params![path], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(|e| WriteError::Db(format!("favourite lookup: {e}")))?
+    };
+    let Some(cur) = current else {
+        return Ok(ToggleReceipt { backup: None, changed: false, found: false });
+    };
+    if (cur != 0) == favourite {
+        return Ok(ToggleReceipt { backup: None, changed: false, found: true });
+    }
+    let backup = backup_db(db, now_unix)?;
+    if !has_col {
+        conn.execute_batch("ALTER TABLE library_items ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0")
+            .map_err(|e| WriteError::Db(format!("add library_items.favourite: {e}")))?;
+    }
+    conn.execute(
+        "UPDATE library_items SET favourite = ?1 WHERE path = ?2",
+        params![favourite as i64, path],
+    )
+    .map_err(|e| WriteError::Db(format!("set_favourite: {e}")))?;
+    Ok(ToggleReceipt { backup: Some(backup), changed: true, found: true })
+}
+
+/// Append one playback-progress row (reference `record_progress`) and touch
+/// `library_items.last_played_at` in the same transaction, both stamped
+/// `now_unix`. A hub.db without `watch_history` gets the reference schema
+/// created.
+pub fn history_upsert(
+    db: &Path,
+    gate: WriteGate,
+    w: &HistoryWrite,
+    now_unix: i64,
+) -> Result<HistoryReceipt, WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    let path = w.path.trim();
+    if path.is_empty() {
+        return Err(WriteError::BadValue("history path is empty".into()));
+    }
+    if !w.position_sec.is_finite() || w.position_sec < 0.0 {
+        return Err(WriteError::BadValue(format!("invalid position_sec: {}", w.position_sec)));
+    }
+    if !w.duration_sec.is_finite() || w.duration_sec < 0.0 {
+        return Err(WriteError::BadValue(format!("invalid duration_sec: {}", w.duration_sec)));
+    }
+    if w.duration_sec > 0.0 && w.position_sec > w.duration_sec {
+        return Err(WriteError::BadValue(format!(
+            "position_sec {} is past duration_sec {}",
+            w.position_sec, w.duration_sec
+        )));
+    }
+    let conn = open_rw(db)?;
+    let backup = backup_db(db, now_unix)?;
+    conn.execute_batch(WATCH_HISTORY_SCHEMA)
+        .map_err(|e| WriteError::Db(format!("create watch_history: {e}")))?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| WriteError::Db(format!("history tx: {e}")))?;
+    tx.execute(
+        "INSERT INTO watch_history
+             (source, title, path, duration_sec, position_sec, watched_at, completed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            derive_source(path),
+            w.title,
+            path,
+            w.duration_sec,
+            w.position_sec,
+            now_unix,
+            w.completed as i64
+        ],
+    )
+    .map_err(|e| WriteError::Db(format!("watch_history insert: {e}")))?;
+    let id = tx.last_insert_rowid();
+    // Keep the library's last_played_at fresh when the path is tracked there
+    // (a hub.db with no library_items table simply skips the touch).
+    if has_table(&tx, "library_items")? {
+        tx.execute(
+            "UPDATE library_items SET last_played_at = ?1 WHERE path = ?2",
+            params![now_unix, path],
+        )
+        .map_err(|e| WriteError::Db(format!("library touch: {e}")))?;
+    }
+    tx.commit().map_err(|e| WriteError::Db(format!("history commit: {e}")))?;
+    Ok(HistoryReceipt { backup, id })
+}
+
+fn validate_watch_item(item: &WatchItemInput) -> Result<(), WriteError> {
+    if item.kind.is_empty()
+        || item.kind.len() > 16
+        || !item.kind.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(WriteError::BadValue(format!("invalid watchlist kind: {:?}", item.kind)));
+    }
+    if item.id <= 0 {
+        return Err(WriteError::BadValue(format!("invalid watchlist id: {}", item.id)));
+    }
+    if item.title.trim().is_empty() {
+        return Err(WriteError::BadValue("watchlist title is empty".into()));
+    }
+    Ok(())
+}
+
+/// Current `watched` flag for `(kind, id)`; `None` when the row or the table
+/// does not exist yet.
+fn watchlist_current(conn: &Connection, kind: &str, id: i64) -> Result<Option<bool>, WriteError> {
+    if !has_table(conn, "releases_watchlist")? {
+        return Ok(None);
+    }
+    let w: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT watched FROM releases_watchlist WHERE kind = ?1 AND id = ?2",
+            params![kind, id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .map_err(|e| WriteError::Db(format!("watchlist lookup: {e}")))?;
+    Ok(w.flatten().map(|v| v != 0))
+}
+
+/// Create `releases_watchlist` if absent and add the reference `notify` /
+/// `notified` columns to an older table (reference migration, idempotent).
+fn ensure_watchlist_schema(conn: &Connection) -> Result<(), WriteError> {
+    conn.execute_batch(WATCHLIST_SCHEMA)
+        .map_err(|e| WriteError::Db(format!("create releases_watchlist: {e}")))?;
+    for column in ["notify", "notified"] {
+        if !has_column(conn, "releases_watchlist", column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE releases_watchlist ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            ))
+            .map_err(|e| WriteError::Db(format!("add releases_watchlist.{column}: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn watchlist_apply(
+    db: &Path,
+    conn: &Connection,
+    item: &WatchItemInput,
+    on: bool,
+    existing: Option<bool>,
+    now_unix: i64,
+) -> Result<WatchlistReceipt, WriteError> {
+    match existing {
+        Some(cur) if cur == on => Ok(WatchlistReceipt { backup: None, changed: false, on_list: cur }),
+        Some(_) => {
+            let backup = backup_db(db, now_unix)?;
+            ensure_watchlist_schema(conn)?;
+            conn.execute(
+                "UPDATE releases_watchlist SET watched = ?1 WHERE kind = ?2 AND id = ?3",
+                params![on as i64, item.kind, item.id],
+            )
+            .map_err(|e| WriteError::Db(format!("watchlist update: {e}")))?;
+            Ok(WatchlistReceipt { backup: Some(backup), changed: true, on_list: on })
+        }
+        None if !on => Ok(WatchlistReceipt { backup: None, changed: false, on_list: false }),
+        None => {
+            let backup = backup_db(db, now_unix)?;
+            ensure_watchlist_schema(conn)?;
+            conn.execute(
+                "INSERT INTO releases_watchlist
+                     (kind, id, title, poster_path, release_date, watched, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                params![item.kind, item.id, item.title, item.poster_path, item.release_date, now_unix],
+            )
+            .map_err(|e| WriteError::Db(format!("watchlist insert: {e}")))?;
+            Ok(WatchlistReceipt { backup: Some(backup), changed: true, on_list: true })
+        }
+    }
+}
+
+/// Explicit Calendar Track (`on == true`) / untrack (`on == false`). Tracking
+/// an untracked item inserts it with `watched = 1`; untracking sets
+/// `watched = 0` (the row is kept, reference semantics). Asking for the state
+/// it already has is `changed: false` with no backup.
+pub fn watchlist_set(
+    db: &Path,
+    gate: WriteGate,
+    item: &WatchItemInput,
+    on: bool,
+    now_unix: i64,
+) -> Result<WatchlistReceipt, WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    validate_watch_item(item)?;
+    let conn = open_rw(db)?;
+    let existing = watchlist_current(&conn, item.kind, item.id)?;
+    watchlist_apply(db, &conn, item, on, existing, now_unix)
+}
+
+/// Reference `watchlist_toggle`: flip the row's `watched` flag, inserting it
+/// as tracked when absent. Returns the resulting state in `on_list`.
+pub fn watchlist_toggle(
+    db: &Path,
+    gate: WriteGate,
+    item: &WatchItemInput,
+    now_unix: i64,
+) -> Result<WatchlistReceipt, WriteError> {
+    if !gate.is_allowed() {
+        return Err(WriteError::Disabled);
+    }
+    validate_watch_item(item)?;
+    let conn = open_rw(db)?;
+    let existing = watchlist_current(&conn, item.kind, item.id)?;
+    let on = !existing.unwrap_or(false);
+    watchlist_apply(db, &conn, item, on, existing, now_unix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +1002,290 @@ mod tests {
         assert!(matches!(restore_backup(&db, &junk, NOW), Err(WriteError::NotABackup(_))));
         let gone = dir.join("hub.db.bak-20200101-000000");
         assert!(matches!(restore_backup(&db, &gone, NOW), Err(WriteError::NoBackup(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── U7b watch-state writes ─────────────────────────────────────────
+
+    fn seed_library_no_fav(db: &Path) {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE library_items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'video',
+                 added_at INTEGER NOT NULL,
+                 last_played_at INTEGER);
+             INSERT INTO library_items (path, title, kind, added_at)
+             VALUES ('D:/media/a.mkv', 'A', 'video', 100), ('D:/media/b.mkv', 'B', 'video', 100);",
+        )
+        .unwrap();
+    }
+
+    fn fav_of(db: &Path, path: &str) -> Option<bool> {
+        Connection::open(db)
+            .unwrap()
+            .query_row("SELECT favourite FROM library_items WHERE path = ?1", params![path], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .unwrap()
+            .map(|v| v != 0)
+    }
+
+    fn has_col(db: &Path, table: &str, column: &str) -> bool {
+        has_column(&Connection::open(db).unwrap(), table, column).unwrap()
+    }
+
+    #[test]
+    fn favourite_set_toggles_adds_the_column_and_backs_up() {
+        let (dir, db) = temp_db("fav");
+        seed_library_no_fav(&db);
+        let r = favourite_set(&db, WriteGate::Allowed, "D:/media/a.mkv", true, NOW).unwrap();
+        assert!(r.found && r.changed);
+        let backup = r.backup.expect("backup");
+        assert_eq!(backup.file_name().unwrap().to_string_lossy(), backup_name(NOW));
+        assert_eq!(fav_of(&db, "D:/media/a.mkv"), Some(true));
+        assert_eq!(fav_of(&db, "D:/media/b.mkv"), Some(false));
+        // The backup holds the pre-column schema (rollback removes the migration).
+        assert!(!has_col(&backup, "library_items", "favourite"));
+
+        // Same value again: no-op, no new backup.
+        let again = favourite_set(&db, WriteGate::Allowed, "D:/media/a.mkv", true, NOW + 400).unwrap();
+        assert!(again.found && !again.changed && again.backup.is_none());
+        assert_eq!(list_backups(&db).len(), 1);
+
+        // Untick: back to false, fresh backup after the window.
+        let off = favourite_set(&db, WriteGate::Allowed, "D:/media/a.mkv", false, NOW + 400).unwrap();
+        assert!(off.changed);
+        assert_eq!(fav_of(&db, "D:/media/a.mkv"), Some(false));
+        assert_eq!(list_backups(&db).len(), 2);
+
+        // Unknown path is reported honestly (found = false, nothing written).
+        let missing = favourite_set(&db, WriteGate::Allowed, "D:/media/nope.mkv", true, NOW + 900).unwrap();
+        assert!(!missing.found && !missing.changed && missing.backup.is_none());
+        assert!(matches!(
+            favourite_set(&db, WriteGate::Allowed, "  ", true, NOW),
+            Err(WriteError::BadValue(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn favourite_set_gate_closed_and_missing_table_write_nothing() {
+        let (dir, db) = temp_db("favgate");
+        seed_library_no_fav(&db);
+        let before = fs::read(&db).unwrap();
+        assert!(matches!(
+            favourite_set(&db, WriteGate::Disabled, "D:/media/a.mkv", true, NOW),
+            Err(WriteError::Disabled)
+        ));
+        assert_eq!(fs::read(&db).unwrap(), before);
+        assert!(!has_col(&db, "library_items", "favourite"));
+
+        // A db without library_items at all is a miss, not an error or a table creation.
+        let (dir2, db2) = temp_db("favnotable");
+        seed_db(&db2, &[]);
+        let r = favourite_set(&db2, WriteGate::Allowed, "D:/x.mkv", true, NOW).unwrap();
+        assert!(!r.found && !r.changed);
+        assert!(list_backups(&db2).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    fn history_rows(db: &Path) -> Vec<(String, String, String, f64, f64, i64, i64)> {
+        Connection::open(db)
+            .unwrap()
+            .prepare("SELECT source, title, path, duration_sec, position_sec, watched_at, completed FROM watch_history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn history_upsert_appends_touches_library_and_creates_the_table() {
+        let (dir, db) = temp_db("hist");
+        seed_library_no_fav(&db);
+        let hw = HistoryWrite {
+            path: "D:/media/a.mkv",
+            title: "A",
+            position_sec: 120.5,
+            duration_sec: 3600.0,
+            completed: false,
+        };
+        let r = history_upsert(&db, WriteGate::Allowed, &hw, NOW).unwrap();
+        assert!(r.id > 0);
+        assert_eq!(r.backup.file_name().unwrap().to_string_lossy(), backup_name(NOW));
+        let rows = history_rows(&db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            ("local".into(), "A".into(), "D:/media/a.mkv".into(), 3600.0, 120.5, NOW, 0)
+        );
+        // Library row touched with the same timestamp.
+        let lp: Option<i64> = Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT last_played_at FROM library_items WHERE path = 'D:/media/a.mkv'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lp, Some(NOW));
+
+        // A second write appends (reference appends per save) and reuses the backup window.
+        let hw2 = HistoryWrite {
+            path: "https://stream.example/ep1",
+            title: "Ep 1",
+            position_sec: 0.0,
+            duration_sec: 0.0,
+            completed: true,
+        };
+        let r2 = history_upsert(&db, WriteGate::Allowed, &hw2, NOW + 30).unwrap();
+        assert!(r2.id > r.id);
+        assert_eq!(r2.backup, r.backup);
+        let rows = history_rows(&db);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1].0.as_str(), rows[1].6), ("url", 1));
+        assert_eq!(list_backups(&db).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_upsert_validates_and_respects_the_gate() {
+        let (dir, db) = temp_db("histbad");
+        let ok = HistoryWrite { path: "D:/m/a.mkv", title: "A", position_sec: 1.0, duration_sec: 10.0, completed: false };
+        assert!(matches!(history_upsert(&db, WriteGate::Disabled, &ok, NOW), Err(WriteError::Disabled)));
+        assert!(matches!(history_upsert(&db, WriteGate::Allowed, &ok, NOW), Err(WriteError::DbMissing(_))));
+        // Create an empty db file so only validation can fail.
+        Connection::open(&db).unwrap();
+        let cases = [
+            HistoryWrite { path: "  ", ..ok.clone() },
+            HistoryWrite { position_sec: -1.0, ..ok.clone() },
+            HistoryWrite { position_sec: f64::NAN, ..ok.clone() },
+            HistoryWrite { duration_sec: -5.0, ..ok.clone() },
+            HistoryWrite { position_sec: 11.0, ..ok.clone() },
+        ];
+        for c in &cases {
+            assert!(matches!(history_upsert(&db, WriteGate::Allowed, c, NOW), Err(WriteError::BadValue(_))), "{c:?}");
+        }
+        assert!(list_backups(&db).is_empty());
+        // A completed row at exactly duration is accepted.
+        let done = HistoryWrite { position_sec: 10.0, completed: true, ..ok.clone() };
+        assert!(history_upsert(&db, WriteGate::Allowed, &done, NOW).is_ok());
+        let rows = history_rows(&db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].6, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn watch_item<'a>(kind: &'a str, id: i64, title: &'a str) -> WatchItemInput<'a> {
+        WatchItemInput { kind, id, title, poster_path: Some("/p.jpg"), release_date: "2027-01-08" }
+    }
+
+    fn watch_watched(db: &Path, kind: &str, id: i64) -> Option<i64> {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT watched FROM releases_watchlist WHERE kind = ?1 AND id = ?2",
+                params![kind, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    #[test]
+    fn watchlist_toggle_creates_the_table_and_flips_the_flag() {
+        let (dir, db) = temp_db("wl");
+        seed_db(&db, &[]);
+        let it = watch_item("movie", 42, "Some Movie");
+        let r = watchlist_toggle(&db, WriteGate::Allowed, &it, NOW).unwrap();
+        assert!(r.changed && r.on_list);
+        assert!(r.backup.is_some());
+        assert_eq!(watch_watched(&db, "movie", 42), Some(1));
+        // Reference inserts added_at = now and the poster/date columns as given.
+        let row: (String, Option<String>, String, i64) = Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT title, poster_path, release_date, added_at FROM releases_watchlist WHERE kind = 'movie' AND id = 42",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("Some Movie".into(), Some("/p.jpg".into()), "2027-01-08".into(), NOW));
+
+        // Toggle again -> watched = 0, row kept, no new backup inside the window.
+        let off = watchlist_toggle(&db, WriteGate::Allowed, &it, NOW + 10).unwrap();
+        assert!(off.changed && !off.on_list);
+        assert_eq!(watch_watched(&db, "movie", 42), Some(0));
+        assert_eq!(list_backups(&db).len(), 1);
+        // And back on.
+        let on = watchlist_toggle(&db, WriteGate::Allowed, &it, NOW + 20).unwrap();
+        assert!(on.changed && on.on_list);
+        assert_eq!(watch_watched(&db, "movie", 42), Some(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchlist_set_is_an_explicit_track_untrack_with_noops() {
+        let (dir, db) = temp_db("wlset");
+        seed_db(&db, &[]);
+        let it = watch_item("tv", 7, "Show");
+        // Untrack something never tracked: no-op, no table created, no backup.
+        let no = watchlist_set(&db, WriteGate::Allowed, &it, false, NOW).unwrap();
+        assert!(!no.changed && !no.on_list && no.backup.is_none());
+        assert!(watch_watched(&db, "tv", 7).is_none());
+        assert!(!has_col(&db, "releases_watchlist", "watched"));
+
+        let yes = watchlist_set(&db, WriteGate::Allowed, &it, true, NOW).unwrap();
+        assert!(yes.changed && yes.on_list);
+        // Asking again is a no-op.
+        let again = watchlist_set(&db, WriteGate::Allowed, &it, true, NOW + 1).unwrap();
+        assert!(!again.changed && again.on_list && again.backup.is_none());
+        assert_eq!(list_backups(&db).len(), 1);
+        let off = watchlist_set(&db, WriteGate::Allowed, &it, false, NOW + 2).unwrap();
+        assert!(off.changed && !off.on_list);
+        assert_eq!(watch_watched(&db, "tv", 7), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchlist_tolerates_old_schema_and_validates_input() {
+        let (dir, db) = temp_db("wlold");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE releases_watchlist (
+                     kind TEXT NOT NULL, id INTEGER NOT NULL, title TEXT NOT NULL,
+                     poster_path TEXT, release_date TEXT NOT NULL DEFAULT '',
+                     watched INTEGER NOT NULL DEFAULT 1, added_at INTEGER NOT NULL,
+                     PRIMARY KEY (kind, id));
+                 INSERT INTO releases_watchlist VALUES ('movie', 5, 'Old', NULL, '', 1, 10);",
+            )
+            .unwrap();
+        }
+        let it = watch_item("movie", 5, "Old");
+        let r = watchlist_toggle(&db, WriteGate::Allowed, &it, NOW).unwrap();
+        assert!(r.changed && !r.on_list);
+        // Old table gained the reference notify/notified columns.
+        assert!(has_col(&db, "releases_watchlist", "notify"));
+        assert!(has_col(&db, "releases_watchlist", "notified"));
+
+        let before = fs::read(&db).unwrap();
+        assert!(matches!(watchlist_toggle(&db, WriteGate::Disabled, &it, NOW), Err(WriteError::Disabled)));
+        for bad in [
+            WatchItemInput { kind: "", ..it.clone() },
+            WatchItemInput { kind: "movie;drop", ..it.clone() },
+            WatchItemInput { kind: "a-very-long-kind-name", ..it.clone() },
+            WatchItemInput { id: 0, ..it.clone() },
+            WatchItemInput { id: -3, ..it.clone() },
+            WatchItemInput { title: "  ", ..it.clone() },
+        ] {
+            assert!(matches!(watchlist_toggle(&db, WriteGate::Allowed, &bad, NOW), Err(WriteError::BadValue(_))), "{bad:?}");
+            assert!(matches!(watchlist_set(&db, WriteGate::Allowed, &bad, true, NOW), Err(WriteError::BadValue(_))), "{bad:?}");
+        }
+        assert_eq!(fs::read(&db).unwrap(), before);
         let _ = fs::remove_dir_all(&dir);
     }
 }
