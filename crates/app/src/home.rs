@@ -1,31 +1,10 @@
-//! Home page model (U3): Source Hub tiles, recommendation labels, source tags
-//! and the real CPU/RAM line. Everything here is derived from real data
-//! (`recommendations` / `watch_history` rows, Win32 counters) — nothing is
-//! invented; a missing value is an explicit empty/unavailable state.
+//! Home page model (U3): recommendation labels, source tags and the real
+//! CPU/RAM line. Everything here is derived from real data (`recommendations` /
+//! `watch_history` rows, Win32 counters) — nothing is invented; a missing value
+//! is an explicit empty/unavailable state.
 
 use galahub_core::db::HistoryEntry;
 use galahub_core::system::SystemSnapshot;
-
-/// One Source Hub tile (H1): static art, click routes to the Sources page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceTile {
-    pub id: &'static str,
-    pub label: &'static str,
-    /// Honest one-liner: what the source is, not a fake "connected" status.
-    pub note: &'static str,
-    pub glyph: &'static str,
-}
-
-/// Locked row order from UI-DECISIONS / U3: NEPU, Cinejoy, Movy, IPTV, Twitch,
-/// Pluto TV.
-pub const SOURCE_TILES: [SourceTile; 6] = [
-    SourceTile { id: "nepu", label: "NEPU", note: "Stream resolver", glyph: "◈" },
-    SourceTile { id: "cinejoy", label: "Cinejoy", note: "Lane resolver", glyph: "❖" },
-    SourceTile { id: "movy", label: "Movy", note: "Lane resolver", glyph: "▶" },
-    SourceTile { id: "iptv", label: "IPTV", note: "Playlist channels", glyph: "▤" },
-    SourceTile { id: "twitch", label: "Twitch", note: "Live streams", glyph: "◉" },
-    SourceTile { id: "pluto", label: "Pluto TV", note: "Free channels", glyph: "✦" },
-];
 
 /// Short uppercase label for a recommendation's `source` column (reference
 /// `sourceLabel`).
@@ -134,18 +113,6 @@ mod tests {
             watched_at: 100,
             completed: done,
         }
-    }
-
-    #[test]
-    fn source_hub_tiles_match_locked_row() {
-        let labels: Vec<&str> = SOURCE_TILES.iter().map(|t| t.label).collect();
-        assert_eq!(labels, ["NEPU", "Cinejoy", "Movy", "IPTV", "Twitch", "Pluto TV"]);
-        assert!(SOURCE_TILES.iter().all(|t| !t.glyph.is_empty() && !t.note.is_empty()));
-        let ids: Vec<&str> = SOURCE_TILES.iter().map(|t| t.id).collect();
-        let mut uniq = ids.clone();
-        uniq.sort();
-        uniq.dedup();
-        assert_eq!(uniq.len(), ids.len());
     }
 
     #[test]

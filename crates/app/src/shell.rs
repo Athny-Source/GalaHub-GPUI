@@ -232,7 +232,7 @@ pub fn playable_note(
     let hdr = if headers.trim().is_empty() {
         "no source headers needed"
     } else {
-        "source headers were captured but the mpv session does not forward them yet"
+        "source headers (Referer/User-Agent) forwarded to mpv"
     };
     format!(
         "Resolved “{title}” via {src} ({q}) from {resolved_from} — {hdr}.",
@@ -251,11 +251,24 @@ pub fn failed_note(title: &str, attempts: &[(String, String)]) -> String {
     format!("Resolve “{title}” failed — {}", parts.join(" · "))
 }
 
+/// TMDB id for a resolve query, read via the `tmdb_api_key` setting in hub.db
+/// (read-only). `None` on any failure — Movy then reports its honest
+/// "numeric tmdb id is required" error, never a guessed id.
+fn tmdb_id_for(query: &str) -> Option<String> {
+    let path = galahub_core::paths::default_db_path().ok()?;
+    let conn = galahub_core::db::open_read_only(&path).ok()?;
+    let key = galahub_core::db::settings_get(&conn, "tmdb_api_key").ok().flatten()?;
+    galahub_core::posters::tmdb_id_for_title(query, &key)
+        .ok()
+        .flatten()
+        .map(|n| n.to_string())
+}
+
 /// Whether a stored `path` is playable directly by mpv: a direct http(s) URL, or
 /// a non-empty local file that exists. Anything else (empty, or a bare source
 /// id) must go through the source resolvers. Pure over `file_exists` so it is
 /// unit-testable without touching the filesystem.
-pub fn is_direct_target(path: &str, file_exists: bool) -> bool {
+fn is_direct_target(path: &str, file_exists: bool) -> bool {
     sources_ui::is_direct_url(Some(path)) || (file_exists && !path.trim().is_empty())
 }
 
@@ -272,7 +285,7 @@ pub fn date_in_month(date: &str, y: i32, m: u32) -> bool {
 /// User-agent for the hidden resolver pages, so source sites serve their full
 /// desktop markup rather than a bot/minimal page.
 pub const RESOLVER_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 
 /// The honest live-status line shown under every resolve control: the path is
 /// wired, but whether it can resolve is only knowable against a live WebView2.
@@ -284,7 +297,13 @@ pub const RESOLVER_LIVE_NOTE: &str =
 
 /// A1-12: ticks a loaded player may sit idle (no `idle-active == false` yet)
 /// before the 250 ms poll loop gives up and stops, so it is never immortal.
-const PLAYER_LOOP_IDLE_GRACE_TICKS: u32 = 40; // 40 × 250 ms = 10 s
+// The player tick keeps polling for this many 250 ms ticks after a load before
+// giving up while idle. It must outlast a slow CDN HLS *connect*: the resolver
+// hands mpv a manifest on a throttling/307-redirecting host, and mpv can sit in
+// `idle-active` (manifest not yet loaded) for well over a minute before the
+// first frame. The old 40 ticks (10 s) expired first, so `player_playing` never
+// flipped true and the video child stayed hidden even though mpv did play.
+const PLAYER_LOOP_IDLE_GRACE_TICKS: u32 = 600; // 600 × 250 ms = 150 s
 
 /// MP2: the win32 child window that hosts mpv's video output. `Pending` until
 /// the first render reads the GPUI window's HWND; `Failed` carries the honest
@@ -335,6 +354,8 @@ pub struct AppView {
     showcase: Showcase,
     /// Top stored recommendation (Home Spotlight) or its read error.
     rec: Result<Option<Recommendation>, String>,
+    /// ALL stored picks, newest run first — the Home "PICKED FOR YOU" lane.
+    recs: Result<Vec<Recommendation>, String>,
     /// Real unfinished `watch_history` rows, newest per path (Home).
     continue_rows: Result<Vec<HistoryEntry>, String>,
     /// Real `source_speed` rows for the Discover lane pane (empty when the
@@ -369,6 +390,13 @@ pub struct AppView {
     /// Now-playing flag, kept true between polls so the pill and the mpv child
     /// window stay up; it only follows what mpv actually reports.
     player_playing: bool,
+    /// Set when a loadfile is issued, cleared when playback ends / mpv is gone.
+    /// It makes the embedded video child visible immediately instead of waiting
+    /// for the poll to observe `active` (a slow HLS can take a minute to report
+    /// the first frame, and a live stream may report no `duration` at all).
+    video_active: bool,
+    /// Whether the one-shot startup poster fill has been kicked off.
+    posters_started: bool,
     /// Idle-hide state machine driving the pill (resets on pointer move over it).
     player_idle: player_bar::IdleHide,
     /// Honest note from the player: missing mpv, a save result, or a control error.
@@ -510,6 +538,7 @@ impl AppView {
             search_focus,
             showcase: Showcase::default(),
             rec: Ok(None),
+            recs: Ok(Vec::new()),
             continue_rows: Ok(Vec::new()),
             speeds: Ok(Vec::new()),
             discover_chip: DiscoverChip::Movie,
@@ -527,6 +556,8 @@ impl AppView {
             player: None,
             player_state: None,
             player_playing: false,
+            video_active: false,
+            posters_started: false,
             player_idle: player_bar::IdleHide::new(),
             player_note: None,
             player_tick_started: false,
@@ -586,6 +617,7 @@ impl AppView {
             resolver_focus,
         };
         view.load();
+        view.ensure_posters(cx);
         view
     }
 
@@ -660,8 +692,8 @@ impl AppView {
             }
             self.video_placed = Some(pixels);
         }
-        // Visible only while something actually plays, or during the probe.
-        let want = self.player_playing || self.video_probe_secs.is_some();
+        // Visible while a load is active, actually playing, or during the probe.
+        let want = self.video_active || self.player_playing || self.video_probe_secs.is_some();
         let visible = match &self.video_host {
             VideoHost::Ready(h) => h.is_visible(),
             _ => false,
@@ -734,6 +766,7 @@ impl AppView {
                     }
                 }
                 self.rec = db::top_recommendation(&conn).map_err(|e| e.to_string());
+                self.recs = db::recommendations(&conn).map_err(|e| e.to_string());
                 self.continue_rows = db::continue_watching(&conn, 12).map_err(|e| e.to_string());
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
                 self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
@@ -780,6 +813,7 @@ impl AppView {
                 self.library = Err(e.clone());
                 self.progress.clear();
                 self.rec = Err(e.clone());
+                self.recs = Err(e.clone());
                 self.continue_rows = Err(e.clone());
                 self.speeds = Err(e.clone());
                 self.watchlist = Err(e.clone());
@@ -1162,6 +1196,18 @@ impl AppView {
     /// is ever faked. `history_upsert` runs when playback actually starts (the
     /// first active poll), through the U7 write gate.
     fn play_path(&mut self, path: String, cx: &mut Context<Self>) {
+        self.play_path_with_headers(path, None, cx);
+    }
+
+    /// [`Self::play_path`] with optional resolver `http-header-fields`
+    /// (`Referer: …,User-Agent: …`) set on mpv before the load, and cleared
+    /// when `headers` is `None` so a later local file never inherits them.
+    fn play_path_with_headers(
+        &mut self,
+        path: String,
+        headers: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let exe = player_bar::mpv_exe_path();
         if !exe.is_file() {
             if let Some(mut s) = self.player.take() {
@@ -1169,6 +1215,7 @@ impl AppView {
             }
             self.player_state = None;
             self.player_playing = false;
+            self.video_active = false;
             if let VideoHost::Ready(h) = &self.video_host {
                 h.hide();
             }
@@ -1189,13 +1236,15 @@ impl AppView {
                 Err(e) => {
                     self.player_state = None;
                     self.player_playing = false;
+                    self.video_active = false;
                     self.player_note = Some(format!("mpv: {e}"));
                     cx.notify();
                     return;
                 }
             },
         };
-        if let Err(e) = session.load(&path) {
+        let hdr = headers.as_deref().filter(|h| !h.trim().is_empty());
+        if let Err(e) = session.load_with_headers(&path, hdr) {
             self.player_note = Some(format!("load failed: {e}"));
             self.player = Some(session);
             cx.notify();
@@ -1204,6 +1253,11 @@ impl AppView {
         self.player = Some(session);
         self.player_state = None;
         self.player_playing = false; // confirmed by the poll tick, never assumed
+        // Show the embedded video child now: a slow resolver HLS can take well
+        // over a minute to report its first frame, and a live stream may never
+        // report `duration`; waiting on the poll left the picture hidden while
+        // mpv already played audio (the audio-only bug).
+        self.video_active = true;
         self.player_history_written = false;
         self.player_idle_ticks = 0;
         self.player_idle.pointer_over_bar();
@@ -1269,24 +1323,36 @@ impl AppView {
             size.height.as_f32() * scale,
             scale,
         );
-        // Build each hidden host with its own inbox. The inbox only collects a
+        // Build each resolver host with its own inbox. The inbox only collects a
         // page's *own* `window.ipc` chatter; the eval reply path is the WebView2
         // `evaluate_script_with_callback` handler, not IPC. `about:blank` is only
         // the initial page — the resolvers navigate their host themselves.
-        let build = |name: &str| -> Result<(Rc<WebviewHost>, IpcInbox), String> {
+        //
+        // Two things the Tauri resolver did that a plain hidden child host lacks:
+        //  * the source's **initialization script** (`nepu::INIT_JS` /
+        //    `movy::INIT_JS`) defines `__nepuReady`/`__nepuBrowse`/`__movyReady`
+        //    and the capture state machine, injected at document start in every
+        //    frame so it survives the post-challenge navigation;
+        //  * the host must be **visible** to a compositor: WebView2 suspends
+        //    rendering for a hidden view and Cloudflare's managed challenge never
+        //    clears. So the resolver hosts live in a visible popup window parked
+        //    off-screen at (-32000,-32000) (see `WebviewHost::build_offscreen`).
+        let _ = (hwnd, rect);
+        let build = |name: &str, init: &str| -> Result<(Rc<WebviewHost>, IpcInbox), String> {
             let inbox = IpcInbox::new();
             let opts = WebviewOpts {
                 user_agent: Some(RESOLVER_USER_AGENT.to_string()),
+                init_script: Some(init.to_string()),
                 ipc: Some(Box::new(inbox.handler())),
                 ..Default::default()
             };
-            let host = WebviewHost::build(hwnd, rect, "about:blank", opts)
+            let host = WebviewHost::build_offscreen("about:blank", opts)
                 .map_err(|e| format!("{name} webview host: {e}"))?;
             Ok((Rc::new(host), inbox))
         };
-        let (nepu, nepu_inbox) = build("nepu")?;
-        let (movy_seed, movy_seed_inbox) = build("movy-seed")?;
-        let (movy_lane, movy_lane_inbox) = build("movy-lane")?;
+        let (nepu, nepu_inbox) = build("nepu", galahub_core::nepu::INIT_JS)?;
+        let (movy_seed, movy_seed_inbox) = build("movy-seed", galahub_core::movy::INIT_JS)?;
+        let (movy_lane, movy_lane_inbox) = build("movy-lane", galahub_core::movy::INIT_JS)?;
         self.resolver_pump = Some(ResolverPump::new(
             nepu,
             movy_seed,
@@ -1408,9 +1474,16 @@ impl AppView {
                 svc.movy_seed_host = Some(Box::new(movy_seed));
                 svc.movy_lane_host = Some(Box::new(movy_lane));
                 svc.speeds = Some(Box::new(resolver_host::HubDbSpeeds::new()));
+                // Movy is keyed by a numeric TMDB id. Library rows only carry
+                // `nepu:<id>`, so look the title up on TMDB (the `tmdb_api_key`
+                // already in hub.db settings) when the caller has no id.
+                let tmdb = match &id {
+                    Some(x) => Some(x.clone()),
+                    None => tmdb_id_for(&q),
+                };
                 match episode {
-                    Some((s, e)) => svc.resolve_episode(&q, s, e),
-                    None => svc.resolve_movie(&q, id.as_deref()),
+                    Some((s, e)) => svc.resolve_episode_with_id(&q, s, e, tmdb.as_deref()),
+                    None => svc.resolve_movie(&q, tmdb.as_deref()),
                 }
             });
             let outcome = work.await;
@@ -1431,7 +1504,7 @@ impl AppView {
                 // outcome is otherwise only visible as a transient note.
                 eprintln!("[resolve] PLAYABLE {title}: {note}");
                 self.set_resolver_note(note);
-                self.play_path(url, cx);
+                self.play_path_with_headers(url, Some(headers), cx);
             }
             ResolveOutcome::Failed { attempts } => {
                 let note = failed_note(title, &attempts);
@@ -1596,7 +1669,11 @@ impl AppView {
                     let note = self.save_history_note(&st.path, st.position, st.duration, false);
                     self.player_note = Some(note);
                 }
-                if was && !now {
+                // End only after TWO consecutive idle polls: a single transient
+                // idle read must not tear down a stream that is still starting or
+                // briefly rebuffering (mpv reports `idle-active` while an HLS
+                // manifest is still connecting).
+                if was && !now && self.player_idle_ticks >= 2 {
                     // Playback ended: persist the last active position (this idle
                     // poll has already zeroed path/position/duration).
                     let mut ended =
@@ -1610,6 +1687,7 @@ impl AppView {
                             );
                         }
                     }
+                    self.video_active = false;
                     if let VideoHost::Ready(h) = &self.video_host {
                         h.hide();
                     }
@@ -1623,8 +1701,23 @@ impl AppView {
                     cx.notify();
                 }
                 // Keep polling while playing; while waiting for the first frame,
-                // poll only for the bounded grace window, then stop.
-                now || self.player_idle_ticks <= PLAYER_LOOP_IDLE_GRACE_TICKS
+                // poll through the bounded startup grace, then give up honestly.
+                let keep = now || self.player_idle_ticks <= PLAYER_LOOP_IDLE_GRACE_TICKS;
+                if !keep && self.video_active {
+                    // mpv never reported a loaded file within the window (a dead
+                    // manifest, a 403, an offline CDN): stop pretending and put
+                    // the child away rather than leave a black surface up.
+                    self.video_active = false;
+                    if let VideoHost::Ready(h) = &self.video_host {
+                        h.hide();
+                    }
+                    self.player_note =
+                        Some("Playback did not start (mpv stayed idle) — the source may be offline.".into());
+                    cx.notify();
+                    self.player_tick_started = false;
+                    return false;
+                }
+                keep
             }
             Some(Err(e)) => {
                 self.player_note = Some(format!("player: {e}"));
@@ -3925,32 +4018,6 @@ impl AppView {
         };
         col = col.child(hero);
 
-        // Source Hub tiles
-        let mut tiles = div().flex().flex_row().flex_wrap().gap(px(10.)).w(relative(1.));
-        for (i, tile) in home::SOURCE_TILES.iter().enumerate() {
-            let tile = *tile;
-            tiles = tiles.child(
-                div()
-                    .id(("src-tile", i))
-                    .flex().flex_col().gap(px(4.)).flex_1().min_w(px(150.))
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(linear_gradient(135., linear_color_stop(t.bg2, 0.), linear_color_stop(t.bg3, 1.)))
-                    .border_1()
-                    .border_color(t.border)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(t.accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = "sources";
-                        cx.notify();
-                    }))
-                    .child(div().text_size(px(18.)).text_color(t.accent).child(tile.glyph))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tile.label))
-                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(tile.note)),
-            );
-        }
-        col = col.child(self.home_section("SOURCE HUBS", tiles.into_any_element()));
-
         // Continue Watching
         let cont: AnyElement = match &self.continue_rows {
             Ok(rows) if rows.is_empty() => self.home_empty_card(
@@ -4033,6 +4100,121 @@ impl AppView {
             Err(msg) => self.home_error_card("Could not read watch_history", msg),
         };
         col = col.child(self.home_section("CONTINUE WATCHING", cont));
+
+        // Picked for you — the stored `recommendations` row set (newest run
+        // first). Real rows only; poster art from each row's `poster` TMDB URL
+        // (downloaded into the U8a store), gradient tile when a poster is not
+        // (yet) on disk. Clicking resolves the title through the source chain,
+        // or plays the stored NEPU `play_url` stream id when the row carries one.
+        let picked: AnyElement = match &self.recs {
+            Ok(recs) if recs.is_empty() => self.home_empty_card(
+                "",
+                "No picks stored yet. The recommender writes to the `recommendations` table in hub.db; until then there is nothing to suggest.",
+            ),
+            Ok(recs) => {
+                let mut row = div()
+                    .id("picked-scroll")
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.))
+                    .w(relative(1.))
+                    .overflow_x_scroll();
+                for (i, r) in recs.clone().into_iter().enumerate() {
+                    let art = r
+                        .poster
+                        .as_deref()
+                        .and_then(|u| art::poster_for_url(&self.art_root, u));
+                    let mut poster = div()
+                        .relative()
+                        .w(relative(1.))
+                        .aspect_ratio(2. / 3.)
+                        .rounded(px(theme::RADIUS_CARD))
+                        .overflow_hidden()
+                        .bg(linear_gradient(
+                            160.,
+                            linear_color_stop(t.bg3, 0.),
+                            linear_color_stop(t.bg2, 1.),
+                        ));
+                    match art {
+                        Some(file) => {
+                            poster = poster.child(
+                                img(file)
+                                    .absolute()
+                                    .top(px(0.))
+                                    .left(px(0.))
+                                    .w(relative(1.))
+                                    .h(relative(1.))
+                                    .object_fit(ObjectFit::Cover)
+                                    .image_cache(&self.art_cache),
+                            );
+                        }
+                        None => {
+                            poster = poster.flex().items_center().justify_center().child(
+                                div()
+                                    .text_size(px(theme::TEXT_TAG))
+                                    .text_color(t.text_faint)
+                                    .child(home::rec_source_label(&r.source)),
+                            );
+                        }
+                    }
+                    let play_url = r.play_url.clone().unwrap_or_default();
+                    let title = r.title.clone();
+                    row = row.child(
+                        div()
+                            .id(("picked", i))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .w(px(150.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_target(window, &play_url, &title, cx)
+                            }))
+                            .child(poster)
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(titles::display_title(&r.title)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(theme::RADIUS_PILL))
+                                            .bg(t.accent_soft)
+                                            .text_size(px(theme::TEXT_TAG))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .child(home::rec_source_label(&r.source)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(theme::TEXT_TAG))
+                                            .text_color(t.text_faint)
+                                            .line_clamp(2)
+                                            .child(r.reason.clone()),
+                                    ),
+                            ),
+                    );
+                }
+                row.into_any_element()
+            }
+            Err(msg) => self.home_error_card("Could not read recommendations", msg),
+        };
+        col = col.child(self.home_section("PICKED FOR YOU", picked));
 
         // Downloads row (A1-01): derived from the real queue state, never a
         // hard-coded "Nothing downloading".
@@ -5451,6 +5633,82 @@ impl AppView {
             .and_then(|m| m.get("tmdb_api_key"))
             .map(|v| !v.trim().is_empty() && v.trim() != posters::NOT_CONNECTED)
             .unwrap_or(false)
+    }
+
+    /// One-shot startup poster fill: download the on-disk art the cards need so
+    /// Library / Continue-Watching tiles and the Home picks show real posters
+    /// instead of the gradient placeholder. Seeds from the real hub.db
+    /// `poster_cache` rows (read-only) plus every recommendation's explicit TMDB
+    /// `poster` URL, downloads into `posters/w342/<stem>.jpg` (U8a store), then
+    /// reloads so the tiles pick up the files. **hub.db is opened read-only and
+    /// never written** — the poster-URL mapping for the picks comes from the
+    /// recommendation row itself, not a hub.db `poster_cache` insert. A title
+    /// with no TMDB poster keeps its honest placeholder (no invented art).
+    fn ensure_posters(&mut self, cx: &mut Context<Self>) {
+        if self.posters_started {
+            return;
+        }
+        self.posters_started = true;
+        let dir = match paths::default_db_path() {
+            Ok(p) => match p.parent() {
+                Some(d) => d.to_path_buf(),
+                None => return,
+            },
+            Err(_) => return,
+        };
+        let hub = dir.join(paths::DB_FILE);
+        let mut items: Vec<poster_store::PrefetchItem> = Vec::new();
+        let mut seen: std::collections::HashSet<(poster_store::ArtKind, String)> =
+            std::collections::HashSet::new();
+        if let Ok(conn) = db::open_read_only(&hub) {
+            if let Ok(seed) = poster_store::seed_from_hub(&conn) {
+                for it in seed {
+                    if seen.insert((it.kind, it.key.clone())) {
+                        items.push(it);
+                    }
+                }
+            }
+            if let Ok(recs) = db::recommendations(&conn) {
+                for r in recs {
+                    if let Some(url) = r.poster.as_deref() {
+                        if let Some(key) = poster_store::key_from_url(url) {
+                            let kind = poster_store::ArtKind::Poster;
+                            if seen.insert((kind, key.clone())) {
+                                items.push(poster_store::PrefetchItem {
+                                    key,
+                                    kind,
+                                    url: url.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let idx = poster_store::ArtIndex::open(
+                    &poster_store::index_db_path(&dir),
+                    &poster_store::posters_root(&dir),
+                )?;
+                poster_store::prefetch(
+                    &idx,
+                    &items,
+                    poster_store::DEFAULT_WORKERS,
+                    poster_store::now(),
+                )
+                .map(|_| ())
+            });
+            let _ = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.load();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Settings "Prefetch library posters" (U8c): seed the queue from the
@@ -7359,7 +7617,7 @@ mod tests {
         assert!(n.contains("cinejoy"), "{n}");
         assert!(n.contains("1080p"), "{n}");
         assert!(n.contains("cinejoy/light"), "{n}");
-        assert!(n.contains("does not forward them yet"), "{n}");
+        assert!(n.contains("forwarded to mpv"), "{n}");
 
         let none = playable_note(
             "Dune",

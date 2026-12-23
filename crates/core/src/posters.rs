@@ -15,7 +15,7 @@
 //! gradient placeholder; nothing is invented).
 
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -553,6 +553,266 @@ impl PosterStore {
             .map_err(|e| format!("backdrop title lookup: {e}"))?;
         Ok(from_poster.filter(|t| !t.trim().is_empty()))
     }
+
+    /// Record a known poster URL for `path` (status `ok`) so the app's art
+    /// resolver can map `path -> on-disk file`. Upsert; used by
+    /// [`fill_posters`] for explicit URLs (e.g. recommendation posters).
+    pub fn remember_poster(&self, path: &str, title: &str, url: &str) -> Result<(), String> {
+        self.ensure()?;
+        cache_put(self, POSTER_TABLE, path, title, Some(url))
+    }
+
+    /// Network-free poster URL for `path`, only when the hub.db row is `ok`
+    /// (a miss / absent row / query error yields `None`).
+    pub fn cached_poster_url(&self, path: &str) -> Option<String> {
+        cache_get(self, POSTER_TABLE, path).ok().flatten()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Poster cache fill (hub.db mapping + on-disk file in one call)
+// ---------------------------------------------------------------------------
+//
+// The GPUI port renders cards from ON-DISK files (`art::poster_for(keys,
+// data_dir, path)`) keyed by the hub.db `poster_cache` mapping. Nothing fills
+// that cache automatically, so [`fill_posters`] composes the two existing
+// halves:
+//
+//   1. resolve a TMDB w342 URL per item — an explicit URL (e.g. a
+//      recommendation's `poster`), else the hub.db `poster_cache` hit, else a
+//      `/search/multi` lookup by title ([`PosterStore::poster_fetch`]);
+//   2. download the URL into the on-disk store + index it
+//      ([`crate::poster_store`]), and record the `path -> URL` mapping in hub.db.
+//
+// Honest outcomes only: a real URL that downloads is `Filled`; art already on
+// disk is `Already`; TMDB finding nothing is `NoMatch`; any failure (missing
+// key, transport/HTTP, bad bytes, non-TMDB URL) is `Error` with its message.
+// Nothing is invented.
+
+/// One item the caller wants poster art for: a library path + title, or a
+/// recommendation path with an explicit poster URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillItem {
+    /// hub.db `poster_cache.path` — the library path (or source key) the card
+    /// is rendered for.
+    pub path: String,
+    /// Display title, used for the TMDB lookup when no URL is known.
+    pub title: String,
+    /// Explicit TMDB w342 poster URL (e.g. a recommendation's `poster`), else
+    /// `None` to use the hub cache / title lookup.
+    pub poster_url: Option<String>,
+}
+
+/// Per-item fill verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillOutcome {
+    /// A real image was downloaded and stored (index row `ok`, file on disk).
+    Filled,
+    /// Art was already present on disk for the resolved URL's key.
+    Already,
+    /// No usable poster (TMDB had no match, or a cached/known miss).
+    NoMatch,
+    /// A real failure: missing key, transport/HTTP error, bad bytes,
+    /// non-TMDB URL, or a write/index error.
+    Error,
+}
+
+/// Result for one [`FillItem`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillResult {
+    pub path: String,
+    pub outcome: FillOutcome,
+    /// TMDB image stem when a URL was resolved (the on-disk `posters/<size>/
+    /// <key>.jpg` name and the hub.db art key).
+    pub key: Option<String>,
+    /// On-disk image path when one exists (`Filled` / `Already`).
+    pub file: Option<PathBuf>,
+    /// The resolved poster URL, when one was found.
+    pub poster_url: Option<String>,
+    /// Real error text for `Error` outcomes (`None` otherwise).
+    pub error: Option<String>,
+}
+
+/// Keep the first item per `path` (stable order) — a library page can list the
+/// same path twice; filling it twice would just waste a download.
+pub fn dedupe_items(items: &[FillItem]) -> Vec<FillItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for it in items {
+        if seen.insert(it.path.as_str()) {
+            out.push(it.clone());
+        }
+    }
+    out
+}
+
+/// Art slot a TMDB image URL belongs to: `/w780/` is a backdrop, everything
+/// else (e.g. `/w342/`) is a poster.
+fn kind_for_url(url: &str) -> crate::poster_store::ArtKind {
+    if url.contains("/w780/") {
+        crate::poster_store::ArtKind::Backdrop
+    } else {
+        crate::poster_store::ArtKind::Poster
+    }
+}
+
+/// [`fill_posters`] with an injectable fetch seam (offline tests). Resolves
+/// URLs first (one batched `poster_fetch` for the items that need TMDB), then
+/// downloads/stores each item and returns one [`FillResult`] per unique path.
+pub fn fill_posters_with(
+    store: &PosterStore,
+    index: &crate::poster_store::ArtIndex,
+    items: &[FillItem],
+    now: i64,
+    fetcher: &dyn crate::poster_store::ArtFetcher,
+) -> Vec<FillResult> {
+    let items = dedupe_items(items);
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    // Step 1: resolve a poster URL per item (network-free when possible).
+    let mut urls: Vec<Option<String>> = vec![None; items.len()];
+    let mut resolve_err: Vec<Option<String>> = vec![None; items.len()];
+    let mut need_tmdb: Vec<usize> = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        let explicit = it.poster_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        if let Some(u) = explicit {
+            urls[i] = Some(u.to_string());
+        } else if let Some(u) = store.cached_poster_url(&it.path) {
+            urls[i] = Some(u);
+        } else {
+            need_tmdb.push(i);
+        }
+    }
+    if !need_tmdb.is_empty() {
+        let reqs: Vec<PosterReq> = need_tmdb
+            .iter()
+            .map(|&i| PosterReq { path: items[i].path.clone(), title: items[i].title.clone() })
+            .collect();
+        match store.poster_fetch(reqs) {
+            Ok(res) => {
+                for r in res {
+                    if let Some(i) = items.iter().position(|it| it.path == r.path) {
+                        if let Some(u) = r.poster_url {
+                            urls[i] = Some(u);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                for &i in &need_tmdb {
+                    resolve_err[i] = Some(e.clone());
+                }
+            }
+        }
+    }
+
+    // Step 2: download + index + record the hub mapping, one item at a time.
+    let mut out = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        let base = |outcome: FillOutcome| FillResult {
+            path: it.path.clone(),
+            outcome,
+            key: None,
+            file: None,
+            poster_url: None,
+            error: None,
+        };
+        if let Some(e) = &resolve_err[i] {
+            out.push(FillResult { error: Some(e.clone()), ..base(FillOutcome::Error) });
+            continue;
+        }
+        let Some(url) = urls[i].clone() else {
+            out.push(base(FillOutcome::NoMatch));
+            continue;
+        };
+        let Some(key) = crate::poster_store::key_from_url(&url) else {
+            out.push(FillResult {
+                poster_url: Some(url),
+                error: Some("not a TMDB image URL".into()),
+                ..base(FillOutcome::Error)
+            });
+            continue;
+        };
+        let kind = kind_for_url(&url);
+        // Record the path -> URL mapping so the app's art resolver can find the
+        // file (best-effort: a read-only / locked hub.db must not lose the art).
+        let _ = store.remember_poster(&it.path, &it.title, &url);
+
+        match index.file_for(kind, &key) {
+            Ok(Some(f)) => {
+                out.push(FillResult {
+                    key: Some(key),
+                    file: Some(f),
+                    poster_url: Some(url),
+                    ..base(FillOutcome::Already)
+                });
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                out.push(FillResult {
+                    key: Some(key),
+                    poster_url: Some(url),
+                    error: Some(e),
+                    ..base(FillOutcome::Error)
+                });
+                continue;
+            }
+        }
+        if matches!(index.fresh_miss(kind, &key, now), Ok(true)) {
+            out.push(FillResult { key: Some(key), poster_url: Some(url), ..base(FillOutcome::NoMatch) });
+            continue;
+        }
+        match fetcher.fetch(&url) {
+            Ok(bytes) => match index.put(kind, &key, &bytes, now) {
+                Ok(w) => out.push(FillResult {
+                    key: Some(key),
+                    file: Some(w.path),
+                    poster_url: Some(url),
+                    ..base(FillOutcome::Filled)
+                }),
+                Err(e) => out.push(FillResult {
+                    key: Some(key),
+                    poster_url: Some(url),
+                    error: Some(e),
+                    ..base(FillOutcome::Error)
+                }),
+            },
+            Err(crate::poster_store::FetchError::NotFound) => {
+                let _ = index.record_status(kind, &key, "miss", now);
+                out.push(FillResult { key: Some(key), poster_url: Some(url), ..base(FillOutcome::NoMatch) });
+            }
+            Err(crate::poster_store::FetchError::Retryable(e)) => out.push(FillResult {
+                key: Some(key),
+                poster_url: Some(url),
+                error: Some(e),
+                ..base(FillOutcome::Error)
+            }),
+        }
+    }
+    out
+}
+
+/// Fill poster art for `items`: resolve a TMDB poster per item, download it
+/// into the on-disk store under `<data dir>/posters/`, and record the
+/// `path -> URL` mapping in the hub.db `poster_cache` table. Blocking (real
+/// HTTP, bounded by the [`crate::poster_store`] rules) — call it from a
+/// background task off the UI thread. Returns one [`FillResult`] per unique
+/// path; nothing is fabricated.
+pub fn fill_posters(
+    store: &PosterStore,
+    index: &crate::poster_store::ArtIndex,
+    items: &[FillItem],
+) -> Vec<FillResult> {
+    fill_posters_with(
+        store,
+        index,
+        items,
+        crate::poster_store::now(),
+        &crate::poster_store::HttpFetcher::new(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +973,32 @@ fn tmdb_multi(
     }
     let body = resp.text().map_err(|e| format!("TMDB body: {e}"))?;
     pick_tmdb_result(&body, want)
+}
+
+/// TMDB id for a title (movie or TV) via `/search/multi` — for sources keyed
+/// by a numeric TMDB id (Movy). `key` is `settings.tmdb_api_key`; a blank key
+/// or an empty query yields `Ok(None)` (no request).
+pub fn tmdb_id_for_title(title: &str, key: &str) -> Result<Option<i64>, String> {
+    let q = clean_query(title);
+    let key = key.trim();
+    if q.is_empty() || key.is_empty() {
+        return Ok(None);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("TMDB client: {e}"))?;
+    let Some(r) = tmdb_multi(&q, None, key, &client)? else {
+        return Ok(None);
+    };
+    Ok(r.get("id").and_then(|v| v.as_i64()))
+}
+
+/// Pure: first usable TMDB id in a `/search/multi` body (mirrors
+/// [`tmdb_id_for_title`]'s selection so it can be unit-tested).
+pub fn pick_tmdb_id(body: &str) -> Result<Option<i64>, String> {
+    Ok(pick_tmdb_result(body, None)?
+        .and_then(|r| r.get("id").and_then(|v| v.as_i64())))
 }
 
 /// Pure: build episode metadata from a TVMaze `/singlesearch/shows` body.
@@ -1535,5 +1821,226 @@ mod tests {
         set_key(&s, "k");
         let res = s.backdrop_fetch(vec!["unknown:path".into()]).unwrap();
         assert_eq!(res, vec![BackdropRes { path: "unknown:path".into(), backdrop_url: None }]);
+    }
+}
+
+#[cfg(test)]
+mod tmdb_id_tests {
+    use super::*;
+
+    #[test]
+    fn pick_tmdb_id_skips_people_and_takes_first_title() {
+        let body = r#"{"results":[
+            {"media_type":"person","id":9,"name":"Someone"},
+            {"media_type":"movie","id":157336,"title":"Interstellar"},
+            {"media_type":"tv","id":1396,"name":"Breaking Bad"}
+        ]}"#;
+        assert_eq!(pick_tmdb_id(body).unwrap(), Some(157336));
+    }
+
+    #[test]
+    fn pick_tmdb_id_is_none_for_empty_results_or_bad_json_shapes() {
+        assert_eq!(pick_tmdb_id(r#"{"results":[]}"#).unwrap(), None);
+        assert_eq!(pick_tmdb_id(r#"{"results":[{"media_type":"movie","title":""}]}"#).unwrap(), None);
+        assert!(pick_tmdb_id("not json").is_err());
+    }
+
+    #[test]
+    fn tmdb_id_for_title_blank_key_or_query_makes_no_request() {
+        assert_eq!(tmdb_id_for_title("Interstellar", "   ").unwrap(), None);
+        assert_eq!(tmdb_id_for_title("   ", "key").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+    use crate::poster_store::{ArtFetcher, ArtIndex, ArtKind, FetchError};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "galahub_fill_{tag}_{}_{}",
+            std::process::id(),
+            crate::poster_store::now()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn store() -> PosterStore {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        PosterStore::new(conn)
+    }
+
+    fn jpeg(len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        v[0] = 0xFF;
+        v[1] = 0xD8;
+        v[2] = 0xFF;
+        v[3] = 0xE0;
+        v
+    }
+
+    fn url_for(key: &str) -> String {
+        format!("https://image.tmdb.org/t/p/w342/{key}.jpg")
+    }
+
+    struct FakeFetcher {
+        ok: Vec<(String, Vec<u8>)>,
+        missing: Vec<String>,
+        retry: Vec<String>,
+    }
+
+    impl ArtFetcher for FakeFetcher {
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+            if let Some((_, b)) = self.ok.iter().find(|(u, _)| u == url) {
+                return Ok(b.clone());
+            }
+            if self.missing.iter().any(|u| u == url) {
+                return Err(FetchError::NotFound);
+            }
+            if self.retry.iter().any(|u| u == url) {
+                return Err(FetchError::Retryable("HTTP 503".into()));
+            }
+            Err(FetchError::NotFound)
+        }
+    }
+
+    fn empty_fetcher() -> FakeFetcher {
+        FakeFetcher { ok: vec![], missing: vec![], retry: vec![] }
+    }
+
+    #[test]
+    fn dedupe_keeps_first_per_path_in_order_and_handles_empty() {
+        assert!(dedupe_items(&[]).is_empty());
+        let items = vec![
+            FillItem { path: "a".into(), title: "A".into(), poster_url: None },
+            FillItem { path: "b".into(), title: "B".into(), poster_url: None },
+            FillItem { path: "a".into(), title: "A2".into(), poster_url: Some("u".into()) },
+        ];
+        let d = dedupe_items(&items);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].title, "A", "first occurrence wins");
+        assert_eq!(d[1].path, "b");
+    }
+
+    #[test]
+    fn kind_for_url_splits_backdrops_from_posters() {
+        assert_eq!(kind_for_url("https://image.tmdb.org/t/p/w342/a.jpg"), ArtKind::Poster);
+        assert_eq!(kind_for_url("https://image.tmdb.org/t/p/w780/a.jpg"), ArtKind::Backdrop);
+        assert_eq!(kind_for_url("https://example.com/x.jpg"), ArtKind::Poster);
+    }
+
+    #[test]
+    fn fill_posters_empty_input_is_empty() {
+        let root = temp_dir("empty");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let s = store();
+        assert!(fill_posters_with(&s, &idx, &[], 1000, &empty_fetcher()).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fill_posters_resolves_downloads_dedupes_and_classifies() {
+        let root = temp_dir("main");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let s = store();
+        let u_fill = url_for("fillkey");
+        let u_missing = url_for("gonekey");
+        let u_retry = url_for("flakykey");
+        let u_already = url_for("alreadykey");
+        // One image already on disk from a previous run -> Already.
+        idx.put(ArtKind::Poster, "alreadykey", &jpeg(2000), 5).unwrap();
+
+        let items = vec![
+            FillItem { path: "nepu:fill".into(), title: "Fill".into(), poster_url: Some(u_fill.clone()) },
+            // Duplicate path -> deduped away.
+            FillItem { path: "nepu:fill".into(), title: "Fill dup".into(), poster_url: Some(u_fill.clone()) },
+            FillItem { path: "nepu:missing".into(), title: "Gone".into(), poster_url: Some(u_missing.clone()) },
+            FillItem { path: "nepu:retry".into(), title: "Flaky".into(), poster_url: Some(u_retry.clone()) },
+            FillItem { path: "nepu:badurl".into(), title: "Bad".into(), poster_url: Some("https://example.com/notmdb.jpg".into()) },
+            FillItem { path: "nepu:already".into(), title: "Already".into(), poster_url: Some(u_already.clone()) },
+        ];
+        let fake = FakeFetcher {
+            ok: vec![(u_fill.clone(), jpeg(2500))],
+            missing: vec![u_missing.clone()],
+            retry: vec![u_retry.clone()],
+        };
+        let out = fill_posters_with(&s, &idx, &items, 1000, &fake);
+        assert_eq!(out.len(), 5, "one result per unique path");
+        let by = |p: &str| out.iter().find(|r| r.path == p).expect(p);
+        assert_eq!(by("nepu:fill").outcome, FillOutcome::Filled);
+        assert_eq!(by("nepu:fill").key.as_deref(), Some("fillkey"));
+        let f = by("nepu:fill").file.clone().unwrap();
+        assert!(f.is_file());
+        assert!(f.ends_with("w342/fillkey.jpg"), "{f:?}");
+        assert_eq!(by("nepu:missing").outcome, FillOutcome::NoMatch);
+        assert!(idx.fresh_miss(ArtKind::Poster, "gonekey", 1000).unwrap());
+        assert_eq!(by("nepu:retry").outcome, FillOutcome::Error);
+        assert_eq!(by("nepu:retry").error.as_deref(), Some("HTTP 503"));
+        assert_eq!(by("nepu:badurl").outcome, FillOutcome::Error);
+        assert!(by("nepu:badurl").error.as_deref().unwrap().contains("not a TMDB image URL"));
+        assert_eq!(by("nepu:already").outcome, FillOutcome::Already);
+        assert!(by("nepu:already").file.as_ref().unwrap().is_file());
+        // The path -> URL mapping is recorded in hub.db.
+        assert_eq!(s.cached_poster_url("nepu:fill").as_deref(), Some(u_fill.as_str()));
+
+        // A second run finds the downloaded art on disk -> Already, no fetch.
+        let out2 = fill_posters_with(&s, &idx, &[items[0].clone()], 2000, &empty_fetcher());
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].outcome, FillOutcome::Already);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fill_posters_uses_hub_cache_offline_and_errors_without_key() {
+        let root = temp_dir("cache");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let s = store(); // no tmdb_api_key configured
+        let u = url_for("cachedkey");
+        // Pre-seed the hub mapping a previous run would have written.
+        s.remember_poster("lib:one", "One", &u).unwrap();
+        let fake = FakeFetcher { ok: vec![(u.clone(), jpeg(2000))], missing: vec![], retry: vec![] };
+        let out = fill_posters_with(
+            &s,
+            &idx,
+            &[
+                FillItem { path: "lib:one".into(), title: "One".into(), poster_url: None },
+                FillItem { path: "lib:two".into(), title: "Two".into(), poster_url: None },
+            ],
+            1000,
+            &fake,
+        );
+        // The hub-cached item resolves network-free (no TMDB key needed).
+        assert_eq!(out[0].outcome, FillOutcome::Filled);
+        assert!(out[0].file.as_ref().unwrap().is_file());
+        // The unknown item needs TMDB; with no key that is an honest error.
+        assert_eq!(out[1].outcome, FillOutcome::Error);
+        assert_eq!(out[1].error.as_deref(), Some(NOT_CONNECTED));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fill_posters_bad_bytes_are_an_error_not_fake_art() {
+        let root = temp_dir("badbytes");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let s = store();
+        let u = url_for("tinykey");
+        // Fetcher "succeeds" but the bytes are not a real JPEG -> index rejects.
+        let fake = FakeFetcher { ok: vec![(u.clone(), vec![1u8; 3000])], missing: vec![], retry: vec![] };
+        let out = fill_posters_with(
+            &s,
+            &idx,
+            &[FillItem { path: "p".into(), title: "T".into(), poster_url: Some(u) }],
+            1000,
+            &fake,
+        );
+        assert_eq!(out[0].outcome, FillOutcome::Error);
+        assert!(out[0].file.is_none());
+        assert!(idx.file_for(ArtKind::Poster, "tinykey").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

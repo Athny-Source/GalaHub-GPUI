@@ -164,6 +164,96 @@ mod platform {
     unsafe extern "system" {
         fn IsWindow(hwnd: isize) -> i32;
         fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut core::ffi::c_void,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn RegisterClassW(wc: *const WndClassW) -> u16;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        h_br_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    /// Off-screen **visible** top-level popup that hosts an "offscreen" resolver
+    /// WebView2 (Cloudflare's managed challenge needs a rendered webview; WebView2
+    /// suspends rendering for a hidden one — verified in the Tauri resolver).
+    /// WS_POPUP | WS_CLIPCHILDREN, 1024x768 logical, parked at (-32000, -32000).
+    fn create_offscreen_window() -> isize {
+        use std::sync::Once;
+        static REG: Once = Once::new();
+        const CLASS: &str = "GalaHubResolverOffscreen";
+        let class_w: Vec<u16> = CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w: Vec<u16> = "GalaHub resolver".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            REG.call_once(|| {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let wc = WndClassW {
+                    style: 0,
+                    lpfn_wnd_proc: Some(DefWindowProcW),
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: 0,
+                    h_cursor: 0,
+                    h_br_background: 0,
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: class_w.as_ptr(),
+                };
+                RegisterClassW(&wc);
+            });
+            let hinst = GetModuleHandleW(std::ptr::null());
+            // WS_POPUP | WS_CLIPCHILDREN
+            let style: u32 = 0x8000_0000 | 0x0200_0000;
+            // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            let ex: u32 = 0x0000_0080 | 0x0800_0000;
+            let hwnd = CreateWindowExW(
+                ex,
+                class_w.as_ptr(),
+                title_w.as_ptr(),
+                style,
+                -32000,
+                -32000,
+                100,
+                100,
+                0,
+                0,
+                hinst,
+                std::ptr::null_mut(),
+            );
+            if hwnd != 0 {
+                let scale = dpi_for(hwnd);
+                let pw = (1024.0 * scale).round() as i32;
+                let ph = (768.0 * scale).round() as i32;
+                // SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                SetWindowPos(hwnd, 0, -32000, -32000, pw, ph, 0x0004 | 0x0010 | 0x0040);
+            }
+            hwnd
+        }
     }
 
     /// Newtype so the raw HWND can be handed to wry as a `HasWindowHandle`.
@@ -205,6 +295,9 @@ mod platform {
         rect: Cell<Rect>,
         page_loads: Rc<Cell<u64>>,
         visible: Cell<bool>,
+        /// Off-screen popup HWND that hosts this view when built with
+        /// [`WebviewHost::build_offscreen`]; `0` for an in-window child host.
+        offscreen: Cell<isize>,
     }
 
     impl WebviewHost {
@@ -239,6 +332,7 @@ mod platform {
                 .with_bounds(bounds)
                 .with_background_color(background)
                 .with_visible(visible)
+                .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
                 .with_devtools(debug)
                 .with_on_page_load_handler(move |event, _url| {
                     if matches!(event, PageLoadEvent::Finished) {
@@ -267,7 +361,45 @@ mod platform {
                 rect: Cell::new(rect),
                 page_loads,
                 visible: Cell::new(visible),
+                offscreen: Cell::new(0),
             })
+        }
+
+        /// Build the view inside a **visible but off-screen** 1024x768 popup
+        /// window instead of the app's client area. Resolver pages that sit
+        /// behind a Cloudflare managed challenge (NEPU, Movy) only clear it in a
+        /// rendered WebView2: WebView2 suspends rendering for a hidden view, so
+        /// `with_visible(false)` sticks on "Just a moment…" forever. A visible
+        /// popup parked at (-32000, -32000) renders while staying out of the
+        /// user's way. The popup is destroyed with the host.
+        ///
+        /// Must be called on the GPUI main thread, like [`WebviewHost::build`].
+        #[doc(alias = "create_on_main_thread")]
+        pub fn build_offscreen(url: &str, opts: WebviewOpts) -> Result<Self, String> {
+            let popup = create_offscreen_window();
+            if popup == 0 {
+                return Err("CreateWindowExW failed for the off-screen resolver window".to_string());
+            }
+            let mut o = opts;
+            o.visible = true;
+            let rect = Rect { x: 0.0, y: 0.0, w: 1024.0, h: 768.0 };
+            let host = match Self::build(popup, rect, url, o) {
+                Ok(h) => h,
+                Err(e) => {
+                    unsafe {
+                        DestroyWindow(popup);
+                    }
+                    return Err(e);
+                }
+            };
+            host.offscreen.set(popup);
+            Ok(host)
+        }
+
+        /// The off-screen popup HWND hosting this view, or `0` when the view is
+        /// an in-window child host.
+        pub fn offscreen_hwnd(&self) -> isize {
+            self.offscreen.get()
         }
 
         fn with_view<T>(
@@ -412,6 +544,13 @@ mod platform {
             // and destroys its child HWND. Nothing is leaked, no HWND outlives the
             // host, and no second (leaked) handle lingers as in the Perseus spike.
             let _ = self.view.borrow_mut().take();
+            let popup = self.offscreen.get();
+            if popup != 0 {
+                unsafe {
+                    DestroyWindow(popup);
+                }
+                self.offscreen.set(0);
+            }
         }
     }
 }
@@ -439,6 +578,12 @@ mod platform {
             _opts: WebviewOpts,
         ) -> Result<Self, String> {
             Err(NOT_WINDOWS.to_string())
+        }
+        pub fn build_offscreen(_url: &str, _opts: WebviewOpts) -> Result<Self, String> {
+            Err(NOT_WINDOWS.to_string())
+        }
+        pub fn offscreen_hwnd(&self) -> isize {
+            0
         }
         pub fn eval(&self, _js: &str) -> Result<(), String> {
             Err(NOT_WINDOWS.to_string())

@@ -48,6 +48,16 @@ pub fn backdrop_for(keys: &ArtKeys, data_dir: &Path, path: &str) -> Option<PathB
     art_file(data_dir, ArtKind::Backdrop, key)
 }
 
+/// The poster file for an **explicit TMDB poster URL** (e.g. a recommendation's
+/// `poster` column), iff the U8a store already holds `posters/w342/<stem>.jpg`.
+/// The key is the URL's image stem ([`poster_store::key_from_url`]), so a
+/// recommendation needs no hub.db `poster_cache` row to render. Non-TMDB URLs
+/// and missing files yield `None` (honest placeholder).
+pub fn poster_for_url(data_dir: &Path, url: &str) -> Option<PathBuf> {
+    let key = poster_store::key_from_url(url)?;
+    art_file(data_dir, ArtKind::Poster, &key)
+}
+
 /// Extracted local cover art for a local file path:
 /// `posters/local/<sha1(path)[0..12]>.jpg` iff the file is really on disk.
 /// `None` for URLs and when no frame was extracted yet (honest placeholder).
@@ -255,6 +265,27 @@ impl ImageCache for ArtCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poster_url_lookup_uses_the_image_stem() {
+        let dir = temp_dir("urlposter");
+        std::fs::write(dir.join("posters").join("w342").join("8cdWjvZQUExUUTzyp4t6EDMubfO.jpg"), b"\xff\xd8\xff")
+            .unwrap();
+        assert_eq!(
+            poster_for_url(&dir, "https://image.tmdb.org/t/p/w342/8cdWjvZQUExUUTzyp4t6EDMubfO.jpg"),
+            Some(dir.join("posters").join("w342").join("8cdWjvZQUExUUTzyp4t6EDMubfO.jpg"))
+        );
+        // A w500 URL maps to the SAME w342 file (we store by image stem, not
+        // size) — only a non-TMDB URL or an undownloaded stem is None.
+        assert_eq!(
+            poster_for_url(&dir, "https://image.tmdb.org/t/p/w500/8cdWjvZQUExUUTzyp4t6EDMubfO.jpg"),
+            Some(dir.join("posters").join("w342").join("8cdWjvZQUExUUTzyp4t6EDMubfO.jpg"))
+        );
+        assert_eq!(poster_for_url(&dir, "https://example.com/x.jpg"), None);
+        // TMDB URL whose file is not downloaded yet -> placeholder
+        assert_eq!(poster_for_url(&dir, "https://image.tmdb.org/t/p/w342/notdownloaded.jpg"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn lru_caches_under_budget_and_evicts_least_recently_used() {

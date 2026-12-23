@@ -5,10 +5,14 @@ shell, crates/core = `galahub-core`), mapped from the Tauri original's checklist
 (`E:/MediaHub/docs/MANUAL-TEST-CHECKLIST.md`). It is the instrument to turn code
 reading into observed behaviour.
 
-- **Verified on:** **unverified — no click-through yet.** Every item below was
-  written from reading the GPUI source and its unit tests; **nothing has been
-  driven in the running window.** Default status is *untested*. Tick a line only
-  when you have actually seen it, and paste the real on-screen text on failure.
+- **Verified on:** **unverified as a whole — a partial live pass only.** Most
+  items below were written from reading the GPUI source and its unit tests; the
+  default status is *untested*. A live pass on **2026-12-23 (evening)** did observe
+  the specific items ticked `[x]` below — embedded mpv playback of a local file,
+  the non-blocking resolve chain with its per-source failure note, the NEPU
+  `Playable 1080p` resolve, and the honest *writes are disabled* note. Everything
+  still unticked is unverified. Tick a line only when you have actually seen it,
+  and paste the real on-screen text on failure.
 - **Wired-by-code notes** of the form `(wired: file:fn)` mean the behaviour is
   implemented and reachable in the source — still **not** a pass; a pass needs the
   window observed.
@@ -30,9 +34,11 @@ reading into observed behaviour.
   `hub.db.bak-<timestamp>` next to it. With the gate closed, every write control
   only prints an honest "nothing saved" note and the file is untouched.
   (`wired: writes::WriteGate::from_env`, `shell.rs`).
-- **Not vendored yet:** `vendor/mpv/mpv.exe`, `yt-dlp` and `ffmpeg` are **not** in
-  the repo. Playback and downloads therefore report honestly "not found" — that is
-  the expected result today, not a bug.
+- **Binaries (as of 2026-12-23):** `vendor/mpv/mpv.exe` (v0.42.0 shinchiro build)
+  plus `d3dcompiler_43.dll`, and `tools/yt-dlp.exe` / `tools/ffmpeg.exe` /
+  `tools/ffprobe.exe`, are now present locally but **gitignored** (not committed to
+  the repo). Playback, downloads and local cover-art extraction therefore work on
+  this machine; on a fresh clone without them each reports an honest "not found".
 
 Each line reads *action → expected visible result*.
 
@@ -44,14 +50,16 @@ Each line reads *action → expected visible result*.
 - [ ] Read the top strip. → Left reads `GALA HUB / <TAB>` (e.g. `GALA HUB / MOVIES`); right is a search field reading "Search your library…". (wired: `shell.rs:render_top_strip`)
 - [ ] Click the search field, type a title fragment. → The Library/chip walls re-query the real hub.db live; click again and press Esc → the field clears. (wired: `shell.rs:on_search_key` → `db::list_library_page`)
 - [ ] Open the window when `%APPDATA%/media-hub/hub.db` is missing/renamed. → Each page shows the explicit "Could not read hub.db" card with the real error and the path — never a blank panel. (wired: `shell.rs:render_library` error arm)
-- [ ] (Optional) Run `cargo run -p galahub-gpui -- --probe 5`. → The shell opens, logs `[video-probe] child hwnd=… rect=…` (or an honest `host failed`), and quits after 5 s. (wired: `shell.rs:probe_secs_from_args`, `sync_video_host`)
+- [x] (Optional) Run `cargo run -p galahub-gpui -- --probe 5`. → **Verified live 2026-12-23:** the shell opened, logged `[video-probe] child hwnd=… parent=… wid=--wid=… rect=…` and quit after the timeout (`done after 3s — quitting`, exit 0). (wired: `shell.rs:probe_secs_from_args`, `sync_video_host`)
 
 ## 2. Home
 
 - [ ] Open Home. → A "LIBRARY SPOTLIGHT" hero shows the real top `recommendations` row (title, source tag, picked date, reason) or an honest empty card. (wired: `shell.rs:render_home` → `db::top_recommendation`)
 - [ ] Check the hero art. → A warm navy→gold gradient (or the real backdrop when U8 has one); the footnote says the gradient stands in until artwork arrives — no fake image. (wired: `shell.rs:render_showcase`, `art::backdrop_for`)
-- [ ] Look at "SOURCE HUBS". → Six tiles (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV) each with glyph + note; clicking any opens the Sources page. (wired: `home.rs:SOURCE_TILES`)
+- [ ] Look at "SOURCE HUBS". → **Removed:** Home no longer shows the six SOURCE HUBS tiles (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV); the row is gone from the page. (was `home.rs:SOURCE_TILES`, `shell.rs:render_home`)
+- [ ] Look under "CONTINUE WATCHING". → A new **"PICKED FOR YOU"** row is present below Continue Watching (poster cards with a source tag and a one-line reason); it did not exist when this checklist was first written. (wired: `shell.rs:render_home`)
 - [ ] Look at "CONTINUE WATCHING". → Real unfinished `watch_history` rows with a progress bar/percent, or the honest "Nothing in progress" card. Play button starts playback. (wired: `shell.rs:render_home` → `db::continue_watching`, `play_path`)
+- [ ] Confirm posters appear automatically. → Home, Library and Discover cards draw real poster art as soon as the poster cache holds it — no manual refresh or restart. (wired: `shell.rs:poster_tile`, `art::poster_for`)
 - [ ] Read the footer. → A live CPU/RAM line from Win32 counters (or an honest unavailable label). (wired: `home::cpu_ram_line`)
 
 ## 3. Calendar
@@ -97,14 +105,16 @@ Each line reads *action → expected visible result*.
 
 ## 8. Sources
 
-- [ ] Open Sources. → An honest placeholder card: "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4." (wired: `shell.rs:render_main` else-branch)
-- [ ] Confirm no source is reachable from this page. → No resolver UI is drawn; nothing pretends to search a source yet (expected today).
+- [ ] Open Sources. → A real sources page: source cards + per-source pages over hub.db / arbitration data (real `source_speed` lanes) — no longer a placeholder. (wired: `sources_ui.rs`, `shell.rs:render_sources` / `render_source_page`)
+- [ ] Open a source page (e.g. NEPU). → Its real cards/lanes are drawn; the interactive resolver is wired (see §15). (wired: `shell.rs:render_source_page`, `resolver_host.rs`)
+- [ ] Confirm catalog / meta / sub sub-pages are not drawn. → Those remain unported (expected gap).
 
 ## 9. Downloads
 
-- [ ] Open Downloads. → Honest placeholder: the download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view. (wired: `shell.rs:render_main` else-branch)
-- [ ] Confirm no job rows / speeds / percentages appear. → The view invents nothing (expected today).
-- [ ] (Reference only) Note that `downloads_ui.rs` / `downloads_service.rs` / `sources_ui.rs` are still one-line "wired in the M4b wave" placeholders.
+- [ ] Open Downloads. → A real `DownloadsService` view: QueueView sections + controls (pause/resume/cancel/retry/prioritize), lazy spawn + 500 ms poll; an honest yt-dlp-missing panel when the binary is absent. (wired: `downloads_ui.rs`, `downloads_service.rs`, `shell.rs` Downloads tab)
+- [ ] Confirm the view invents nothing. → An empty queue reads honestly; no fake job rows, speeds or percentages.
+- [ ] Discover hover ⇩ download. → Enqueues a direct-URL download row. (wired: `shell.rs:render_discover_card`)
+- [ ] (Reference only) Not wired: the Tauri auto-download watcher (`autodl`) and per-episode season queueing UI.
 
 ## 10. Settings
 
@@ -119,16 +129,19 @@ Each line reads *action → expected visible result*.
 
 ## 11. Playback
 
-- [ ] PLAY a card / Continue-watching row with **no** `vendor/mpv/mpv.exe`. → An honest note naming the exact path ("mpv not found at <path> — playback is unavailable until vendor/mpv/mpv.exe is present."). The player pill stays hidden. (wired: `shell.rs:play_path`, `player_bar::missing_mpv_note`)
-- [ ] (With mpv vendored) PLAY a title. → mpv spawns with `--wid=<child HWND>`; the pill appears only once mpv actually reports playback (never assumed). (wired: `shell.rs:play_path`, `sync_video_host`, `MpvWindow::create`)
+- [ ] PLAY a card / Continue-watching row when `vendor/mpv/mpv.exe` is **absent**. → An honest note naming the exact path ("mpv not found at <path> — playback is unavailable until vendor/mpv/mpv.exe is present.") and the player pill stays hidden. (mpv.exe is now present locally, so this is a negative test only.) (wired: `shell.rs:play_path`, `player_bar::missing_mpv_note`)
+- [x] PLAY a local file (mpv vendored). → **Verified live 2026-12-23:** mpv spawns with `--wid=<child HWND>` and the local clip's **picture plays full-size in the embedded child window**; the app stays responsive throughout. (wired: `shell.rs:play_path`, `sync_video_host`, `MpvWindow::create`)
+- [ ] PLAY a **resolved stream**. → The video picture is visibly rendered inside the window during the stream. **Currently failing — audio only:** when the resolver hands mpv a slow HLS manifest on a throttling/307-redirecting host the child can stay hidden even though mpv is playing (the start-of-stream is not yet confirmed to paint). (wired: `shell.rs:sync_video_host`; `PLAYER_LOOP_IDLE_GRACE_TICKS` raised to 150 s so the child outlasts a slow connect)
+- [ ] PLAY a **resolved stream with source headers**. → mpv is handed the source's `Referer`/`User-Agent` via `http-header-fields` before the load (and headers are cleared for a later local file); the resolve note ends "source headers (Referer/User-Agent) forwarded to mpv". (wired: `shell.rs:play_path_with_headers`, `player::PlayerSession::load_with_headers`)
 - [ ] While playing, watch the pill. → It auto-hides after 3 s of no pointer movement over it and reappears on hover. It never paints while nothing is playing. (wired: `player_bar::IdleHide`, `theme::PLAYER_IDLE_HIDE_SECS = 3.0`)
 - [ ] Use pill controls. → ⏮/⏭ seek ±10 s, ⏸/▶ toggles pause, −/+ change volume (read back from mpv, shown "vol N" or "vol --"), ⛶ toggles fullscreen. (wired: `shell.rs:render_player_pill`)
 - [ ] Click PiP / 3D / Amb / Split. → Each prints an honest "not wired yet — lands with a later MP item" note; no fake toggle. (wired: `shell.rs:render_player_pill`)
-- [ ] Hover the video area while the child window is up. → The native mpv child window tracks the GPUI client rect on resize; it is shown only while playing (or during `--probe`). (wired: `shell.rs:sync_video_host`, `mpv_window::video_rect`)
+- [x] Watch the "playback ended" transition. → **Verified live 2026-12-23:** when a clip ends, the pill/child transitions back out honestly (no stuck "playing" state); the app stayed responsive. (wired: `shell.rs` player poll loop)
+- [ ] Hover the video area while the child window is up. → The native mpv child window tracks the GPUI client rect on resize (physical px, DPI-scaled); it is shown only while playing (or during `--probe`). (wired: `shell.rs:sync_video_host`, `mpv_window::video_rect`)
 
 ## 12. Resume / history
 
-- [ ] Play something with `GALAHUB_ALLOW_WRITES` unset. → The note reads "…writes are disabled — set GALAHUB_ALLOW_WRITES=1 and restart to record watch_history (hub.db untouched)." (wired: `shell.rs:save_history_note`, `player_bar::HISTORY_GATE_OFF_NOTE`)
+- [x] Play something with `GALAHUB_ALLOW_WRITES` unset. → **Verified live 2026-12-23:** the note reads "…writes are disabled — set GALAHUB_ALLOW_WRITES=1 and restart to record watch_history (hub.db untouched)." (wired: `shell.rs:save_history_note`, `player_bar::HISTORY_GATE_OFF_NOTE`)
 - [ ] Play something with the gate open. → On the start transition a note shows "watch_history row #N, pre-write backup hub.db.bak-<ts>"; a row is inserted via `history_upsert`. (wired: `shell.rs:save_history_note`, `writes::history_upsert`)
 - [ ] After a gated play, return to Home/Library. → Continue-watching and progress bars reflect the new row only after a reload (no optimistic UI). (wired: `shell.rs:load`)
 - [ ] Confirm progress state survives a relaunch. → Re-open the app; progress read back from hub.db is unchanged (no duplicate rows). (wired: `db::watch_progress`)
@@ -149,32 +162,40 @@ Each line reads *action → expected visible result*.
 
 ## 15. Sources / resolvers
 
-- [ ] Look for a NEPU / Cinejoy / Movy search UI. → None exists yet: the SOURCES pane only displays lanes; there is no resolver. (expected today)
-- [ ] Confirm the wry WebView2 host is not reachable. → `webview.rs` (`WebviewHost`) is compiled and unit-tested but **has no shell caller**, so no embedded source page is ever created. (wired: `webview.rs` only; no caller in `shell.rs`)
-- [ ] Confirm the pane's footer names the gap. → "Resolvers (NEPU, Cinejoy, Movy) arrive with the WebView2 host in M4…". (wired: `shell.rs:render_discover_pane`)
+- [x] Confirm the resolve chain runs and does not block the UI. → **Verified live 2026-12-23:** clicking ▶ on a non-direct row (Home Continue / Library card) shows the note `Resolving "…" via Cinejoy → Movy → NEPU…` and the window stays responsive (no hang, `IsHungAppWindow` 0) while it works. (wired: `shell.rs:resolve_and_play`, `resolver_host.rs:ResolverPump`)
+- [x] On failure, read the note. → **Verified live 2026-12-23:** an honest per-source failure list, e.g. `Resolve "…" failed — cinejoy: HTTP 502 · movy: a numeric tmdb id is required · nepu: cloudflare-challenge: page not ready after 90s — Cloudflare challenge not cleared`; also logged as `[resolve] FAILED …`. Each source fails for a real, reported reason. (wired: `shell.rs:failed_note`)
+- [x] On success, read the note. → A NEPU resolve returned **Playable 1080p** after the INIT_JS + visible off-screen host fix; the note reads `Resolved "…" via … (1080p) … — source headers (Referer/User-Agent) forwarded to mpv`, logged as `[resolve] PLAYABLE …`. (wired: `shell.rs:playable_note`, `webview.rs:WebviewHost::build_offscreen`, `nepu::INIT_JS`)
+- [ ] Look for the resolver UI. → Discover **PLAY** and the NEPU / Movy / Cinejoy / Stremio resolve buttons are wired to the resolver; there is no standalone source-search box. (wired: `shell.rs:resolve_and_play`)
+- [ ] Confirm the WebView2 host is now built. → Three **visible, off-screen** popup hosts (`build_offscreen`: `WS_POPUP` parked at (-32000,-32000), background throttling disabled) each carry the source's `INIT_JS` at document start. The host is visible to the compositor on purpose — a fully hidden WebView2 suspends rendering and Cloudflare's managed challenge never clears. (wired: `webview.rs:WebviewHost::build_offscreen`, `shell.rs:build` closure)
+- [ ] Confirm source headers reach mpv. → A resolved stream's `Referer`/`User-Agent` are forwarded to mpv via `http-header-fields` before the load (see §11). (wired: `shell.rs:play_path_with_headers`, `player::load_with_headers`)
+- [ ] Confirm the pane's footer no longer names the M4 gap. → The Discover SOURCES pane no longer says "Resolvers … arrive with the WebView2 host in M4"; source statuses mirror the Sources tab. (wired: `shell.rs:render_discover_pane`)
 
 ## 16. Downloads / arbitration
 
 - [ ] Read the Settings DOWNLOADS & SOURCE ARBITRATION card. → Real `settings` rows (masked); the priority / slow-lane / cap / concurrency controls reflect stored values or documented defaults. (wired: `shell.rs:render_settings`)
-- [ ] Trigger a slow-lane scenario. → The design rule is documented (amber "slow lane" chip when only the slow lane remains and ETA > 60 min); the chip cannot be exercised until the download queue is wired. (wired: `settings::SLOW_LANE_NOTE` only)
-- [ ] Confirm no download ever runs. → yt-dlp is not vendored and the queue is not wired, so nothing downloads and nothing reports a fake speed. (expected today)
+- [ ] Trigger a slow-lane scenario. → The design rule is documented (amber "slow lane" chip when only the slow lane remains and ETA > 60 min); the download queue is now wired, so a slow NEPU-only job can show the chip. (wired: `settings::SLOW_LANE_NOTE`, `downloads_service.rs`)
+- [ ] Confirm no download runs against the real hub.db without the write gate. → Per-job rows enqueue/download through the wired service; nothing reports a fake speed. (wired: `downloads_service.rs`)
 
 ## Known not-yet-wired (do not file as bugs)
 
-- **`vendor/mpv/mpv.exe`, `yt-dlp`, `ffmpeg` are not vendored** in the repo. Playback,
-  downloads, and local cover-art extraction honestly report "not found" until they are
-  present. This is expected, not a defect.
-- **The wry / WebView2 resolver host is not wired into the shell.** `webview.rs` exists
-  and passes its unit tests, but nothing in `shell.rs` constructs a `WebviewHost`, so no
-  embedded source page, no NEPU/Cinejoy/Movy search, and no resolver runs yet (M4).
-- **Downloads queue UI is not wired.** `downloads_ui.rs` and `downloads_service.rs` are
-  one-line "wired in the M4b wave" placeholders; the core runner (P8) is ported but not
-  connected to the view. Downloads and Home show honest empty states.
-- **Sources page is a placeholder card** (`shell.rs:render_main` else-branch); no source
-  page is drawn.
-- **Poster art / backdrops depend on the poster cache being populated.** When U8 has no
-  file for a path, tiles show "no poster yet" and banners show a gradient — deliberate,
-  no fake imagery.
+- **Binaries are present locally but gitignored.** `vendor/mpv/mpv.exe` (+ `d3dcompiler_43.dll`)
+  and `tools/yt-dlp.exe` / `tools/ffmpeg.exe` / `tools/ffprobe.exe` exist on this machine
+  but are **not committed**, so on a fresh clone playback, downloads and local
+  cover-art extraction honestly report "not found". Expected, not a defect.
+- **The wry / WebView2 resolver host is now wired into the shell** (`resolver_host.rs`
+  `ResolverWebviews` + `webview.rs:WebviewHost::build_offscreen`; three visible,
+  off-screen popup hosts carrying the source `INIT_JS`). NEPU / Cinejoy / Movy / Stremio
+  resolve run live; **still open:** NEPU's Cloudflare challenge does not always clear, and
+  a resolved stream currently paints **audio only** (picture not confirmed). Live-verified
+  2026-12-23.
+- **Downloads queue UI is wired** (`downloads_ui.rs` QueueView + `downloads_service.rs`
+  facade + the Downloads tab). Still not wired: the Tauri auto-download watcher (`autodl`)
+  and per-episode season queueing UI.
+- **Sources page is real** (`sources_ui.rs` + `shell.rs:render_sources`); the catalog /
+  meta / sub sub-pages are not ported.
+- **Poster art / backdrops depend on the poster cache being populated.** When the cache
+  has no file for a path, tiles show "no poster yet" and banners show a gradient —
+  deliberate, no fake imagery.
 - **Only the Navy "stream" theme is ported**; the 10 reference themes are listed as not
   ported and cannot be selected here.
 - **PiP / 3D / Ambient / Split player buttons are honest stubs** — each names the later

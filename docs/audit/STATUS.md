@@ -63,3 +63,16 @@ Still open / next:
 - **Movy needs a numeric TMDB id** — library rows store `nepu:<id>` only, so title-only resolves always skip Movy; pass a resolved TMDB id when available.
 - **Cinejoy returned HTTP 502** at test time (may be upstream/transient — re-test).
 - mpv still receives no source `Referer`/`User-Agent` headers from a resolved stream (`play_path` takes a path only).
+
+
+## Resolver + playback fixes (2026-12-23 23:xx)
+
+Fixed the 22:05 live failures; re-verified live.
+- **NEPU Cloudflare cleared.** Root cause was GPUI-port gaps: hosts built hidden + with **no `init_script`** (`nepu::INIT_JS`/`movy::INIT_JS` never injected → `__nepuReady` undefined) and a hidden WebView2 suspends rendering. Now built with `WebviewHost::build_offscreen` (visible popup at (-32000,-32000), throttling disabled) + the source `INIT_JS`. Live: `[resolve] PLAYABLE … via nepu (1080p) from nepu/nepu-resolver` (3×).
+- **Source headers forwarded to mpv:** `PlayerSession::load_with_headers` sets `http-header-fields` before `loadfile`; live-confirmed on the running mpv.
+- **Audio-only, no video → fixed:** best-effort `poll()` + `video_active`-gated child visibility + `WS_VISIBLE` child creation + 150 s startup grace + 2-idle-tick end. Live: `GalaHubMpvChildView` visible during NEPU playback (was hidden).
+- **Posters:** one-shot startup fill downloads recommendation posters + hub cache rows into the U8a store; live: 11 files.
+- **Home:** Source Hubs removed; "PICKED FOR YOU" added from `db::recommendations`.
+- **Cinejoy** resolves live again (oracle intermittent); **Movy** TMDB-id wiring landed but not live-verified.
+- Gate: core 490/3 ignored, app 217, zero warnings.
+- Still open: live Movy resolve; Cinejoy `enc-dec.app` oracle flakiness; the OS capture path does not include the DXGI-composited mpv child in a per-window grab (full-screen/vision captures showed the picture, a window-handle grab did not).

@@ -157,9 +157,24 @@ impl PlayerSession {
         self.ipc.loadfile(path, LoadMode::Replace)
     }
 
-    /// Ask mpv for the current state. `active: false` only when mpv reports
-    /// `idle-active`; otherwise every property must answer or the error is
-    /// surfaced.
+    /// Load `path` after setting mpv's `http-header-fields` to `headers` (the
+    /// `Referer: …,User-Agent: …` string a resolver produced for a guarded
+    /// stream). `None`/empty **clears** any headers a previous load set, so a
+    /// local file or a different source never inherits stale ones.
+    pub fn load_with_headers(&mut self, path: &str, headers: Option<&str>) -> Result<(), String> {
+        let h = headers.unwrap_or("").trim().to_string();
+        self.ipc.set_property("http-header-fields", serde_json::json!(h))?;
+        self.ipc.loadfile(path, LoadMode::Replace)
+    }
+
+    /// Ask mpv for the current state. Only `idle-active` is fatal (mpv gone /
+    /// unresponsive): once it answers `false` the file is loaded and playing, so
+    /// the rest are read **best-effort**. A live/HLS stream legitimately has
+    /// `duration` / `time-pos` / `path` still unavailable for a moment right
+    /// after the first frame; requiring them made `poll()` error out and left
+    /// `player_playing` false, so the embedded video child was never shown even
+    /// though mpv was playing audio (the audio-only bug). Missing values fall
+    /// back to honest defaults (0.0 / false / "") — `active` is never faked.
     pub fn poll(&mut self) -> Result<PlayState, String> {
         let idle = self.ipc.get_bool("idle-active")?;
         if idle {
@@ -174,11 +189,11 @@ impl PlayerSession {
         }
         Ok(PlayState {
             active: true,
-            path: self.ipc.get_string("path")?,
-            position: self.ipc.time_pos()?,
-            duration: self.ipc.duration()?,
-            paused: self.ipc.pause()?,
-            volume: self.ipc.volume()?,
+            path: self.ipc.get_string("path").unwrap_or_default(),
+            position: self.ipc.time_pos().unwrap_or(0.0),
+            duration: self.ipc.duration().unwrap_or(0.0),
+            paused: self.ipc.pause().unwrap_or(false),
+            volume: self.ipc.volume().unwrap_or(0.0),
         })
     }
 
@@ -427,6 +442,32 @@ mod tests {
         assert_eq!(st.progress(), 0.0);
         let s_ = sent.lock().unwrap();
         assert_eq!(s_[0]["command"], json!(["loadfile", "C:/videos/a b.mkv", "replace"]));
+    }
+
+    #[test]
+    fn poll_is_best_effort_when_a_live_stream_has_no_duration_or_position() {
+        // A live/HLS stream answers idle-active=false while duration / time-pos /
+        // path are still unavailable. poll() must still report active (so the
+        // embedded video child is shown) with honest empty/zero defaults — never
+        // an error that leaves `player_playing` stuck false (the audio-only bug).
+        let (ipc, props, _sent) = SimPipe::new();
+        {
+            let mut p = props.lock().unwrap();
+            p.insert("idle-active".into(), json!(false));
+            p.remove("duration");
+            p.remove("time-pos");
+            p.remove("path");
+            p.remove("pause");
+            p.remove("volume");
+        }
+        let mut s = PlayerSession::with_ipc(ipc, "galahub-mpv-test");
+        let st = s.poll().unwrap();
+        assert!(st.active, "active follows idle-active only");
+        assert_eq!(st.duration, 0.0);
+        assert_eq!(st.position, 0.0);
+        assert_eq!(st.path, "");
+        assert!(!st.paused);
+        assert_eq!(st.volume, 0.0);
     }
 
     #[test]

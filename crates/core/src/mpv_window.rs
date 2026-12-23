@@ -9,8 +9,10 @@
 //!   * [`video_rect`] (pure) — the video region inside the client area: right of
 //!     the 64px rail, below the 54px top strip, above the 72px reserved for the
 //!     floating player bar (MP3). Logical px scaled by the window's DPI factor.
-//!   * [`MpvWindow`] (win32) — `CreateWindowExW(WS_CHILD | WS_CLIPCHILDREN)`
-//!     under the GPUI window's HWND, hidden at creation; [`MpvWindow::show`] /
+//!   * [`MpvWindow`] (win32) — `CreateWindowExW(WS_CHILD | WS_CLIPCHILDREN |
+//!     WS_VISIBLE)` under the GPUI window's HWND, **visible at creation** so mpv's
+//!     `--wid` has a rendered window to attach to (a hidden child rendered
+//!     nowhere — the audio-only bug); [`MpvWindow::show`] /
 //!     [`MpvWindow::hide`], [`MpvWindow::set_rect`], [`MpvWindow::wid_arg`]
 //!     (`--wid=<hwnd>` for the mpv spawn in MP3). Dropping it destroys the child.
 //!
@@ -206,8 +208,10 @@ mod platform {
 
     /// The mpv video host child window inside a parent HWND.
     ///
-    /// Created hidden (`WS_CHILD`, no `WS_VISIBLE`) so it never covers the UI
-    /// while nothing plays. Not `Clone`; dropping destroys the HWND.
+    /// Created **visible** (`WS_CHILD | WS_VISIBLE`, 100x100) so mpv's `--wid`
+    /// attaches its video output; the shell's first `sync_video_host` moves it to
+    /// the video rect and hides it again while nothing plays. Not `Clone`;
+    /// dropping destroys the HWND.
     pub struct MpvWindow {
         hwnd: isize,
         parent: isize,
@@ -229,11 +233,17 @@ mod platform {
                     0,
                     class_name.as_ptr(),
                     title.as_ptr(),
-                    WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    // WS_VISIBLE at creation: mpv's `--wid` needs a window that is
+                    // already visible to attach its video output; a hidden child
+                    // (the old `WS_CHILD`-only style) left mpv rendering nowhere.
+                    // 100x100 (non-degenerate) matches the reference; the first
+                    // sync_video_host moves it to the video rect and hides it
+                    // again when nothing plays.
+                    WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VISIBLE,
                     0,
                     0,
-                    1,
-                    1,
+                    100,
+                    100,
                     parent,
                     0,
                     hinstance,
@@ -516,13 +526,16 @@ mod win32_tests {
     }
 
     #[test]
-    fn child_is_created_hidden_under_the_parent() {
+    fn child_is_created_visible_under_the_parent() {
+        // WS_VISIBLE at creation so mpv's `--wid` attaches its video output (a
+        // hidden child rendered nowhere — the audio-only bug); the first
+        // sync_video_host moves it and hides it while nothing plays.
         let parent = TestParent::new();
         let child = MpvWindow::create(parent.hwnd).expect("create child");
         assert_ne!(child.hwnd(), 0);
         assert_eq!(child.parent(), parent.hwnd);
         assert_eq!(child.get_parent(), parent.hwnd);
-        assert!(!child.is_visible());
+        assert!(child.is_visible());
         assert_eq!(child.wid_arg(), format!("--wid={}", child.hwnd()));
     }
 
@@ -530,11 +543,11 @@ mod win32_tests {
     fn show_and_hide_toggle_visibility() {
         let parent = TestParent::new();
         let child = MpvWindow::create(parent.hwnd).expect("create child");
+        assert!(child.is_visible(), "created visible for mpv --wid");
+        child.hide();
         assert!(!child.is_visible());
         child.show();
         assert!(child.is_visible());
-        child.hide();
-        assert!(!child.is_visible());
         child.show();
         child.show();
         assert!(child.is_visible());

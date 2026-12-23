@@ -13,6 +13,21 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 
 ---
 
+> **Refresher note (2026-12-23 23:20):** after a live pass and fix wave, three areas
+> changed. 1) **Home:** the "SOURCE HUBS" tile row was **removed** and a
+> **"Picked-for-you"** row added; posters now render automatically from the cache on
+> Home/Library/Discover. 2) **Resolvers:** the WebView2 host is now **wired** into the
+> shell — not the old hidden child but a **visible off-screen popup**
+> (`webview.rs:WebviewHost::build_offscreen`, `WS_POPUP` at (-32000,-32000), background
+> throttling disabled) carrying the source `INIT_JS` at document start — and resolve runs
+> **non-blocking** (`resolver_host.rs:ResolverPump`, drained by a GPUI timer). 3)
+> **Playback:** a resolved stream's `Referer`/`User-Agent` are now forwarded to mpv via
+> `http-header-fields` (`shell.rs:play_path_with_headers`). The 7 `host-only` rows below
+> are now **"host wired, live-unverified"** rather than "host missing"; bucket counts are
+> unchanged. Live-verified that day: embedded mpv playback, the non-blocking resolve
+> chain + per-source failure list, and a NEPU `Playable 1080p` resolve; a resolved
+> stream still paints **audio only** (picture not yet confirmed).
+>
 > **Refresher note (2026-12-23 17:05):** the pages table rows for Sources and Downloads were updated after the M4b wave (sources_ui.rs / downloads_service.rs / downloads_ui.rs / resolver_host.rs). Command-matrix counts and the gaps list below are from the 16:26 audit and still treat those modules as not-yet where they were stubs; the 'not-yet' bucket is therefore a slight overcount.
 
 ## (a) User-facing pages / routes
@@ -22,17 +37,17 @@ palette exposes ~24 `NavId`s. GPUI rail is 9 items (`shell.rs:113 NAV`).
 
 | Tauri page (route) | GPUI page | Status | Evidence (file:fn) |
 |---|---|---|---|
-| Home (`home`) | Home | ported | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `system::system_snapshot`) |
+| Home (`home`) | Home | ported (updated 23:20) | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `system::system_snapshot`); **SOURCE HUBS row removed**, **Picked-for-you** row added; posters auto-render from the cache |
 | Calendar (`calendar`) | Calendar | ported | `shell.rs:render_calendar` + `releases.rs` (month math, watchlist rows) |
 | Library (`library`, incl. Playlists tab) | Library | partial — wall/chips/showcase ported; **Playlists tab not ported** | `shell.rs:render_library`, `library.rs`; no `core::playlists` |
-| Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; **resolver search/download not wired** | `shell.rs:render_discover`, `discover.rs` |
+| Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; resolver PLAY wired (see Sources row) | `shell.rs:render_discover`, `discover.rs` |
 | TV (`tv`) | TV | partial — poster wall + chips from local `library_items` heuristics; no source browse | `shell.rs:render_tab_page(tv=true)`, `browse.rs` |
 | Anime (`anime`) | Anime | partial — same shape as TV | `shell.rs:render_tab_page(tv=false)`, `browse.rs` |
-| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported (updated 17:05)**: real source cards + per-source pages over hub.db/arbitration data; interactive WebView2 resolvers wired in W2-D (live-unverified); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_sources` / `render_source_page`; `resolver_host.rs` |
+| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported**: real source cards + per-source pages over hub.db/arbitration data; interactive WebView2 resolvers wired (**visible off-screen host + `INIT_JS`, non-blocking pump; live-verified 2026-12-23**); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_sources` / `render_source_page`; `resolver_host.rs`; `webview.rs:WebviewHost::build_offscreen` |
 | Downloads (`downloads`) | Downloads | **ported (updated 17:05)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; Discover direct-URL download enqueue | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
 | Settings (`settings`, incl. Plugins tab) | Settings | partial — read-only cards, gated writes, poster cache; **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs` |
 | Search (`search`) | — (top-strip field) | partial — library-only search via `db::list_library_page`; no dedicated page | `shell.rs:render_top_strip` |
-| Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `player.rs`, `mpv_window.rs` |
+| Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; resolved-stream header forwarding (`http-header-fields`); embedded **picture** live-verified for local files, **audio-only** for resolved streams; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `play_path_with_headers`, `player.rs`, `mpv_window.rs` |
 | Stats (`hub` → WatchStats / ReleaseWatcher) | — | not ported | no GPUI page; `releases.rs` covers calendar only |
 | Torrents (`torrents`) | — | not ported (torrent engine absent, see gaps) | `torrent.rs` Tauri-only |
 | Misc / Launcher (`launcher` → Clipboard/Notes/Tasks/RSS) | — | not ported | `launcher.rs`, `rss_watch.rs` Tauri-only |
@@ -42,7 +57,7 @@ palette exposes ~24 `NavId`s. GPUI rail is 9 items (`shell.rs:113 NAV`).
 
 Notes: many Tauri "pages" are in-page tab strips (Discover hosts 10 source tabs;
 Launch is 4 tabs). GPUI collapses the discover sources into a single `sources`
-destination that is still a placeholder.
+destination (now a real sources page with per-source sub-pages, not a placeholder).
 
 ---
 
@@ -53,8 +68,10 @@ destination that is still a placeholder.
 **not-yet 202**.
 
 Legend: `P` = ported (a `galahub-core`/app fn with equivalent behaviour exists),
-`H` = host-only (core logic ported but needs the wry WebView2 host, not yet wired
-into `shell.rs`), `D` = dropped intentionally, `N` = not-yet (no core fn yet).
+`H` = host-wired but live-unverified (core logic ported and the WebView2 host is now
+built into the shell — visible off-screen popup + `INIT_JS`, non-blocking pump — but the
+live resolution is not yet confirmed for every source), `D` = dropped intentionally,
+`N` = not-yet (no core fn yet).
 All `P` mappings are to functions verified present in `crates/core/src/<mod>.rs`
 or `crates/app/src/`.
 
@@ -126,14 +143,14 @@ or `crates/app/src/`.
 - mediakeys_get, mediakeys_set → N
 
 ### movy.rs (3) — H 1, N 2
-- movy_resolve → H (`core::movy::resolve_title`/`resolve_episode` ported; needs `SeedProvider`/wry host — SRC3) 
+- movy_resolve → H (`core::movy::resolve_title`/`resolve_episode` ported; host **wired** — off-screen visible WebView2 + `movy::INIT_JS`; needs a numeric TMDB id, now looked up via `tmdb_api_key` — SRC3)
 - movy_play, movy_download → N (host + player/downloads wiring; W2-D/W2-C)
 
 ### mpv.rs (4) — P 4
 - media_prefs_get → `core::mpv_ipc::media_prefs_from_settings` · media_prefs_set → `apply_media_prefs` · sub_delay_get → `MpvIpc::sub_delay` · sub_delay_set → `MpvIpc::set_sub_delay` (P)
 
 ### nepu.rs (11) — H 6, P 2, N 3
-- nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (need `ResolverHost`; SRC2/SRC4 → W2-D)
+- nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (host **wired**: off-screen visible WebView2 + `INIT_JS`, non-blocking; live-unverified — Cloudflare challenge does not always clear)
 - nepu_domain_status → `core::nepu::DomainManager::build_status` · nepu_set_domain → `DomainManager::set_domain` (P)
 - nepu_autoplay_get, nepu_autoplay_set, nepu_download → N
 
@@ -219,15 +236,22 @@ or `crates/app/src/`.
 
 ## (c) Honest gaps (derived from code, not aspirational)
 
-- **Vendor binaries not in the repo.** `paths.rs` drops the source's `vendor/mpv` /
-  `tools/yt-dlp.exe` existence checks; `player_bar::mpv_exe_path` + `missing_mpv_note`
-  handle a missing `mpv.exe` honestly; `poster_store::ffmpeg_bin`/`extract_frame`
-  expect `ffmpeg`. No binary is vendored → playback, local-art extraction and yt-dlp
-  downloads can't run until the binaries ship.
-- **WebView2 host not wired.** `crates/app/src/webview.rs` (wry 0.58) exists and is
-  tested but is *not* built into `shell.rs`; no `ResolverHost`/`SeedProvider` impls →
-  NEPU, Movy, and the interactive source pages cannot run (SRC4/SRC1 → W2-D). The 7
-  `H` commands above are the visible surface of this gap.
+- **Vendor binaries.** `paths.rs` drops the source's `vendor/mpv` / `tools/yt-dlp.exe`
+  existence checks; `player_bar::mpv_exe_path` + `missing_mpv_note` handle a missing
+  `mpv.exe` honestly; `poster_store::ffmpeg_bin`/`extract_frame` expect `ffmpeg`. As of
+  2026-12-23 the binaries (`mpv.exe` v0.42.0 + `d3dcompiler_43.dll`, `yt-dlp.exe`,
+  `ffmpeg.exe`, `ffprobe.exe`) are present locally under `vendor/mpv/` and `tools/` but
+  **gitignored** — playback, local-art extraction and downloads run here; a fresh clone
+  without them reports "not found" honestly.
+- **WebView2 resolver host — now wired.** `crates/app/src/webview.rs` (wry 0.58) is
+  built into `shell.rs`: three **visible off-screen** popup hosts
+  (`WebviewHost::build_offscreen`, `WS_POPUP` at (-32000,-32000), background throttling
+  disabled) carry the source `INIT_JS`, and resolve is **non-blocking**
+  (`resolver_host.rs:ResolverPump`, GPUI-timer drained). The 7 `H` commands above are
+  now host-wired, live-unverified. **Remaining:** NEPU's Cloudflare challenge does not
+  always clear, and a resolved stream paints **audio only** (picture not confirmed);
+  mpv header forwarding (`http-header-fields`) landed, so guarded streams get
+  `Referer`/`User-Agent`.
 - **Torrent engine.** `torrent.rs` and `stremio_torrent.rs` are Tauri-only; no core
   port. Stremio's torrent streams carry the honest note "needs a debrid service (not
   integrated)". 9 commands not ported.

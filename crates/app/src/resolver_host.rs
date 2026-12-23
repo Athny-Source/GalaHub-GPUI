@@ -791,10 +791,24 @@ impl ResolverService {
     /// Movy needs a numeric TMDB id, which this signature does not carry, so the
     /// Movy attempt reports an honest "needs a tmdb id" error.
     pub fn resolve_episode(&mut self, show: &str, season: u32, episode: u32) -> ResolveOutcome {
+        self.resolve_episode_with_id(show, season, episode, None)
+    }
+
+    /// [`ResolverService::resolve_episode`] plus an optional numeric TMDB (or
+    /// `tt…` IMDb) id, so Movy can resolve the episode too instead of reporting
+    /// "needs a numeric tmdb id".
+    pub fn resolve_episode_with_id(
+        &mut self,
+        show: &str,
+        season: u32,
+        episode: u32,
+        tmdb_or_imdb: Option<&str>,
+    ) -> ResolveOutcome {
         let s = show.to_string();
+        let id = tmdb_or_imdb.map(|x| x.to_string());
         self.orchestrate(
             |svc| svc.try_cinejoy_episode(&s, season, episode),
-            |svc| svc.try_movy_episode(&s, season, episode),
+            |svc| svc.try_movy_episode(&s, season, episode, id.as_deref()),
             |svc| svc.try_nepu_episode(&s, season, episode),
         )
     }
@@ -1022,18 +1036,25 @@ impl ResolverService {
         self.movy_resolve(&req)
     }
 
-    fn try_movy_episode(&mut self, show: &str, season: u32, episode: u32) -> Result<Vec<Gathered>, String> {
+    fn try_movy_episode(
+        &mut self,
+        show: &str,
+        season: u32,
+        episode: u32,
+        id: Option<&str>,
+    ) -> Result<Vec<Gathered>, String> {
+        let tmdb = parse_tmdb(id).ok_or_else(|| {
+            "movy: an episode resolve needs a numeric tmdb id; none was provided".to_string()
+        })?;
         let req = MovyRequest {
-            tmdb_id: 0,
+            tmdb_id: tmdb,
             media_type: Some("tv".to_string()),
             title: Some(show.to_string()),
             season: Some(season as i64),
             episode: Some(episode as i64),
+            imdb_id: if is_imdb(id) { id.map(|s| s.trim().to_string()) } else { None },
             ..Default::default()
         };
-        if req.tmdb_id <= 0 {
-            return Err("movy: an episode resolve needs a numeric tmdb id; none was provided".to_string());
-        }
         self.movy_resolve(&req)
     }
 

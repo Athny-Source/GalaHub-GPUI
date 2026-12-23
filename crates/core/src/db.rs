@@ -334,6 +334,42 @@ pub fn top_recommendation(conn: &Connection) -> Result<Option<Recommendation>, D
     }
 }
 
+/// ALL stored picks, newest run first — the Home "Picked for you" lane.
+/// Same order as the Tauri recommender (`created_at DESC, id ASC`) that
+/// [`top_recommendation`] reads with `LIMIT 1`; the optional `poster` /
+/// `play_url` / `play_stream_id` columns are tolerated via [`has_column`]. An
+/// empty OR absent `recommendations` table yields an empty Vec (never an
+/// error, same contract as [`top_recommendation`]); a broken schema (a table
+/// missing a required column) is an honest error.
+pub fn recommendations(conn: &Connection) -> Result<Vec<Recommendation>, DbError> {
+    let poster = if has_column(conn, "recommendations", "poster") { "poster" } else { "NULL" };
+    let play_url = if has_column(conn, "recommendations", "play_url") { "play_url" } else { "NULL" };
+    let stream = if has_column(conn, "recommendations", "play_stream_id") { "play_stream_id" } else { "NULL" };
+    let sql = format!(
+        "SELECT id, title, reason, source, {poster}, created_at, {play_url}, {stream} FROM recommendations ORDER BY created_at DESC, id ASC"
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(e) => return Err(DbError::Query(e.to_string())),
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Recommendation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                reason: r.get(2)?,
+                source: r.get(3)?,
+                poster: r.get(4)?,
+                created_at: r.get(5)?,
+                play_url: r.get(6)?,
+                play_stream_id: r.get(7)?,
+            })
+        })
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| DbError::Query(e.to_string()))
+}
+
 /// "Continue watching" rows: the newest `watch_history` row per path that is
 /// actually in progress — `position_sec > 0`, not `completed`, and under 95%
 /// watched (the reference Dashboard's `continueWatching` filter). Newest
@@ -826,6 +862,70 @@ mod tests {
         assert_eq!(r.poster, None);
         assert_eq!(r.play_url, None);
         assert_eq!(r.play_stream_id, None);
+    }
+
+    #[test]
+    fn recommendations_are_newest_run_first_with_id_tiebreak() {
+        let c = rec_fixture();
+        let rows = recommendations(&c).unwrap();
+        // created_at DESC (2000, 2000, 1000), then id ASC within the run.
+        assert_eq!(
+            rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            vec!["Top Pick", "Second Pick", "Old Pick"]
+        );
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 3, 1]);
+        assert_eq!(rows[0].source, "taste");
+        assert_eq!(rows[0].poster.as_deref(), Some("https://img/top.jpg"));
+        // The NEPU-release row's play columns are read too.
+        let rel = rows.iter().find(|r| r.title == "Second Pick").unwrap();
+        assert_eq!(rel.play_url.as_deref(), Some("https://nepu/x"));
+        assert_eq!(rel.play_stream_id.as_deref(), Some("1574163"));
+        assert_eq!(rel.poster, None);
+        assert_eq!(rows[2].created_at, 1000);
+    }
+
+    #[test]
+    fn recommendations_tolerate_missing_optional_columns_and_missing_table() {
+        // Old schema (no poster/play columns): still reads, with None extras.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                reason TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL);
+             INSERT INTO recommendations VALUES (1, 'Legacy', 'old db', 'library', 42);",
+        )
+        .unwrap();
+        let rows = recommendations(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Legacy");
+        assert_eq!(rows[0].poster, None);
+        assert_eq!(rows[0].play_url, None);
+        assert_eq!(rows[0].play_stream_id, None);
+
+        // Empty table -> empty Vec, not an error.
+        let empty = Connection::open_in_memory().unwrap();
+        empty
+            .execute_batch(
+                "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                    reason TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        assert!(recommendations(&empty).unwrap().is_empty());
+
+        // No table at all -> honest empty Vec (same contract as top_recommendation).
+        let bare = Connection::open_in_memory().unwrap();
+        assert!(recommendations(&bare).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recommendations_broken_schema_is_an_honest_error() {
+        // A table missing the required `title`/`reason` columns -> prepare fails.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL);
+             INSERT INTO recommendations VALUES (1, 10);",
+        )
+        .unwrap();
+        assert!(matches!(recommendations(&c), Err(DbError::Query(_))));
     }
 
     #[test]
