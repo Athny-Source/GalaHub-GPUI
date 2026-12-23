@@ -6,19 +6,26 @@
 //! `docs/PORT-PLAN.md` for the order and the rules.
 
 pub mod adblock;
+pub mod arbitration;
+pub mod archiveorg;
 pub mod cinejoy;
 pub mod db;
 pub mod downloads;
 pub mod downloads_glue;
 pub mod downloads_runner;
+pub mod iptv;
 pub mod movy;
 pub mod mpv_ipc;
 pub mod mpv_window;
+pub mod nepu;
 pub mod organize;
 pub mod paths;
 pub mod player;
+pub mod plutotv;
 pub mod poster_store;
 pub mod posters;
+pub mod stremio;
 pub mod subtitles;
 pub mod system;
+pub mod twitch;
 pub mod writes;

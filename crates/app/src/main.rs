@@ -5,10 +5,12 @@ mod browse;
 mod discover;
 mod home;
 mod library;
+mod player_bar;
 mod releases;
 mod settings;
 mod shell;
 mod theme;
+mod webview;
 
 use gpui_kit::{
     AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px,
