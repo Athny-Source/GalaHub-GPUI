@@ -16,7 +16,12 @@ use gpui_kit::{
 };
 
 fn main() {
-    gpui_kit::application().run(|cx| {
+    // MP2 manual visual check: `--probe [secs]` opens the shell, shows the
+    // native mpv child window for N seconds and quits.
+    let args: Vec<String> = std::env::args().collect();
+    let probe = shell::probe_secs_from_args(&args);
+
+    gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
 
         let options = WindowOptions {
@@ -31,7 +36,7 @@ fn main() {
             ..Default::default()
         };
 
-        let view = cx.new(|cx| shell::AppView::new(cx));
+        let view = cx.new(|cx| shell::AppView::new(cx).with_probe(probe));
         gpui_kit::open_window(options, cx, move |_, _| view).detach_and_log_err(cx);
     });
 }

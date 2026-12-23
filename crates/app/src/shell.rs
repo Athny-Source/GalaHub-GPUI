@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
 };
+use galahub_core::mpv_window::{self, MpvWindow};
 use galahub_core::paths;
 use galahub_core::posters;
 use galahub_core::poster_store;
@@ -127,6 +128,39 @@ pub fn page_tag(page: &'static str) -> String {
     }
 }
 
+/// MP2: the win32 child window that hosts mpv's video output. `Pending` until
+/// the first render reads the GPUI window's HWND; `Failed` carries the honest
+/// reason (visible in the probe log, never a fake "playing" state).
+enum VideoHost {
+    Pending,
+    Failed(String),
+    Ready(MpvWindow),
+}
+
+/// Parse `--probe [secs]` / `--probe=secs` from the command line (MP2 manual
+/// visual check): opens the shell, shows the hidden video child window, and
+/// quits after `secs` (default 5, clamped 1..=600). `None` = normal run.
+pub fn probe_secs_from_args(args: &[String]) -> Option<u64> {
+    let mut found = false;
+    let mut secs: u64 = 5;
+    for (i, a) in args.iter().enumerate() {
+        if a == "--probe" {
+            found = true;
+            if let Some(next) = args.get(i + 1) {
+                if let Ok(n) = next.parse::<u64>() {
+                    secs = n;
+                }
+            }
+        } else if let Some(rest) = a.strip_prefix("--probe=") {
+            found = true;
+            if let Ok(n) = rest.parse::<u64>() {
+                secs = n;
+            }
+        }
+    }
+    found.then(|| secs.clamp(1, 600))
+}
+
 pub struct AppView {
     theme: Theme,
     page: &'static str,
@@ -193,6 +227,14 @@ pub struct AppView {
     /// the last result note.
     local_art: Option<(usize, usize)>,
     local_art_note: Option<String>,
+    /// MP2: the mpv video child window host + its last placed rect (physical
+    /// px) so a resize only calls MoveWindow when the rect actually changed.
+    video_host: VideoHost,
+    video_placed: Option<(i32, i32, i32, i32)>,
+    /// `--probe` seconds: show the child window and quit after N s (manual
+    /// visual check of the embedding). `None` in normal runs.
+    video_probe_secs: Option<u64>,
+    video_probe_reported: bool,
 }
 
 impl AppView {
@@ -236,9 +278,117 @@ impl AppView {
             prefetch_note: None,
             local_art: None,
             local_art_note: None,
+            video_host: VideoHost::Pending,
+            video_placed: None,
+            video_probe_secs: None,
+            video_probe_reported: false,
         };
         view.load();
         view
+    }
+
+    /// Record (and log once) why the mpv child window could not be hosted.
+    fn set_video_failed(&mut self, why: impl Into<String>) {
+        let why = why.into();
+        eprintln!("[video-host] mpv child window unavailable: {why}");
+        self.video_host = VideoHost::Failed(why);
+    }
+
+    /// `--probe N`: show the hidden mpv video child window and quit after N s.
+    pub fn with_probe(mut self, secs: Option<u64>) -> Self {
+        self.video_probe_secs = secs;
+        self
+    }
+
+    /// MP2: keep the native mpv child window attached to this GPUI window.
+    /// Creates it once (hidden) from the window Win32 HWND, moves it to the
+    /// video rect (`mpv_window::video_rect`) whenever the client size changes,
+    /// and shows it only while playing — or during a `--probe` run. A failure
+    /// is recorded honestly and never faked (nothing pretends to play).
+    fn sync_video_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        if let VideoHost::Failed(why) = &self.video_host {
+            if self.video_probe_secs.is_some() && !self.video_probe_reported {
+                self.video_probe_reported = true;
+                eprintln!("[video-probe] host failed: {why}");
+            }
+            return;
+        }
+        if let VideoHost::Pending = &self.video_host {
+            let hwnd = match window.window_handle() {
+                Ok(h) => match h.as_raw() {
+                    RawWindowHandle::Win32(w) => w.hwnd.get(),
+                    _ => {
+                        self.set_video_failed("window handle is not a Win32 HWND");
+                        return;
+                    }
+                },
+                Err(e) => {
+                    self.set_video_failed(format!("window handle unavailable: {e:?}"));
+                    return;
+                }
+            };
+            match MpvWindow::create(hwnd) {
+                Ok(w) => self.video_host = VideoHost::Ready(w),
+                Err(e) => {
+                    self.set_video_failed(e);
+                    return;
+                }
+            }
+        }
+        let VideoHost::Ready(host) = &self.video_host else {
+            return;
+        };
+        let size = window.viewport_size();
+        let scale = window.scale_factor();
+        let rect = mpv_window::video_rect(size.width.as_f32(), size.height.as_f32(), scale);
+        let pixels = rect.to_pixels();
+        if self.video_placed != Some(pixels) {
+            if let Err(e) = host.set_rect(rect) {
+                eprintln!("[video-host] mpv child window unavailable: {e}");
+                self.video_host = VideoHost::Failed(e);
+                return;
+            }
+            self.video_placed = Some(pixels);
+        }
+        // Visible only while something actually plays, or during the probe.
+        let want = self.player_playing || self.video_probe_secs.is_some();
+        let visible = match &self.video_host {
+            VideoHost::Ready(h) => h.is_visible(),
+            _ => false,
+        };
+        if want != visible {
+            if let VideoHost::Ready(h) = &self.video_host {
+                if want {
+                    h.show();
+                } else {
+                    h.hide();
+                }
+            }
+        }
+        if let Some(secs) = self.video_probe_secs {
+            if !self.video_probe_reported {
+                self.video_probe_reported = true;
+                if let VideoHost::Ready(h) = &self.video_host {
+                    eprintln!(
+                        "[video-probe] child hwnd=0x{:x} parent=0x{:x} wid={} rect={:?} showing {}s",
+                        h.hwnd(),
+                        h.parent(),
+                        h.wid_arg(),
+                        pixels,
+                        secs
+                    );
+                }
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(secs))
+                        .await;
+                    eprintln!("[video-probe] done after {secs}s — quitting");
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        }
     }
 
     /// (Re)read hub.db read-only: paged/search rows + per-path progress, the
@@ -3510,6 +3660,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_video_host(window, cx);
         let t = self.theme.clone();
         let rail = self.render_rail(cx);
         let main = self.render_main(window, cx);
@@ -3535,6 +3686,27 @@ impl Render for AppView {
 mod tests {
     use super::*;
     use crate::theme::player_bar_visible;
+
+    #[test]
+    fn probe_flag_parses_seconds_and_defaults() {
+        let v = |a: &[&str]| -> Option<u64> {
+            probe_secs_from_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(v(&["galahub-gpui"]), None);
+        assert_eq!(v(&["galahub-gpui", "--probe"]), Some(5));
+        assert_eq!(v(&["galahub-gpui", "--probe", "2"]), Some(2));
+        assert_eq!(v(&["galahub-gpui", "--probe=3"]), Some(3));
+        assert_eq!(v(&["galahub-gpui", "--probe", "abc"]), Some(5));
+        assert_eq!(v(&["galahub-gpui", "--probe", "0"]), Some(1));
+        assert_eq!(v(&["galahub-gpui", "--probe", "9999"]), Some(600));
+    }
+
+    #[test]
+    fn video_rect_constants_mirror_the_theme() {
+        assert_eq!(mpv_window::RAIL_W, theme::RAIL_W);
+        assert_eq!(mpv_window::TOP_STRIP_H, 54.0);
+        assert_eq!(mpv_window::BAR_RESERVE_H, 72.0);
+    }
 
     #[test]
     fn rail_matches_locked_destinations() {

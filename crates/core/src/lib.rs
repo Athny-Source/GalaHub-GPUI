@@ -13,6 +13,7 @@ pub mod downloads_glue;
 pub mod downloads_runner;
 pub mod movy;
 pub mod mpv_ipc;
+pub mod mpv_window;
 pub mod organize;
 pub mod paths;
 pub mod poster_store;

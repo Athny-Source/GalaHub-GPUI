@@ -1918,6 +1918,7 @@ version = "0.1.0"
 dependencies = [
  "galahub-core",
  "gpui-kit",
+ "raw-window-handle",
  "serde",
  "serde_json",
 ]

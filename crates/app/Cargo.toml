@@ -13,3 +13,4 @@ gpui-kit = "1.0"
 galahub-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
+raw-window-handle = "0.6"
