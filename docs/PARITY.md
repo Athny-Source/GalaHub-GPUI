@@ -1,0 +1,279 @@
+# GalaHub — Tauri → GPUI parity matrix (AUDIT1)
+
+Read-only audit. Source of truth for the port: the Tauri app at `E:/MediaHub`
+(Rust `src-tauri/src`, React `src`). Target: `D:/GalaHub-GPUI`
+(`crates/core` = `galahub-core`, `crates/app` = `galahub-gpui`).
+Statuses are derived from code that exists today, cross-checked against
+`AUTOLOOP.md` (authoritative done/open list) and `docs/PORT-PLAN.md`.
+Nothing here is ticked unless a real function/view backs it; unproven mappings
+say "unverified".
+
+Status legend for pages: **ported** · **partial** (works, says what's missing) ·
+**not ported** · **dropped** (owner decision).
+
+---
+
+## (a) User-facing pages / routes
+
+Tauri rail (`src/components/Sidebar.tsx` `RAIL_PRIMARY`) is 8 items; the command
+palette exposes ~24 `NavId`s. GPUI rail is 9 items (`shell.rs:113 NAV`).
+
+| Tauri page (route) | GPUI page | Status | Evidence (file:fn) |
+|---|---|---|---|
+| Home (`home`) | Home | ported | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `system::system_snapshot`) |
+| Calendar (`calendar`) | Calendar | ported | `shell.rs:render_calendar` + `releases.rs` (month math, watchlist rows) |
+| Library (`library`, incl. Playlists tab) | Library | partial — wall/chips/showcase ported; **Playlists tab not ported** | `shell.rs:render_library`, `library.rs`; no `core::playlists` |
+| Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; **resolver search/download not wired** | `shell.rs:render_discover`, `discover.rs` |
+| TV (`tv`) | TV | partial — poster wall + chips from local `library_items` heuristics; no source browse | `shell.rs:render_tab_page(tv=true)`, `browse.rs` |
+| Anime (`anime`) | Anime | partial — same shape as TV | `shell.rs:render_tab_page(tv=false)`, `browse.rs` |
+| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources | not ported — placeholder note only | `shell.rs:4003 render_main` fallback ("…— M4.") |
+| Downloads (`downloads`) | Downloads | not ported — placeholder; core runner (P8) ported, no queue UI | `shell.rs:4003 render_main` fallback; `downloads_ui.rs` is a 1-line stub |
+| Settings (`settings`, incl. Plugins tab) | Settings | partial — read-only cards, gated writes, poster cache; **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs` |
+| Search (`search`) | — (top-strip field) | partial — library-only search via `db::list_library_page`; no dedicated page | `shell.rs:render_top_strip` |
+| Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `player.rs`, `mpv_window.rs` |
+| Stats (`hub` → WatchStats / ReleaseWatcher) | — | not ported | no GPUI page; `releases.rs` covers calendar only |
+| Torrents (`torrents`) | — | not ported (torrent engine absent, see gaps) | `torrent.rs` Tauri-only |
+| Misc / Launcher (`launcher` → Clipboard/Notes/Tasks/RSS) | — | not ported | `launcher.rs`, `rss_watch.rs` Tauri-only |
+| Keyboard shortcuts (`shortcuts`) | — | not ported | Tauri-only |
+| Plugins (Settings tab) | — | not ported | Tauri-only |
+| **Live TV / EPG (G4 concept)** | — | **dropped** — owner: no live-TV tab in the rail | `docs/design/UI-DECISIONS.md`; `shell.rs:113 NAV` has no live item |
+
+Notes: many Tauri "pages" are in-page tab strips (Discover hosts 10 source tabs;
+Launch is 4 tabs). GPUI collapses the discover sources into a single `sources`
+destination that is still a placeholder.
+
+---
+
+## (b) Commands matrix — every `#[tauri::command]`
+
+**Totals: 296 commands across 46 modules.** Buckets:
+**ported-as-core-fn 85** · **host-only/webview 7** · **dropped-intentionally 2** ·
+**not-yet 202**.
+
+Legend: `P` = ported (a `galahub-core`/app fn with equivalent behaviour exists),
+`H` = host-only (core logic ported but needs the wry WebView2 host, not yet wired
+into `shell.rs`), `D` = dropped intentionally, `N` = not-yet (no core fn yet).
+All `P` mappings are to functions verified present in `crates/core/src/<mod>.rs`
+or `crates/app/src/`.
+
+### adblock.rs (1) — N 1
+- adblock_stats → N (WebView2 blocker stats; core has `adblock::{is_ad_url,ad_url_marker}` only)
+
+### ambient.rs (1) — N 1
+- set_ambient → N (native backdrop effect; player pill says "later MP item")
+
+### anilist.rs (3) — N 3
+- anilist_popular, anilist_search, anilist_trending → N (no `core::anilist`; `organize::parse_anilist_best` only)
+
+### anime4k.rs (4) — N 4
+- anime4k_get, anime4k_modes, anime4k_set, anime4k_status → N (mpv shader filters)
+
+### archiveorg.rs (3) — P 3
+- archiveorg_search → `core::archiveorg::archiveorg_search`
+- archiveorg_resolve → `core::archiveorg::archiveorg_resolve`
+- archiveorg_play → `core::archiveorg::archiveorg_play`
+
+### autodl.rs (7) — N 7
+- autodl_delete, autodl_download_episode, autodl_get, autodl_list, autodl_set, autodl_sweep, autodl_top_picks → N
+
+### cinejoy.rs (4) — P 2, N 2
+- cinejoy_lanes → `core::cinejoy::fetch_lanes` (P)
+- cinejoy_resolve → `core::cinejoy::resolve_query` (P)
+- cinejoy_play → N (needs live player + library upsert; app wiring W2-D)
+- cinejoy_download → N (downloads queue app wiring; W2-C)
+
+### clips.rs (11) — N 11
+- clip_current_source, clip_delete, clip_jobs, clip_list, clip_reveal, clip_start, clips_dir_path, open_clips_folder, open_screenshots_folder, screenshot, screenshots_dir_path → N (clip recorder not ported)
+
+### connectors.rs (11) — N 11
+- connect_jellyfin, connect_plex, disconnect_media_server, jellyfin_browse, jellyfin_item, jellyfin_recent, jellyfin_status, media_servers_status, plex_browse, plex_play, plex_status → N (Jellyfin/Plex connectors absent)
+
+### csvimport.rs (3) — N 3
+- csv_import_apply, csv_import_preview, csv_pick_file → N
+
+### discordrpc.rs (2) — D 2
+- discord_get, discord_set → D (Discord rich presence not planned)
+
+### franchise.rs (4) — N 4
+- franchise_group, franchise_list, franchise_sort_llm, franchise_status → N
+
+### introdb.rs (2) — N 2
+- skip_get, skip_set → N (skip-intro DB; mpv side not ported)
+
+### iptv.rs (15) — P 11, N 4
+- iptv_load_url, iptv_load_file, iptv_sources, iptv_groups, iptv_list_channels, iptv_play, iptv_remove_source, iptv_toggle_fav_channel, iptv_toggle_fav_group, iptv_fav_groups, iptv_fav_channels → `core::iptv::*` same names (P)
+- iptv_record_cancel, iptv_record_schedule, iptv_recordings_list, iptv_recording_now → N (recorder not ported, per SRC5)
+
+### launcher.rs (15) — N 15
+- clipboard_clear, clipboard_delete, clipboard_list, clipboard_paused, clipboard_set_paused, extract_urls, note_create, note_delete, note_get, note_update, notes_list, task_add, task_delete, task_set_done, tasks_list → N (launcher/notes/tasks/clipboard hub absent)
+
+### lib.rs (70) — P 34, N 36
+- db_continue_watching → `core::db::continue_watching` · db_list_history → `core::db::list_history` · db_list_library → `core::db::list_library` · db_path → `core::paths::default_db_path` · db_record_progress → `core::writes::history_upsert` · db_set_favourite → `core::writes::favourite_set` (P)
+- get_system_stats → `core::system::system_snapshot` (P)
+- play_file → `core::player::PlayerSession::load` · toggle_pause → `::toggle_pause` · seek → `::seek_by` · seek_seconds → `::seek_to` · set_volume → `::set_volume` · get_playback_state → `::poll` (P)
+- set_fullscreen → app `window.toggle_fullscreen` (in player pill) (P)
+- set_video_area_rect → `core::mpv_window::video_rect` · set_video_rect → `core::mpv_window::MpvWindow::set_rect` (P)
+- download_open_file → `core::downloads_runner::open_file_command` · download_pause/resume/retry/prioritize → `core::downloads_runner::DownloadQueue::{pause,resume,retry,prioritize}` · start_download → `DownloadQueue::enqueue` · cancel_download → `DownloadQueue::cancel` · list_downloads → `DownloadQueue::jobs` · downloads_pause_all → `DownloadQueue::set_paused_all` · downloads_paused_all → `DownloadQueue::paused_all` (P)
+- download_qualities → `core::downloads::{QUALITIES,normalize_quality}` · download_cleanup_now → `core::downloads::cleanup_candidates` · download_auto_cleanup_get/set → `core::downloads` SETTING_AUTO_CLEANUP · download_concurrent_fragments_get/set → `core::downloads::validate_concurrent_fragments` · download_concurrent_jobs_get/set → `core::downloads::validate_concurrent_jobs` (P)
+- N: chapter_step, db_cap_usage, db_delete_library_item, db_find_duplicates (`db::find_duplicate_groups` is private, not ported), db_get_resume, db_list_favourites, db_prune_library, db_upsert_library_item, download_notify_get/set, downloads_dir, get_fill_mode/get_fill_status/set_fill_mode, get_media_info, get_split_mode/set_split_mode, hdr_get/hdr_set, mpv_stream_stats, nepu_ep_progress_list/nepu_ep_progress_record, open_downloads_folder, open_file_dialog, pick_folder, play_url, select_audio_track, select_subtitle_track, set_ab_loop, set_now_playing_item, set_speed, set_video_active, stop, stream_buffer_get/set, toggle_pip
+
+### llm.rs (4) — N 4
+- llm_chat, llm_model, llm_set_key, llm_test_key → N (no `core::llm`)
+
+### mediakeys.rs (2) — N 2
+- mediakeys_get, mediakeys_set → N
+
+### movy.rs (3) — H 1, N 2
+- movy_resolve → H (`core::movy::resolve_title`/`resolve_episode` ported; needs `SeedProvider`/wry host — SRC3) 
+- movy_play, movy_download → N (host + player/downloads wiring; W2-D/W2-C)
+
+### mpv.rs (4) — P 4
+- media_prefs_get → `core::mpv_ipc::media_prefs_from_settings` · media_prefs_set → `apply_media_prefs` · sub_delay_get → `MpvIpc::sub_delay` · sub_delay_set → `MpvIpc::set_sub_delay` (P)
+
+### nepu.rs (11) — H 6, P 2, N 3
+- nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (need `ResolverHost`; SRC2/SRC4 → W2-D)
+- nepu_domain_status → `core::nepu::DomainManager::build_status` · nepu_set_domain → `DomainManager::set_domain` (P)
+- nepu_autoplay_get, nepu_autoplay_set, nepu_download → N
+
+### organize.rs (4) — P 4
+- propose_renames → `core::organize::propose_renames_with` · apply_renames → `apply_renames` · organize_journal_list → `organize_journal_list` · organize_revert → `organize_revert` (P)
+
+### palette.rs (2) — N 2
+- hotkey_status, show_window → N (command palette / window mgmt)
+
+### playlists.rs (10) — N 10
+- add_to_playlist, create_playlist, delete_playlist, export_playlist, import_playlist, list_playlist_items, list_playlists, move_playlist_item, play_playlist, remove_from_playlist → N (no `core::playlists`)
+
+### plutotv.rs (2) — P 2
+- pluto_channels → `core::plutotv::pluto_channels` · pluto_resolve → `core::plutotv::pluto_resolve`
+
+### posters.rs (5) — P 5
+- poster_cache_lookup → `core::posters::PosterStore::poster_cache_lookup` · poster_fetch → `::poster_fetch` · backdrop_cache_lookup → `::backdrop_cache_lookup` · backdrop_fetch → `::backdrop_fetch` · export_nfo → `core::posters::export_nfo`
+
+### recommender.rs (5) — N 5
+- recommendation_clear_dismissals, recommendation_dismiss, recommendation_status, recommendations_list, recommendations_refresh → N (`core::db::top_recommendation` reads the table only)
+
+### releases.rs (15) — P 2, N 13
+- watchlist_list → `core::db::watchlist_rows` · watchlist_toggle → `core::writes::watchlist_toggle` (P)
+- get_game_releases, igdb_set_creds, igdb_test_creds, release_check_hearted, releases_notify_test, releases_status, tmdb_search, tmdb_set_key, tmdb_test_key, tmdb_test_saved_key, tmdb_upcoming, watchlist_check_notifications, watchlist_set_notify → N
+
+### rss_watch.rs (9) — N 9
+- rss_download_item, rss_feed_add, rss_feed_remove, rss_feed_set_auto_download, rss_feed_set_enabled, rss_feeds_list, rss_items_list, rss_poll_now, rss_status → N
+
+### scrob.rs (3) — N 3
+- scrob_get, scrob_set, scrob_test → N (last.fm scrobbling)
+
+### sponsorblock.rs (4) — N 4
+- sb_dearrow_title, sb_get, sb_segments, sb_set → N (`downloads_glue::sponsorblock_flags` ported for downloads only; mpv/proxy side not)
+
+### stats.rs (1) — N 1
+- get_watch_stats → N
+
+### stereo.rs (2) — N 2
+- get_stereo3d, set_stereo3d → N
+
+### stremio.rs (6) — P 6
+- stremio_addons_get → `core::stremio::addons_get` · stremio_addons_set → `addons_set` · stremio_addons_disabled_get/set → `addons_disabled_get/set` · stremio_addon_set_enabled → `addon_set_enabled` · stremio_streams → `streams`
+
+### stremio_catalog.rs (3) — N 3
+- stremio_catalog_page, stremio_catalogs, stremio_search → N (catalog not ported)
+
+### stremio_meta.rs (2) — N 2
+- stremio_enrich_library_item, stremio_meta → N
+
+### stremio_player.rs (3) — N 3
+- stremio_player_addon_set_enabled, stremio_player_get, stremio_player_set → N
+
+### stremio_subs.rs (2) — N 2
+- stremio_subtitle_load, stremio_subtitles → N
+
+### stremio_torrent.rs (1) — N 1
+- stremio_play_torrent → N (torrent/debrid not integrated; `core::stremio::NOTE_TORRENT`)
+
+### subtitles.rs (5) — P 3, N 2
+- subtitle_fetch → `core::subtitles::fetch_subtitle` · subtitle_settings_get → `get_settings` · subtitle_settings_set → `settings_set` (P)
+- subtitle_state, subtitle_toggle → N (mpv-side deferred to MP3)
+
+### theme.rs (2) — N 2
+- theme_get, theme_set → N (Tauri picker's value shown as read-only; GPUI theme fixed navy — `settings::UNPORTED_THEMES`)
+
+### tmdbrec.rs (2) — N 2
+- tmdb_rec_list, tmdb_rec_seeds → N
+
+### torrent.rs (8) — N 8
+- torrent_add, torrent_list, torrent_pause, torrent_play_file, torrent_remove, torrent_resume, torrent_stream_files, torrent_stream_port → N (torrent engine not ported)
+
+### trakt.rs (8) — N 8
+- trakt_connect_poll, trakt_connect_start, trakt_disconnect, trakt_open_url, trakt_scrobble, trakt_scrobble_get, trakt_scrobble_set, trakt_status → N (no `core::trakt`)
+
+### twitch.rs (9) — P 7, N 2
+- twitch_resolve → `core::twitch::twitch_resolve` · twitch_top_streams → `twitch_top_streams` · twitch_add_favorite → `twitch_add_favorite` · twitch_list_favorites → `twitch_list_favorites` · twitch_remove_favorite → `twitch_remove_favorite` · twitch_shorts_resolve → `twitch_shorts_resolve` · twitch_ad_probe → `core::twitch::AdProbe::analyze` (P)
+- twitch_play, twitch_shorts_play → N (yt-dlp shell wiring)
+
+### watchproviders.rs (3) — N 3
+- watch_providers, watch_providers_set_country, watch_providers_settings → N
+
+---
+
+## (c) Honest gaps (derived from code, not aspirational)
+
+- **Vendor binaries not in the repo.** `paths.rs` drops the source's `vendor/mpv` /
+  `tools/yt-dlp.exe` existence checks; `player_bar::mpv_exe_path` + `missing_mpv_note`
+  handle a missing `mpv.exe` honestly; `poster_store::ffmpeg_bin`/`extract_frame`
+  expect `ffmpeg`. No binary is vendored → playback, local-art extraction and yt-dlp
+  downloads can't run until the binaries ship.
+- **WebView2 host not wired.** `crates/app/src/webview.rs` (wry 0.58) exists and is
+  tested but is *not* built into `shell.rs`; no `ResolverHost`/`SeedProvider` impls →
+  NEPU, Movy, and the interactive source pages cannot run (SRC4/SRC1 → W2-D). The 7
+  `H` commands above are the visible surface of this gap.
+- **Torrent engine.** `torrent.rs` and `stremio_torrent.rs` are Tauri-only; no core
+  port. Stremio's torrent streams carry the honest note "needs a debrid service (not
+  integrated)". 9 commands not ported.
+- **IPTV recorder.** 4 recorder commands not ported (SRC5 note).
+- **Discord RPC.** 2 commands dropped intentionally (no core module planned).
+- **Tray / media keys.** `mediakeys.rs` (2) not ported; no tray icon in the GPUI shell.
+- **Command palette / hotkeys / window-show.** `palette.rs` (2) not ported.
+- **Scrobble (last.fm) + Trakt.** 3 + 8 commands not ported (no core module).
+- **Playlists.** 10 commands not ported either as core or UI.
+- **Recommender.** 5 commands not ported; GPUI's Home *reads* the `recommendations`
+  table but nothing writes/refreshes it.
+- **Downloads queue UI.** Core runner + manager are ported (`downloads_runner`,
+  `downloads_glue`, `downloads`, `arbitration`), but `downloads_ui.rs` /
+  `downloads_service.rs` are 1-line stubs; the Downloads tab and Home/Library download
+  rows are honest empty states.
+- **Stremio catalog/meta/player/subs.** 9 commands not ported (only addon list +
+  streams are).
+- **Clip recorder + screenshot.** 11 commands not ported.
+- **Library scan.** No post-scan hook site exists in the GPUI app (noted in U8d), so
+  local-art/organize hooks have nowhere to attach yet.
+- **Notifier / OS toast.** `downloads_glue` ports the no-spam rules but there is no
+  OS-toast surface (Tauri used the plugin).
+
+---
+
+## (d) Methodology
+
+- **Command counts.** `grep -rn "#\[tauri::command\]" E:/MediaHub/src-tauri/src` →
+  **303 matches in 47 files**. 7 of those are prose mentions inside `db.rs` module
+  docs (`//!`), and `db.rs` contains **0 real command attributes** (its
+  `classify_missing` / `map_episode_progress` are private helpers). Real command
+  attributes = **296**, in **46 module files** — verified by a script that skips
+  commented `#[tauri::command]` lines and reads the following `fn` name.
+- **GPUI side.** `galahub-core` public API enumerated with
+  `grep -nE "pub (async )?fn|pub const|pub struct|pub enum|pub trait" crates/core/src/*.rs`;
+  app views with the same over `crates/app/src/*.rs`. A command is marked `P` only
+  when a named core/app function with equivalent behaviour is present; otherwise it
+  is `N` (or `H` when the core fn exists but needs the un-wired WebView2 host).
+- **Line counts** (as of this audit): `galahub-core` 25,354 lines over 25 modules;
+  `galahub-gpui` 8,102 lines over 15 files (`shell.rs` 4,245); Tauri Rust
+  `src-tauri/src` 47,636 lines over 51 `.rs` files; React `src` + `src/components`
+  23,339 lines over 113 components.
+- **Cross-checks.** Status wording matches `AUTOLOOP.md` queue ticks and
+  `docs/PORT-PLAN.md`. Page routes from `src/components/Sidebar.tsx` (`NAV_ITEMS`,
+  `RAIL_PRIMARY`) and `src/App.tsx` (`render_main` page switch); GPUI routes from
+  `crates/app/src/shell.rs` (`NAV`, `render_main`).
+- **Caveat.** `P` mappings are name/behaviour matches against the *existing* core
+  inventory; where the Tauri command bundles GUI glue (events, `AppHandle`) the core
+  fn is the pure half only, and the UI wiring may still be pending (see the "partial"
+  pages and W2 wave). Such rows are marked `P` for the logic but the page status
+  reflects the missing wiring. No row is marked ported on the strength of a plan.
