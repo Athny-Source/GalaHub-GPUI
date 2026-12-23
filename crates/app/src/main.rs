@@ -12,6 +12,7 @@ mod downloads_ui;
 mod downloads_service;
 mod resolver_host;
 mod settings;
+mod titles;
 mod shell;
 mod theme;
 mod webview;

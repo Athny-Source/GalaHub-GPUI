@@ -1,0 +1,15 @@
+# A0 — Live walkthrough (parent, 2026-12-23 ~17:20, build `9399c12`)
+
+Launched `target/debug/galahub-gpui.exe`, clicked every rail tab at 1456×826, read the screenshots.
+
+| ID | Sev | Where | Finding | Fix would touch |
+|----|-----|-------|---------|-----------------|
+| L1 | P1 | Home, Movies, Library | Titles carry a duplicated quality suffix from hub.db — `The Lord of the Rings: The Return of the King [4K] — 4K · 4K`, `Deadpool and Wolverine — Full HD · Full HD`. Display should strip/merge the trailing `— <quality>` when the title already ends with the same tag. | title formatting helper (core or shell.rs) + tests |
+| L2 | P1 | Library, Movies | Unnamed rows show raw junk titles: `1e50ec986bf8a5d72a3107b664f4c313.mp4` (spotlight headline), `master.m3u8?advertisingId=&appName=web&appVersion=5.0.0&architecture=…` on a card, `Big_Buck_Bunny_mp4_4_100-115_1796177382.mkv`. A display-title rule is needed: if title looks like a 32-hex stem or a URL/filename, show a human label (e.g. `Untitled file · Dec 15` / `Video stream` for m3u8) with the raw name only in a tooltip/subline. | title helper + shell.rs library/discover render |
+| L3 | P1 | Library grid card | The long URL title wraps to ~6 lines and overflows past the card's bottom edge (text draws over the next row / outside the rounded panel). Titles need a max-2-line clamp with ellipsis and the card needs clipped overflow. | shell.rs library card |
+| L4 | P1 | Movies (Discover) left SOURCES pane | All seven sources say `not connected` — including IPTV (hub.db has 1 IPTV source, 1519 channels) and Twitch (2 favourites), both shown as real counts on the Sources tab. The pane's status is computed from something else (probably Stremio addon config). Should reuse the same honest per-source status text the Sources tab uses. | shell.rs discover pane / sources_ui.rs status fns |
+| L5 | P2 | Calendar | The month pill says `December 2026` and the mini calendar only dots December days, but the list below includes `FRIDAY · 7 NOVEMBER 2014` (Interstellar) and `TUESDAY · 3 NOVEMBER 2026` — rows outside the selected month are listed while the header still says December 2026. Either filter the list to the month or label the list "All watchlist dates" and stop implying month scope. | shell.rs releases.rs |
+| L6 | P3 | Calendar | Filter chips `Anime` and `Tracked` render with a gold-ish outline like selected chips while `All` is the only filled one — check the chip selected/unselected styling is unambiguous. | shell.rs / theme.rs |
+| L7 | P3 | Library card | The `watched` marker text is green (#3ddc84-ish) on navy — the only green in an otherwise gold/navy palette; check contrast and whether it belongs to theme tokens. | theme.rs / shell.rs |
+
+Verified OK in the walkthrough: Home (spotlight + source hubs + continue watching with real progress %), Calendar layout, Discover grid, Library filters + sidebars, Downloads (real service snapshot, honest empty state), Settings (honest "not stored yet"/"documented default" labels, read-only note), Sources cards + IPTV page (real counts).
