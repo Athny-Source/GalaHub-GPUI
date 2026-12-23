@@ -28,7 +28,13 @@ Model `google/gemini-nano-banana-3`, refs `ref-original-launcher.png` + `ref-aur
 | `concept-f-library-blend.png` | Library + Downloads drawer blend (2720×1530) | $0.0697 |
 
 Prompts: `prompt-d-home-blend.txt`, `prompt-e-discover-blend.txt`, `prompt-f-library-blend.txt`.
-Cross-model alternates (same prompts, refs, `qwen/qwen-image-3-pro`, 2048×1152, $0.081 each): `concept-d-home-blend-qwen.png`, `concept-e-discover-blend-qwen.png` (library variant pending/retry). `black-forest-labs/flux-3-1-image` returned 400 content-moderation on these prompts (even with AURA ref only) — no output.
+Cross-model alternates (same prompts + both refs) — contact sheet `view/alternates-sheet.jpg` (rows d/e/f, columns qwen/seedream/gpt-image):
+- `concept-{d,e,f}-*-qwen.png` — `qwen/qwen-image-3-pro`, 2048×1152, $0.081 each (one 504 retry on f).
+- `concept-{d,e,f}-*-seedream.png` — `bytedance-seed/seedream-5-5`, 2048×1152, $0.036 each, ~42 s each (fastest + cheapest; closest layout fidelity).
+- `concept-{d,e,f}-*-gptimage.png` — `openai/gpt-image-2`, 1536×864, $0.053 each, ~37 s each (best text/spelling; gpt text pills clean).
+- `black-forest-labs/flux-3-1-image` returned 400 content-moderation on these prompts (even with AURA ref only) — no output.
+
+All alternates keep the original launcher chrome (top bar, rail, now-playing bar) and add the panel layer; minor differences: qwen is closest to the brief on Discover, seedream tilts poster art more painterly and slightly shrinks the top bar, gpt-image has the crispest labels but the smallest output (1536×864) and drops the small "Ctrl K" chip.
 
 ## Set 3 — navy "stream" style (G1–G4, owner pick)
 Model `google/gemini-nano-banana-3`, ref `ref-aura-navystream.png`. Slim icon-only rail, navy background, gold accent, painted hero with pill metadata, floating pill now-playing bar.
