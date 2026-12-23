@@ -13,6 +13,8 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 
 ---
 
+> **Refresher note (2026-12-23 17:05):** the pages table rows for Sources and Downloads were updated after the M4b wave (sources_ui.rs / downloads_service.rs / downloads_ui.rs / resolver_host.rs). Command-matrix counts and the gaps list below are from the 16:26 audit and still treat those modules as not-yet where they were stubs; the 'not-yet' bucket is therefore a slight overcount.
+
 ## (a) User-facing pages / routes
 
 Tauri rail (`src/components/Sidebar.tsx` `RAIL_PRIMARY`) is 8 items; the command
@@ -26,8 +28,8 @@ palette exposes ~24 `NavId`s. GPUI rail is 9 items (`shell.rs:113 NAV`).
 | Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; **resolver search/download not wired** | `shell.rs:render_discover`, `discover.rs` |
 | TV (`tv`) | TV | partial — poster wall + chips from local `library_items` heuristics; no source browse | `shell.rs:render_tab_page(tv=true)`, `browse.rs` |
 | Anime (`anime`) | Anime | partial — same shape as TV | `shell.rs:render_tab_page(tv=false)`, `browse.rs` |
-| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources | not ported — placeholder note only | `shell.rs:4003 render_main` fallback ("…— M4.") |
-| Downloads (`downloads`) | Downloads | not ported — placeholder; core runner (P8) ported, no queue UI | `shell.rs:4003 render_main` fallback; `downloads_ui.rs` is a 1-line stub |
+| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported (updated 17:05)**: real source cards + per-source pages over hub.db/arbitration data; interactive WebView2 resolvers wired in W2-D (live-unverified); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_sources` / `render_source_page`; `resolver_host.rs` |
+| Downloads (`downloads`) | Downloads | **ported (updated 17:05)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; Discover direct-URL download enqueue | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
 | Settings (`settings`, incl. Plugins tab) | Settings | partial — read-only cards, gated writes, poster cache; **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs` |
 | Search (`search`) | — (top-strip field) | partial — library-only search via `db::list_library_page`; no dedicated page | `shell.rs:render_top_strip` |
 | Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `player.rs`, `mpv_window.rs` |
