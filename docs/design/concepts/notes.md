@@ -71,3 +71,17 @@ Model `google/gemini-nano-banana-3`, refs `ref-aura-navystream.png` + the corres
 | `concept-h3-library-v2.png` | Library | Top banner is a rotating movie showcase from the library (title, meta pills, carousel dots, Shuffle, ‹ › arrows); rest as G3 | $0.0806 |
 
 Prompts: `prompt-h1-home-v2.txt`, `prompt-h2-discover-v2.txt`, `prompt-h3-library-v2.txt`.
+
+## Set 5 — every remaining tab (I1–I6, 2026-12-23)
+Model `google/gemini-nano-banana-3`, refs `ref-aura-navystream.png` + nearest approved H concept. No now-playing bar in any of them. Contact sheet `view/tabs-sheet.jpg` (note: sheet shows the v1 settings render; i5 was re-rendered with Quality-first selected).
+
+| file | tab | what it proposes | cost |
+|---|---|---|---|
+| `concept-i1-tv.png` | TV | series hero (CONTINUE SERIES, ECHOES OF THE DEEP, S2 · 10 eps, S02E04 · 18m left, RESUME S02E04 + Episode list); chips Series/Airing/Ended/Movies/4K/HDR + Sort: Recently updated; 5-col poster wall with S3 / 4K·HDR badges, progress bars, one hovered card (bookmark + download + PLAY) | $0.0772 |
+| `concept-i2-anime.png` | Anime | anime hero (ANIME SPOTLIGHT, AURA: GENESIS, S1 · 12 eps, Sub·Dub, PLAY EP 1); chips All/Series/Movies/Sub/Dub/Ongoing/4K + Sort: Trending; 6-col anime poster wall with SUB/DUB/4K badges and a hovered card | $0.0733 |
+| `concept-i3-sources.png` | Sources | 8 source cards (NEPU fallback 0.57 MiB/s · CINEJOY 4.8 · MOVY 4.9 · STREMIO ADDONS · IPTV 1,519 ch · TWITCH 12 favs · PLUTO TV · ARCHIVE.ORG) with status dot, speed, sparkline, toggle, Re-probe; right panel "Fastest lanes (auto-download order)" ranked table with gold speed bars | $0.0765 |
+| `concept-i4-downloads.png` | Downloads | Active 2 / Queued 1 / Completed 14 / Failed 0 chips + "Auto · fastest source"; job cards: INTERSTELLAR (AUTO → CINEJOY · POLARIS ⚡fastest 78%), DUNE (AUTO → MOVY · SEATTLE, "switched from Cinejoy · 429" 42%), THE MARTIAN (queued, "will try Cinejoy → Movy → NEPU"); COMPLETED rows incl. THE WILD ROBOT on NEPU "only source · slow" | $0.0733 |
+| `concept-i5-settings.png` | Settings | Appearance (theme swatches Ember Navy/Ember/Midnight/System, accent dots, density Compact/Comfortable) + Downloads panel: Source priority with **Quality first (recommended)** selected ("Never below 1080p; then the fastest lane wins; NEPU is the last fallback"), Season downloads "Whole season, one episode after another — never in parallel", Slow-lane warning "Flag jobs estimated over 1 hour (e.g. NEPU fallback), no blocking prompt", Poster cache 2.1/4 GB, Concurrent downloads 2 | $0.0801 (v2, after owner answers; v1 kept as `concept-i5-settings-v1.png`) |
+| `concept-i6-calendar.png` | Calendar | December 2026 mini-month with gold dots; right list grouped by day (FRIDAY · 25 DECEMBER 2026: Jumanji: Open World, Solaris Reborn, Shadow of the Ridge II; WEDNESDAY · 31 DECEMBER 2026: The Bride!, Stranger Things S5; FRIDAY · 8 JANUARY 2027: The Stellar Reach: Origins, Echoes of the Deep: Season 2; TBA group) with Track / ✓ Tracked pills | $0.0749 |
+
+Prompts: `prompt-i1-tv.txt` … `prompt-i6-calendar.txt`.

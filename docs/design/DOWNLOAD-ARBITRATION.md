@@ -65,8 +65,8 @@ Input: `{tmdb_id, title, year, kind (movie|episode), season/episode?, quality_pr
 - Failover state machine tests (driver trait so no real network): stall → switch → resume → max-switch fail.
 - Live tests `#[ignore]`: real Cinejoy / Movy / NEPU probe on a known title.
 
-## Open points for the owner
+## Owner decisions (2026-12-23) — resolved
 
-1. Quality preference: strictly speed-first (as stated), or "speed first unless the fast lane is below 1080p"? Default assumption here: **speed first, quality only as a tie-break** — say if 720p-from-a-fast-lane should lose to 4K-from-a-slower-lane.
-2. Episode downloads: arbitrate per-episode (current plan) or per-series (one lane for the whole season)?
-3. NEPU allowed as a fallback even when it would take hours (0.57 MiB/s), or should the job stop and ask above some size (e.g. > 2 GB)?
+1. **Quality first, never below 1080p.** Ranking key order: quality bucket (4K/HDR > 1080p) first; within the highest quality bucket choose the fastest lane by EWMA/probe. A lane offering only 720p or lower is dropped from the candidate list whenever any >=1080p candidate exists; if no >=1080p candidate exists the job fails honestly ("no 1080p source found — candidates: 720p on X") rather than silently downloading lower quality. (This supersedes the earlier "speed first, quality as tie-break" default.)
+2. **Whole season, one episode at a time.** A season job expands to an ordered episode list (E01..E0N). Episodes run strictly sequentially — episode N+1 starts only when episode N is done/failed-over — and arbitration is re-run per episode (a lane may change between episodes; the job row shows the per-episode source). Never download all episodes of a season simultaneously. The season job card shows "Episode 4 of 10" with an inner progress bar for the current episode and a tick list for finished ones.
+3. **NEPU fallback: no confirmation prompt.** If NEPU is the only >=1080p candidate (or all better lanes failed), the job proceeds on NEPU — but when the estimated time at the measured NEPU speed exceeds 60 minutes the card gets an amber "slow lane · est 1h 30m" chip and the completion notification includes the elapsed time. The job stays cancellable. No blocking prompt (the loop is unattended).
