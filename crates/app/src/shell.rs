@@ -13,6 +13,7 @@
 //! poster yet" rather than faking an image.
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,8 +53,10 @@ use crate::downloads_ui::{
     counts_line, download_action, finished_ticks, DownloadAction, JobCard, QueueView, Section,
 };
 use crate::releases::{self, CalendarChip};
+use crate::resolver_host::{self, IpcInbox, ResolveOutcome, ResolverService, WebviewPageHost};
 use crate::settings;
 use crate::sources_ui::{self, SpeedSample};
+use crate::webview::{self, WebviewHost, WebviewOpts};
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::player_bar;
@@ -197,6 +200,73 @@ pub fn page_tag(page: &'static str) -> String {
         None => TAG_ROOT.to_string(),
     }
 }
+
+/// The visible status line shown while a resolve is running (W2-D).
+pub fn resolving_note(query: &str) -> String {
+    format!("Resolving “{query}” via Cinejoy → Movy → NEPU…")
+}
+
+/// The route a resolve takes, for the honest note: a movie, or an episode
+/// (`S<nn>E<nn>`). Pure so it is unit-testable.
+pub fn resolve_route(episode: Option<(u32, u32)>) -> String {
+    match episode {
+        Some((s, e)) => format!("S{s:02}E{e:02}"),
+        None => "movie".to_string(),
+    }
+}
+
+/// Honest note for a [`ResolveOutcome::Playable`]: which source/lane served it and
+/// the quality tier. Source headers are reported but the mpv session does not
+/// forward them yet (play_path takes only a path), so the note says so rather
+/// than implying a header-carrying load.
+pub fn playable_note(
+    title: &str,
+    source: &arbitration::SourceKind,
+    quality: arbitration::Quality,
+    resolved_from: &str,
+    headers: &str,
+) -> String {
+    let hdr = if headers.trim().is_empty() {
+        "no source headers needed"
+    } else {
+        "source headers were captured but the mpv session does not forward them yet"
+    };
+    format!(
+        "Resolved “{title}” via {src} ({q}) from {resolved_from} — {hdr}.",
+        src = source.as_str(),
+        q = quality.as_str(),
+    )
+}
+
+/// Honest note for a [`ResolveOutcome::Failed`]: every attempted source's error
+/// text, in attempt order (Cinejoy → Movy → NEPU), plus any arbitration error.
+pub fn failed_note(title: &str, attempts: &[(String, String)]) -> String {
+    if attempts.is_empty() {
+        return format!("Resolve “{title}”: no source returned a candidate.");
+    }
+    let parts: Vec<String> = attempts.iter().map(|(s, e)| format!("{s}: {e}")).collect();
+    format!("Resolve “{title}” failed — {}", parts.join(" · "))
+}
+
+/// Whether a stored `path` is playable directly by mpv: a direct http(s) URL, or
+/// a non-empty local file that exists. Anything else (empty, or a bare source
+/// id) must go through the source resolvers. Pure over `file_exists` so it is
+/// unit-testable without touching the filesystem.
+pub fn is_direct_target(path: &str, file_exists: bool) -> bool {
+    sources_ui::is_direct_url(Some(path)) || (file_exists && !path.trim().is_empty())
+}
+
+/// User-agent for the hidden resolver pages, so source sites serve their full
+/// desktop markup rather than a bot/minimal page.
+pub const RESOLVER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36";
+
+/// The honest live-status line shown under every resolve control: the path is
+/// wired, but whether it can resolve is only knowable against a live WebView2.
+pub const RESOLVER_LIVE_NOTE: &str =
+    "Resolve runs Cinejoy (HTTP) → Movy → NEPU through the hidden wry WebView2 host. \
+     NEPU/Movy sit behind Cloudflare, so a resolve may still fail; every source's real \
+     error is shown. (Live WebView2 behaviour is unverified in this headless build.)";
 
 /// MP2: the win32 child window that hosts mpv's video output. `Pending` until
 /// the first render reads the GPUI window's HWND; `Failed` carries the honest
@@ -367,6 +437,29 @@ pub struct AppView {
     downloads_tick_started: bool,
     /// Whether the yt-dlp argv disclosure is open (header button).
     downloads_args_open: bool,
+    // ── W2-D: the real source resolver (Cinejoy → Movy → NEPU) ──
+    /// The lazily-built, hidden WebView2 resolver hosts (main thread only). Built
+    /// on the first resolve from the GPUI window's HWND and reused after.
+    resolver_webviews: Option<ResolverWebviews>,
+    /// Whether a resolve is currently running (guards re-entrancy).
+    resolving: bool,
+    /// The shared resolve query buffer (NEPU/Movy/Cinejoy pages).
+    resolver_query: String,
+    resolver_focus: FocusHandle,
+}
+
+/// The lazily-built, hidden WebView2 hosts the resolver drives (main thread
+/// only; `wry::WebView` is `!Send`). Each host has its **own** [`IpcInbox`] — the
+/// per-host eval-correlation sequence starts at 1, so two hosts sharing one inbox
+/// could collide on the same `__rhN` tag. Movy needs two hosts (seed + lane) by
+/// design (see `resolver_host`), NEPU one; Cinejoy needs none.
+struct ResolverWebviews {
+    nepu: Rc<WebviewHost>,
+    nepu_inbox: IpcInbox,
+    movy_seed: Rc<WebviewHost>,
+    movy_seed_inbox: IpcInbox,
+    movy_lane: Rc<WebviewHost>,
+    movy_lane_inbox: IpcInbox,
 }
 
 /// Lazy lifecycle of the app-facing [`DownloadsService`].
@@ -386,6 +479,7 @@ impl AppView {
         let stremio_focus = cx.focus_handle();
         let archive_focus = cx.focus_handle();
         let twitch_add_focus = cx.focus_handle();
+        let resolver_focus = cx.focus_handle();
         let mut view = Self {
             theme: Theme::navy(),
             page: "home",
@@ -462,6 +556,10 @@ impl AppView {
             downloads_queue: QueueView::default(),
             downloads_tick_started: false,
             downloads_args_open: false,
+            resolver_webviews: None,
+            resolving: false,
+            resolver_query: String::new(),
+            resolver_focus,
         };
         view.load();
         view
@@ -1075,6 +1173,240 @@ impl AppView {
         cx.notify();
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // W2-D: the real source resolver (Cinejoy → Movy → NEPU) over the WebView2 host
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// The shared honest note target: a resolve note is shown on both the source
+    /// pages (`source_note`) and the Discover wall (`discover_note`).
+    fn set_resolver_note(&mut self, note: String) {
+        self.discover_note = Some(note.clone());
+        self.source_note = Some(note);
+    }
+
+    /// Build the hidden WebView2 resolver hosts once, on the GPUI main thread
+    /// (their `!Send` `wry::WebView`s must be created here — same constraint as the
+    /// mpv child window). Reused (still hidden) on later resolves.
+    fn ensure_resolver_hosts(&mut self, window: &mut Window) -> Result<(), String> {
+        if self.resolver_webviews.is_some() {
+            return Ok(());
+        }
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let hwnd = match window.window_handle() {
+            Ok(h) => match h.as_raw() {
+                RawWindowHandle::Win32(w) => w.hwnd.get(),
+                _ => return Err("window handle is not a Win32 HWND".to_string()),
+            },
+            Err(e) => return Err(format!("window handle unavailable: {e:?}")),
+        };
+        let size = window.viewport_size();
+        let scale = window.scale_factor();
+        let rect = webview::content_rect(size.width.as_f32(), size.height.as_f32(), scale);
+        // Build each hidden host with its own inbox (eval tags are per-host, so
+        // two hosts must not share an inbox). `about:blank` is only the initial
+        // page — the resolvers navigate their host themselves.
+        let build = |name: &str| -> Result<(Rc<WebviewHost>, IpcInbox), String> {
+            let inbox = IpcInbox::new();
+            let opts = WebviewOpts {
+                user_agent: Some(RESOLVER_USER_AGENT.to_string()),
+                ipc: Some(Box::new(inbox.handler())),
+                ..Default::default()
+            };
+            let host = WebviewHost::build(hwnd, rect, "about:blank", opts)
+                .map_err(|e| format!("{name} webview host: {e}"))?;
+            Ok((Rc::new(host), inbox))
+        };
+        let (nepu, nepu_inbox) = build("nepu")?;
+        let (movy_seed, movy_seed_inbox) = build("movy-seed")?;
+        let (movy_lane, movy_lane_inbox) = build("movy-lane")?;
+        self.resolver_webviews = Some(ResolverWebviews {
+            nepu,
+            nepu_inbox,
+            movy_seed,
+            movy_seed_inbox,
+            movy_lane,
+            movy_lane_inbox,
+        });
+        Ok(())
+    }
+
+    /// Build a fresh [`ResolverService`] over the cached hosts and run it. The
+    /// Movy resolver needs two page hosts (seed + lane), NEPU one; Cinejoy is
+    /// HTTP-only. Returns `None` only if the hosts were never built.
+    fn run_resolver(
+        &self,
+        query: &str,
+        id: Option<&str>,
+        episode: Option<(u32, u32)>,
+    ) -> Option<ResolveOutcome> {
+        let rv = self.resolver_webviews.as_ref()?;
+        let mut svc = ResolverService::default();
+        svc.nepu_host = Some(Box::new(WebviewPageHost::shared(rv.nepu.clone(), rv.nepu_inbox.clone())));
+        svc.movy_seed_host =
+            Some(Box::new(WebviewPageHost::shared(rv.movy_seed.clone(), rv.movy_seed_inbox.clone())));
+        svc.movy_lane_host =
+            Some(Box::new(WebviewPageHost::shared(rv.movy_lane.clone(), rv.movy_lane_inbox.clone())));
+        svc.speeds = Some(Box::new(resolver_host::HubDbSpeeds::new()));
+        Some(match episode {
+            Some((s, e)) => svc.resolve_episode(query, s, e),
+            None => svc.resolve_movie(query, id),
+        })
+    }
+
+    /// Resolve a non-direct item through Cinejoy → Movy → NEPU and play the
+    /// winner, or set the honest failure note listing every source's real error.
+    ///
+    /// Runs **synchronously on the GPUI main thread**: the `!Send` WebView2 hosts
+    /// cannot move to a worker, and `WebviewPageHost::eval` pumps thread messages
+    /// while it waits (see `resolver_host::pump_messages`), so the message pump the
+    /// IPC needs still runs. This is the one piece that is only verifiable against
+    /// a live WebView2. `id` is a TMDB/IMDb id when known (Movy needs a numeric
+    /// TMDB id); `episode` switches to a series resolve.
+    pub fn resolve_and_play(
+        &mut self,
+        window: &mut Window,
+        query: &str,
+        id: Option<&str>,
+        episode: Option<(u32, u32)>,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            self.set_resolver_note(format!(
+                "Resolve “{title}”: no title/query available — nothing was resolved."
+            ));
+            cx.notify();
+            return;
+        }
+        if self.resolving {
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.set_resolver_note(format!("Resolve unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        self.resolving = true;
+        self.set_resolver_note(format!("{} [{}]", resolving_note(&q), resolve_route(episode)));
+        cx.notify();
+
+        let outcome = self.run_resolver(&q, id, episode);
+
+        self.resolving = false;
+        match outcome {
+            Some(ResolveOutcome::Playable { url, headers, source, quality, resolved_from }) => {
+                self.set_resolver_note(playable_note(title, &source, quality, &resolved_from, &headers));
+                self.play_path(url, cx);
+            }
+            Some(ResolveOutcome::Failed { attempts }) => {
+                self.set_resolver_note(failed_note(title, &attempts));
+            }
+            None => {
+                self.set_resolver_note(
+                    "Resolve: the webview hosts were not available — nothing was resolved.".to_string(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// The single-line resolver query input (`Enter` resolves).
+    fn resolver_input(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let focused = self.resolver_focus.is_focused(window);
+        let empty = self.resolver_query.is_empty();
+        let shown = if empty {
+            "Title to resolve".to_string()
+        } else {
+            self.resolver_query.clone()
+        };
+        let text_color = if empty { t.text_faint } else { t.text };
+        div()
+            .id("resolver-input")
+            .track_focus(&self.resolver_focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(280.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(text_color)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.resolver_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "enter" {
+                    let q = this.resolver_query.trim().to_string();
+                    let title = if q.is_empty() { "this title".to_string() } else { q.clone() };
+                    this.resolve_and_play(window, &q, None, None, &title, cx);
+                    return;
+                }
+                if edit_line(&mut this.resolver_query, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .into_any_element()
+    }
+
+    /// The gold "Resolve & play" button bound to the shared query buffer. Captures
+    /// the window so it can build the WebView2 hosts on the main thread.
+    fn resolve_button(&self, id: (&'static str, usize), cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .id(id)
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.accent)
+            .text_color(t.on_accent)
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent_hover))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let q = this.resolver_query.trim().to_string();
+                let title = if q.is_empty() { "this title".to_string() } else { q.clone() };
+                this.resolve_and_play(window, &q, None, None, &title, cx);
+            }))
+            .child("▶ Resolve & play (Cinejoy → Movy → NEPU)")
+            .into_any_element()
+    }
+
+    /// The shared resolver control block shown on the NEPU / Movy / Cinejoy pages.
+    fn resolver_block(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w(relative(1.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.resolver_input(window, cx))
+                    .child(self.resolve_button(("resolver-run", 0), cx)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_faint)
+                    .child(RESOLVER_LIVE_NOTE),
+            )
+            .into_any_element()
+    }
+
     /// Start the ~250 ms poll loop once. Each tick reads the session and, when
     /// the state changes or playback is active, repaints so the pill's progress
     /// and the child-window visibility stay honest.
@@ -1495,9 +1827,9 @@ impl AppView {
             sources_ui::SourcePage::Twitch => self.twitch_body(window, cx),
             sources_ui::SourcePage::Pluto => self.pluto_body(cx),
             sources_ui::SourcePage::Archive => self.archive_body(window, cx),
-            sources_ui::SourcePage::Nepu => self.nepu_body(cx),
-            sources_ui::SourcePage::Movy => self.movy_body(cx),
-            sources_ui::SourcePage::Cinejoy => self.cinejoy_body(cx),
+            sources_ui::SourcePage::Nepu => self.nepu_body(window, cx),
+            sources_ui::SourcePage::Movy => self.movy_body(window, cx),
+            sources_ui::SourcePage::Cinejoy => self.cinejoy_body(window, cx),
         };
 
         let mut col = div()
@@ -1687,7 +2019,7 @@ impl AppView {
                                 .gap(px(2.))
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(title))
+                                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(title.clone()))
                                 .child(
                                     div()
                                         .text_size(px(theme::TEXT_TAG))
@@ -1712,16 +2044,36 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _, _, cx| this.play_path(u.clone(), cx)))
                                 .child("▶ PLAY"),
                         );
-                    } else {
+                    } else if s.info_hash.is_some() {
                         row = row.child(
                             div()
                                 .text_size(px(theme::TEXT_TAG))
                                 .text_color(t.text_faint)
-                                .child(if s.info_hash.is_some() {
-                                    "torrent — needs a debrid service (not integrated)"
-                                } else {
-                                    "no direct url"
-                                }),
+                                .child("torrent — needs a debrid service (not integrated)"),
+                        );
+                    } else {
+                        // No direct url and not a torrent: try the real source
+                        // resolvers with the entered TMDB id (when present) and the
+                        // stream's own title.
+                        let rq = title.clone();
+                        let rid = self.stremio_tmdb.trim().to_string();
+                        row = row.child(
+                            div()
+                                .id(("src-stream-resolve", i))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(px(theme::TEXT_TAG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let id = if rid.is_empty() { None } else { Some(rid.as_str()) };
+                                    this.resolve_and_play(window, &rq, id, None, &rq, cx);
+                                }))
+                                .child("▶ Resolve"),
                         );
                     }
                     results = results.child(row);
@@ -2213,9 +2565,8 @@ impl AppView {
 
     // ── NEPU / Movy / Cinejoy pages ──────────────────────────────────────────
 
-    fn nepu_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn nepu_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let _ = cx;
         let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
         rows = rows.child(
             div()
@@ -2243,17 +2594,28 @@ impl AppView {
         col = col.child(self.src_section("DOMAINS", rows.into_any_element()));
         col = col.child(self.src_section(
             "BROWSE & RESOLVE",
-            self.src_empty(
-                "NEPU sits behind a Cloudflare managed challenge — browse/search/resolve need the wry \
-                 resolver host (W2-D). Not wired in this build; no fake results are shown.",
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(self.resolver_block(window, cx))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_faint)
+                        .child(
+                            "NEPU sits behind a Cloudflare managed challenge — browse/search/resolve run in \
+                             the hidden wry host above. A challenge the host cannot pass surfaces as NEPU's \
+                             real error in the note; no fake results are shown.",
+                        ),
+                )
+                .into_any_element(),
         ));
         col.into_any_element()
     }
 
-    fn movy_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn movy_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let _ = cx;
         let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
         for (i, lane) in movy::LANES.iter().enumerate() {
             let speed = sources_ui::speed_line(&self.speed_samples, "movy");
@@ -2273,17 +2635,29 @@ impl AppView {
         col = col.child(self.src_section("LANES (19)", rows.into_any_element()));
         col = col.child(self.src_section(
             "RESOLVE",
-            self.src_empty(
-                "Movy resolves through api.wecollege.net which is Cloudflare-gated — it needs the wry \
-                 resolver host (W2-D). Lane speeds above come from the real source_speed table.",
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(self.resolver_block(window, cx))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_faint)
+                        .child(
+                            "Movy resolves through api.wecollege.net which is Cloudflare-gated — the hidden \
+                             wry host above drives it. Movy also needs a numeric TMDB id, which this shell \
+                             does not carry for a title-only query, so a title-only resolve reports that \
+                             honestly. Lane speeds above come from the real source_speed table.",
+                        ),
+                )
+                .into_any_element(),
         ));
         col.into_any_element()
     }
 
-    fn cinejoy_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn cinejoy_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let _ = cx;
         let lanes = sources_ui::measured_lanes(&self.speed_samples, "cinejoy");
         let mut rows = div().flex().flex_col().gap(px(4.)).w(relative(1.));
         if lanes.is_empty() {
@@ -2309,10 +2683,23 @@ impl AppView {
         col = col.child(self.src_section("MEASURED LANES", rows.into_any_element()));
         col = col.child(self.src_section(
             "RESOLVE",
-            self.src_empty(
-                "Cinejoy resolves through a sealed gateway (enc-dec.app oracle) — that flow is not wired \
-                 to a button in this build. Only real source_speed rows are shown.",
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(self.resolver_block(window, cx))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_faint)
+                        .child(
+                            "Cinejoy is tried first (it is HTTP-only, so it needs no page host). The full \
+                             Cinejoy resolve — a sealed gateway (enc-dec.app oracle) plus per-server \
+                             playlist resolution — runs inside the resolver; a sealed-scheme failure \
+                             surfaces its real error. Only real source_speed rows are shown above.",
+                        ),
+                )
+                .into_any_element(),
         ));
         col.into_any_element()
     }
@@ -3501,7 +3888,7 @@ impl AppView {
                         .border_color(t.border)
                         .text_size(px(10.5))
                         .text_color(t.text_faint)
-                        .child("Resolvers (NEPU, Cinejoy, Movy) need the wry resolver host (W2-D); speeds come from the real source_speed table when present."),
+                        .child("Resolve (Cinejoy → Movy → NEPU) runs from the source pages through the hidden wry host; speeds come from the real source_speed table when present."),
                 );
             }
         }
@@ -3540,6 +3927,7 @@ impl AppView {
             let dl_path = item.path.clone();
             let dl_title = item.title.clone();
             let play_path_str = item.path.clone();
+            let play_title = item.title.clone();
             poster = poster
                 .child(
                     div()
@@ -3610,8 +3998,16 @@ impl AppView {
                         .text_color(t.on_accent)
                         .cursor_pointer()
                         .hover(|s| s.bg(t.accent_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.play_path(play_path_str.clone(), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // A direct target (a media URL, or a local file that
+                            // exists) plays as-is; anything else is resolved through
+                            // Cinejoy → Movy → NEPU.
+                            if is_direct_target(&play_path_str, std::path::Path::new(&play_path_str).is_file()) {
+                                this.play_path(play_path_str.clone(), cx);
+                            } else {
+                                let q = play_title.clone();
+                                this.resolve_and_play(window, &q, None, None, &q, cx);
+                            }
                         }))
                         .child("▶ PLAY"),
                 );
@@ -3798,7 +4194,7 @@ impl AppView {
                 format!("No items match “{search_text}”.")
             } else {
                 format!(
-                    "No {} rows in your library yet. Source search (NEPU / Cinejoy / Movy) still needs the wry resolver host (W2-D) — this page filters your real library rows only.",
+                    "No {} rows in your library yet. Resolve (Cinejoy → Movy → NEPU) runs from the source pages — this page filters your real library rows only.",
                     self.discover_chip.label().to_lowercase()
                 )
             };
@@ -3996,7 +4392,7 @@ impl AppView {
                 format!("No items match “{search_text}”.")
             } else if total == 0 {
                 format!(
-                    "No {tab_label} rows in your library yet. Source search (NEPU / Cinejoy / Movy) still needs the wry resolver host (W2-D) — this page filters your real library rows only."
+                    "No {tab_label} rows in your library yet. Resolve (Cinejoy → Movy → NEPU) runs from the source pages — this page filters your real library rows only."
                 )
             } else {
                 format!("No {chip_label} rows in your {tab_label} rows.")
@@ -5618,7 +6014,8 @@ impl AppView {
         match download_action(Some(url.as_str())) {
             DownloadAction::NeedsResolver => {
                 self.discover_note = Some(format!(
-                    "“{title}”: no direct URL — resolution needs the wry resolver host (W2-D); nothing was queued."
+                    "“{title}”: no direct URL — play it from its source page to resolve via \
+                     Cinejoy → Movy → NEPU; queuing a resolved stream is not wired yet, so nothing was queued."
                 ));
             }
             DownloadAction::Queue => {
@@ -6443,5 +6840,75 @@ mod tests {
         assert!(watchlist_note("X", &same_on).contains("already tracked"));
         let same_off = writes::WatchlistReceipt { backup: None, changed: false, on_list: false };
         assert!(watchlist_note("X", &same_off).contains("was not tracked"));
+    }
+
+    // ── W2-D: resolver note formatting + route mapping (pure) ───────────────
+
+    #[test]
+    fn resolving_note_names_query_and_the_three_sources() {
+        let n = resolving_note("Dune");
+        assert!(n.contains("Dune"), "{n}");
+        assert!(n.contains("Cinejoy") && n.contains("Movy") && n.contains("NEPU"), "{n}");
+    }
+
+    #[test]
+    fn resolve_route_maps_movie_and_episode() {
+        assert_eq!(resolve_route(None), "movie");
+        assert_eq!(resolve_route(Some((2, 5))), "S02E05");
+        assert_eq!(resolve_route(Some((10, 1))), "S10E01");
+    }
+
+    #[test]
+    fn playable_note_reports_source_quality_and_headers_honesty() {
+        let n = playable_note(
+            "Dune",
+            &arbitration::SourceKind::Cinejoy,
+            arbitration::Quality::Hd1080,
+            "cinejoy/light",
+            "Referer: https://x/",
+        );
+        assert!(n.contains("Dune"), "{n}");
+        assert!(n.contains("cinejoy"), "{n}");
+        assert!(n.contains("1080p"), "{n}");
+        assert!(n.contains("cinejoy/light"), "{n}");
+        assert!(n.contains("does not forward them yet"), "{n}");
+
+        let none = playable_note(
+            "Dune",
+            &arbitration::SourceKind::Nepu,
+            arbitration::Quality::Uhd2160,
+            "nepu/nepu-resolver",
+            "",
+        );
+        assert!(none.contains("no source headers needed"), "{none}");
+    }
+
+    #[test]
+    fn failed_note_lists_every_attempt_in_order() {
+        let attempts = vec![
+            ("cinejoy".to_string(), "cinejoy: HTTP 502".to_string()),
+            ("movy".to_string(), "movy: a numeric tmdb id is required".to_string()),
+            ("nepu".to_string(), "nepu: cf challenge".to_string()),
+        ];
+        let n = failed_note("Dune", &attempts);
+        assert!(n.starts_with("Resolve “Dune” failed —"), "{n}");
+        let ci = n.find("cinejoy").unwrap();
+        let mi = n.find("movy").unwrap();
+        let ni = n.find("nepu").unwrap();
+        assert!(ci < mi && mi < ni, "attempt order preserved: {n}");
+
+        let empty = failed_note("Dune", &[]);
+        assert!(empty.contains("no source returned a candidate"), "{empty}");
+    }
+
+    #[test]
+    fn is_direct_target_routes_urls_and_existing_files_only() {
+        assert!(is_direct_target("https://cdn/x.m3u8", false));
+        assert!(is_direct_target("C:/media/x.mkv", true));
+        // A non-existent local path, an empty path, or a bare id must resolve.
+        assert!(!is_direct_target("C:/media/x.mkv", false));
+        assert!(!is_direct_target("", false));
+        assert!(!is_direct_target("tt0111161", false));
+        assert!(!is_direct_target("nepu:abc", false));
     }
 }

@@ -59,7 +59,7 @@
 
 #![allow(dead_code)] // API completed ahead of its shell caller (W2 shell batch).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -142,10 +142,14 @@ impl IpcInbox {
 /// A [`PageHost`] over the real GPUI WebView2 child host. Thin; **untested-live**
 /// (there is no WebView2 in tests). See the module note on the main-thread /
 /// message-pump constraint.
+///
+/// The host is held behind an [`Rc`] so the shell can keep one long-lived,
+/// hidden WebView2 per resolver while building a fresh [`ResolverService`] (and
+/// thus a fresh [`WebviewPageHost`]) on every resolve.
 pub struct WebviewPageHost {
-    host: crate::webview::WebviewHost,
+    host: Rc<crate::webview::WebviewHost>,
     inbox: IpcInbox,
-    seq: u64,
+    seq: Cell<u64>,
     /// Poll interval while waiting for an eval reply.
     poll: Duration,
 }
@@ -155,14 +159,64 @@ impl WebviewPageHost {
     /// must have passed `Box::new(inbox.handler())` to `WebviewOpts::ipc` when it
     /// built `host`.
     pub fn new(host: crate::webview::WebviewHost, inbox: IpcInbox) -> Self {
+        Self::shared(Rc::new(host), inbox)
+    }
+
+    /// Wrap a host already held behind an [`Rc`] (the shell's long-lived, hidden
+    /// resolver host) plus its inbox.
+    pub fn shared(host: Rc<crate::webview::WebviewHost>, inbox: IpcInbox) -> Self {
         Self {
             host,
             inbox,
-            seq: 0,
+            seq: Cell::new(0),
             poll: Duration::from_millis(20),
         }
     }
 }
+
+/// Deliver pending **thread** messages (a bounded modal pump). WebView2 delivers
+/// its IPC callback on the thread's message loop, so when a resolver blocks the
+/// GPUI main thread on [`WebviewPageHost::eval`] the reply cannot arrive unless
+/// the loop is pumped here. Kept small and bounded so a stuck resize loop cannot
+/// spin forever; a no-op off Windows. This is the piece that lets the hidden
+/// resolver host work from a blocking main-thread call — **untested-live**.
+#[cfg(target_os = "windows")]
+fn pump_messages() {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        private: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+    }
+    const PM_REMOVE: u32 = 0x0001;
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    let mut guard = 0;
+    while guard < 256 && unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        guard += 1;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pump_messages() {}
 
 impl PageHost for WebviewPageHost {
     fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -170,8 +224,8 @@ impl PageHost for WebviewPageHost {
     }
 
     fn eval(&mut self, js: &str, timeout: Duration) -> Result<String, String> {
-        self.seq = self.seq.wrapping_add(1);
-        let tag = format!("__rh{}", self.seq);
+        let tag = format!("__rh{}", self.seq.get().wrapping_add(1));
+        self.seq.set(self.seq.get().wrapping_add(1));
         let tag_lit = serde_json::to_string(&tag).unwrap_or_else(|_| "\"\"".to_string());
         // Wrap the expression so the value (or the thrown error) rides back over
         // the page->host IPC channel, tagged for correlation.
@@ -194,10 +248,13 @@ catch(__e){{try{{window.ipc.postMessage(JSON.stringify({{r:{tag_lit},e:String(__
             }
             if start.elapsed() >= timeout {
                 return Err(format!(
-                    "webview eval timed out after {}ms (no IPC reply — is the message pump running?)",
+                    "webview eval timed out after {}ms (no IPC reply — message pump did not deliver it)",
                     timeout.as_millis()
                 ));
             }
+            // Pump the thread's messages so the WebView2 IPC reply can arrive,
+            // then yield the CPU briefly.
+            pump_messages();
             std::thread::sleep(self.poll);
         }
     }
@@ -330,6 +387,64 @@ impl SpeedDb for NoSpeeds {
     }
     fn mark_failure(&self, _source: &str, _lane: &str, _now: i64) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// A [`SpeedDb`] over the real `%APPDATA%/media-hub/hub.db` `source_speed` table.
+///
+/// `galahub-gpui` has **no `rusqlite` dependency**, so this cannot hold a
+/// `rusqlite::Connection` field. Instead each read opens the real hub.db through
+/// [`galahub_core::db::open_read_only`] (type-inferred, so no `rusqlite` name is
+/// needed) and delegates to [`arbitration::load_all`]. A read-only connection
+/// cannot run `load_all`'s `ensure_schema` `CREATE TABLE`, so a missing/older
+/// table falls back to the read-only-safe [`galahub_core::db::source_speeds`]
+/// reader (empty = honest "not measured yet"). Ranking then uses the real
+/// measured rows when present, else the seeded priors.
+///
+/// The two write paths ([`SpeedDb::upsert_sample`] / [`SpeedDb::mark_failure`])
+/// honestly error: this shell holds hub.db read-only and has no write path for
+/// the `source_speed` table (only `writes::history_upsert` / the gate, which do
+/// not cover speeds). No measurement is ever silently dropped.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HubDbSpeeds;
+
+impl HubDbSpeeds {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SpeedDb for HubDbSpeeds {
+    fn load_speeds(&self) -> Result<Vec<SourceSpeed>, String> {
+        let path = galahub_core::paths::default_db_path().map_err(|e| e.to_string())?;
+        let conn = galahub_core::db::open_read_only(&path).map_err(|e| e.to_string())?;
+        match arbitration::load_all(&conn) {
+            Ok(rows) => Ok(rows),
+            Err(_) => {
+                // ensure_schema cannot CREATE on a read-only db; use the
+                // read-only-safe reader (empty when the table is absent).
+                let rows = galahub_core::db::source_speeds(&conn).map_err(|e| e.to_string())?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| SourceSpeed {
+                        source: r.source,
+                        lane: r.lane,
+                        ewma_mib_s: r.ewma_mib_s,
+                        samples: r.samples,
+                        last_probe: r.last_probe,
+                        fail_until: r.fail_until,
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    fn upsert_sample(&self, _source: &str, _lane: &str, _measured_mib_s: f64, _now: i64) -> Result<f64, String> {
+        Err("speed recording is unavailable: galahub-gpui holds hub.db read-only and has no write path for source_speed".to_string())
+    }
+
+    fn mark_failure(&self, _source: &str, _lane: &str, _now: i64) -> Result<(), String> {
+        Err("speed penalty is unavailable: galahub-gpui holds hub.db read-only and has no write path for source_speed".to_string())
     }
 }
 
