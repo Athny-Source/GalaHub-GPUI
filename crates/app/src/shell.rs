@@ -13,17 +13,21 @@
 //! "no poster yet" instead of faking an image.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
 };
 use galahub_core::paths;
+use galahub_core::posters;
+use galahub_core::poster_store;
 use galahub_core::system::{self, SystemSnapshot};
 use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
     KeyDownEvent, ObjectFit, ParentElement as _, Render, StatefulInteractiveElement as _,
     Styled, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, relative,
 };
@@ -180,6 +184,11 @@ pub struct AppView {
     art_root: std::path::PathBuf,
     art_keys: db::ArtKeys,
     art_cache: Entity<art::ArtCache>,
+    /// U8c poster cache: real index numbers (None = no poster-cache.db yet),
+    /// the running prefetch's (processed, total), and the last result note.
+    art_stats: Option<poster_store::ArtStats>,
+    prefetch: Option<(usize, usize)>,
+    prefetch_note: Option<String>,
 }
 
 impl AppView {
@@ -218,6 +227,9 @@ impl AppView {
             art_root: std::path::PathBuf::new(),
             art_keys: db::ArtKeys::default(),
             art_cache: art::ArtCache::new_entity(art::TEXTURE_BUDGET_BYTES, cx),
+            art_stats: None,
+            prefetch: None,
+            prefetch_note: None,
         };
         view.load();
         view
@@ -275,6 +287,7 @@ impl AppView {
                 self.settings_map = Err(e);
             }
         }
+        self.art_stats = self.read_art_stats();
         self.sys = system::system_snapshot();
         let n = self.showcase_count();
         if n != self.showcase.len() {
@@ -2484,6 +2497,175 @@ impl AppView {
         cx.notify();
     }
 
+    /// Real poster-cache index numbers, read without creating the cache file
+    /// (absent index -> None -> honest "no poster cache on disk yet").
+    fn read_art_stats(&self) -> Option<poster_store::ArtStats> {
+        if self.art_root.as_os_str().is_empty() {
+            return None;
+        }
+        let db = poster_store::index_db_path(&self.art_root);
+        let root = poster_store::posters_root(&self.art_root);
+        poster_store::ArtIndex::open_existing(&db, &root)
+            .ok()
+            .flatten()
+            .and_then(|idx| idx.stats().ok())
+    }
+
+    /// Effective posters_max_gb from hub.db (documented default 4 when unset).
+    fn effective_cap_gb(&self) -> u32 {
+        self.settings_map
+            .as_ref()
+            .ok()
+            .map(|m| settings::arbitration(m).posters_max_gb)
+            .unwrap_or(settings::DEFAULT_POSTERS_MAX_GB)
+    }
+
+    /// Whether hub.db has a TMDB API key (only used for honest prefetch copy:
+    /// the image URLs themselves are fetched without it).
+    fn tmdb_key_set(&self) -> bool {
+        self.settings_map
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get("tmdb_api_key"))
+            .map(|v| !v.trim().is_empty() && v.trim() != posters::NOT_CONNECTED)
+            .unwrap_or(false)
+    }
+
+    /// Settings "Prefetch library posters" (U8c): seed the queue from the
+    /// real hub.db cache rows (read-only), run the U8a prefetch queue on a
+    /// background executor with live progress, then enforce the posters_max_gb
+    /// cap with the library keys as the keep-set. Only the poster cache is
+    /// written — hub.db is never modified (no write gate involved).
+    fn start_prefetch(&mut self, cx: &mut Context<Self>) {
+        if self.prefetch.is_some() {
+            self.prefetch_note = Some(settings::PREFETCH_BUSY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let dir = match paths::default_db_path() {
+            Ok(p) => match p.parent() {
+                Some(d) => d.to_path_buf(),
+                None => {
+                    self.prefetch_note = Some("Prefetch: hub.db has no parent directory — nothing started.".into());
+                    cx.notify();
+                    return;
+                }
+            },
+            Err(e) => {
+                self.prefetch_note = Some(format!("Prefetch: nothing started — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let hub = dir.join(paths::DB_FILE);
+        let items = match db::open_read_only(&hub)
+            .map_err(|e| e.to_string())
+            .and_then(|conn| poster_store::seed_from_hub(&conn))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.prefetch_note = Some(format!("Prefetch: could not read hub.db cache rows — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        if items.is_empty() {
+            self.prefetch_note = Some(settings::PREFETCH_EMPTY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let cap_gb = self.effective_cap_gb();
+        let mut keep: Vec<String> = self.art_keys.posters.values().cloned().collect();
+        keep.extend(self.art_keys.backdrops.values().cloned());
+        keep.sort();
+        keep.dedup();
+        let total = items.len();
+        self.prefetch = Some((0, total));
+        self.prefetch_note = None;
+        cx.notify();
+
+        let progress = Arc::new(AtomicUsize::new(0));
+        let p_work = progress.clone();
+        let work_dir = dir;
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let idx = poster_store::ArtIndex::open(
+                    &poster_store::index_db_path(&work_dir),
+                    &poster_store::posters_root(&work_dir),
+                );
+                match idx {
+                    Err(e) => Err(e),
+                    Ok(idx) => {
+                        let on_progress = |n: usize| {
+                            p_work.store(n, Ordering::SeqCst);
+                        };
+                        poster_store::prefetch_with_progress(
+                            &idx,
+                            &items,
+                            poster_store::DEFAULT_WORKERS,
+                            poster_store::now(),
+                            &poster_store::HttpFetcher::new(),
+                            &on_progress,
+                        )
+                        .and_then(|report| {
+                            let evicted = idx.evict_lru(&keep, poster_store::cap_bytes_for_gb(cap_gb))?;
+                            let stats = idx.stats().ok();
+                            Ok((report, evicted, stats))
+                        })
+                    }
+                }
+            });
+            loop {
+                let n = progress.load(Ordering::SeqCst);
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(pf) = view.prefetch.as_mut() {
+                        pf.0 = n;
+                    }
+                    cx.notify();
+                });
+                if work.is_ready() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| view.finish_prefetch(result, cx));
+        })
+        .detach();
+    }
+
+    /// Apply a finished prefetch run: honest result note from the real report
+    /// + eviction numbers, then reload (new files now render, stats refresh).
+    fn finish_prefetch(
+        &mut self,
+        result: Result<
+            (
+                poster_store::PrefetchReport,
+                poster_store::EvictReport,
+                Option<poster_store::ArtStats>,
+            ),
+            String,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefetch = None;
+        match result {
+            Ok((report, evicted, stats)) => {
+                let cap_gb = self.effective_cap_gb();
+                let key_set = self.tmdb_key_set();
+                if let Some(s) = stats {
+                    self.art_stats = Some(s);
+                }
+                self.prefetch_note = Some(settings::prefetch_note(&report, &evicted, cap_gb, key_set));
+                self.load();
+            }
+            Err(e) => {
+                self.prefetch_note = Some(format!("Prefetch failed — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
     /// Apply a Settings edit through the U7 write gate: env check -> backup ->
     /// set/unset -> reload from hub.db. Every outcome is an honest note.
     fn settings_apply(&mut self, key: &'static str, value: Option<&str>, cx: &mut Context<Self>) {
@@ -2818,7 +3000,7 @@ impl AppView {
                     div()
                         .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
                         .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Poster cache cap"))
-                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("posters_max_gb — library art is never evicted; only Discover art is LRU-pruned (U8).")),
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("posters_max_gb — enforced after each poster prefetch; library art is never evicted, only non-library art is LRU-pruned oldest-first.")),
                 )
                 .child(
                     div()
@@ -2976,6 +3158,52 @@ impl AppView {
             );
         }
         col = col.child(self.settings_card("BACKUPS & ROLLBACK", bk.into_any_element()));
+
+        // ── Poster cache (U8c) ────────────────────────────────────────
+        let (held, held_bytes) = {
+            let cache = self.art_cache.read(cx);
+            (cache.held(), cache.held_bytes())
+        };
+        let stats_line = settings::cache_stats_line(self.art_stats.as_ref(), held, held_bytes);
+        let button_label = match self.prefetch {
+            Some((p, n)) => format!("Fetching… {p} / {n}"),
+            None => "Prefetch library posters".to_string(),
+        };
+        let mut pc = div().flex().flex_col().gap(px(8.));
+        pc = pc.child(
+            div()
+                .flex().flex_row().items_center().gap(px(12.))
+                .child(
+                    div()
+                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Library poster prefetch"))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint)
+                            .child("Downloads the ok TMDB poster (w342) and backdrop (w780) URLs from hub.db into <data dir>/posters, then applies the posters_max_gb cap (library art is never evicted). Cache only — hub.db is not modified.")),
+                )
+                .child(
+                    div()
+                        .id("prefetch-posters")
+                        .px(px(12.)).py(px(6.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.accent).text_color(t.on_accent)
+                        .text_size(px(theme::TEXT_TAG)).font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.start_prefetch(cx)))
+                        .child(button_label),
+                ),
+        );
+        pc = pc.child(
+            div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(stats_line),
+        );
+        if let Some(note) = &self.prefetch_note {
+            pc = pc.child(
+                div().px(px(12.)).py(px(8.)).rounded(px(10.))
+                    .bg(t.accent_soft).border_1().border_color(t.accent)
+                    .text_size(px(11.5)).text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        col = col.child(self.settings_card("POSTER CACHE", pc.into_any_element()));
 
         col = col.child(
             div()

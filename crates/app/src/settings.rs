@@ -419,6 +419,73 @@ pub const WRITES_DISABLED_NOTE: &str =
 pub const GATE_ON_LINE: &str = "writes enabled (GALAHUB_ALLOW_WRITES=1) — each save copies hub.db to hub.db.bak-<ts> first";
 pub const GATE_OFF_LINE: &str = "read-only — set GALAHUB_ALLOW_WRITES=1 and restart to edit";
 
+/// Poster cache copy (U8c): one decimal MB value from real bytes.
+pub fn fmt_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+/// Settings cache stats line from the real poster-cache index (or an honest
+/// no-cache-on-disk line when the index file does not exist) plus the live
+/// decoded-texture numbers from ArtCache.
+pub fn cache_stats_line(stats: Option<&galahub_core::poster_store::ArtStats>, held: usize, held_bytes: u64) -> String {
+    let budget_mb = crate::art::TEXTURE_BUDGET_BYTES / 1_048_576;
+    match stats {
+        None => format!(
+            "No poster cache on disk yet — 0 files · 0.0 MB · {held} texture{} held ({budget_mb} MB texture budget).",
+            if held == 1 { "" } else { "s" }
+        ),
+        Some(st) => format!(
+            "{} file{} · {} on disk · {held} texture{} held ({} in memory · {budget_mb} MB texture budget).",
+            st.files,
+            if st.files == 1 { "" } else { "s" },
+            fmt_mb(st.bytes),
+            if held == 1 { "" } else { "s" },
+            fmt_mb(held_bytes)
+        ),
+    }
+}
+
+/// Honest result line for one prefetch run: what the queue really did, what
+/// the cap did, and (when the TMDB API key is unset) that only the URLs
+/// already cached in hub.db were fetched.
+pub fn prefetch_note(
+    report: &galahub_core::poster_store::PrefetchReport,
+    evicted: &galahub_core::poster_store::EvictReport,
+    cap_gb: u32,
+    tmdb_key_set: bool,
+) -> String {
+    let mut s = String::new();
+    if !tmdb_key_set {
+        s.push_str("TMDB API key not set — fetching only the image URLs already cached in hub.db. ");
+    }
+    s.push_str(&format!(
+        "Prefetch: {} fetched · {} already cached or fresh 404 · {} not found (404, skipped for 30 days) · {} failed (retried next run).",
+        report.done, report.skipped, report.missing, report.failed
+    ));
+    if evicted.removed > 0 {
+        s.push_str(&format!(
+            " Cap {cap_gb} GB: evicted {} non-library file{} ({} freed), {} left on disk; library art kept.",
+            evicted.removed,
+            if evicted.removed == 1 { "" } else { "s" },
+            fmt_mb(evicted.bytes_freed),
+            fmt_mb(evicted.remaining_bytes)
+        ));
+    } else {
+        s.push_str(&format!(
+            " Cap {cap_gb} GB: nothing evicted, {} on disk.",
+            fmt_mb(evicted.remaining_bytes)
+        ));
+    }
+    s
+}
+
+/// Copy for the empty queue: no ok TMDB rows in hub.db -> nothing to fetch.
+pub const PREFETCH_EMPTY_NOTE: &str =
+    "Nothing to prefetch — hub.db has no ok TMDB poster/backdrop rows yet (the Tauri app fills poster_cache / backdrop_cache when it resolves metadata).";
+
+/// Copy for a prefetch started while one is already running.
+pub const PREFETCH_BUSY_NOTE: &str = "Prefetch already running — its result line will appear here.";
+
 /// Colour themes the reference app ships. Only the first is ported to GPUI.
 pub const ACTIVE_THEME: &str = "Navy · stream";
 pub const UNPORTED_THEMES: [&str; 10] = [
@@ -605,6 +672,47 @@ mod tests {
         assert_eq!(MAX_CONCURRENT_FRAGMENTS, 32);
         assert!(!GATE_ON_LINE.contains("read-only"));
         assert!(GATE_OFF_LINE.contains("GALAHUB_ALLOW_WRITES=1"));
+    }
+
+    #[test]
+    fn cache_stats_line_is_honest_about_missing_and_real_indexes() {
+        let none = cache_stats_line(None, 0, 0);
+        assert!(none.starts_with("No poster cache on disk yet"));
+        assert!(none.contains("0 files"));
+        assert!(none.contains("96 MB texture budget"));
+        let st = galahub_core::poster_store::ArtStats { files: 3, bytes: 768 * 1024 * 3 };
+        let line = cache_stats_line(Some(&st), 2, 1_048_576 * 5 / 2);
+        assert!(line.starts_with("3 files · 2.2 MB on disk"), "{line}");
+        assert!(line.contains("2 textures held (2.5 MB in memory · 96 MB texture budget)"));
+        let one = cache_stats_line(Some(&galahub_core::poster_store::ArtStats { files: 1, bytes: 1024 }), 1, 0);
+        assert!(one.starts_with("1 file · 0.0 MB on disk"));
+        assert!(one.contains("1 texture held"));
+        assert_eq!(fmt_mb(0), "0.0 MB");
+        assert_eq!(fmt_mb(1_048_576), "1.0 MB");
+    }
+
+    #[test]
+    fn prefetch_note_states_results_cap_and_missing_key() {
+        use galahub_core::poster_store::{EvictReport, PrefetchReport};
+        let rep = PrefetchReport { done: 4, skipped: 10, missing: 2, failed: 1 };
+        let ev = EvictReport { removed: 0, bytes_freed: 0, remaining_bytes: 8 * 1_048_576 };
+        let with_key = prefetch_note(&rep, &ev, 4, true);
+        assert!(!with_key.contains("TMDB API key not set"));
+        assert!(with_key.contains("4 fetched"));
+        assert!(with_key.contains("10 already cached or fresh 404"));
+        assert!(with_key.contains("2 not found (404, skipped for 30 days)"));
+        assert!(with_key.contains("1 failed (retried next run)"));
+        assert!(with_key.contains("Cap 4 GB: nothing evicted, 8.0 MB on disk."));
+        let ev2 = EvictReport { removed: 2, bytes_freed: 3 * 1_048_576, remaining_bytes: 5 * 1_048_576 };
+        let no_key = prefetch_note(&rep, &ev2, 2, false);
+        assert!(no_key.starts_with("TMDB API key not set"));
+        assert!(no_key.contains("evicted 2 non-library files (3.0 MB freed), 5.0 MB left on disk; library art kept."));
+        assert!(no_key.contains("Cap 2 GB"));
+        let ev3 = EvictReport { removed: 1, bytes_freed: 1_048_576, remaining_bytes: 0 };
+        let n = prefetch_note(&PrefetchReport::default(), &ev3, 16, true);
+        assert!(n.contains("evicted 1 non-library file (1.0 MB freed)"));
+        assert!(PREFETCH_EMPTY_NOTE.contains("hub.db has no ok TMDB"));
+        assert!(PREFETCH_BUSY_NOTE.contains("already running"));
     }
 
     #[test]

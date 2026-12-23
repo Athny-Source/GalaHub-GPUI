@@ -58,6 +58,14 @@ pub const MIN_ART_BYTES: usize = 1024;
 pub const MAX_WORKERS: usize = 8;
 /// Default worker pool size (POSTER-STORAGE.md: 6-8).
 pub const DEFAULT_WORKERS: usize = 6;
+/// Bytes in one gibibyte (posters_max_gb is stored in whole GB).
+pub const GB: u64 = 1024 * 1024 * 1024;
+
+/// Byte cap for a stored posters_max_gb value (U8c: callers pass the
+/// effective cap, so a missing/0 setting is the Settings model default).
+pub fn cap_bytes_for_gb(gb: u32) -> u64 {
+    gb as u64 * GB
+}
 
 /// Which art slot an entry occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -190,6 +198,13 @@ pub struct EvictReport {
     pub remaining_bytes: u64,
 }
 
+/// Real numbers for the Settings cache line: ok rows on disk and their size.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtStats {
+    pub files: usize,
+    pub bytes: u64,
+}
+
 /// The on-disk store: a connection to `poster-cache.db` plus the `posters/`
 /// root it indexes.
 pub struct ArtIndex {
@@ -210,6 +225,20 @@ impl ArtIndex {
             conn: Mutex::new(conn),
             root: root.to_path_buf(),
         })
+    }
+
+    /// Open an index that already exists; Ok(None) when index_db is not on
+    /// disk (so reading stats never creates the cache file).
+    pub fn open_existing(index_db: &Path, root: &Path) -> Result<Option<Self>, String> {
+        if !index_db.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open(index_db).map_err(|e| format!("open {}: {e}", index_db.display()))?;
+        ensure_schema(&conn)?;
+        Ok(Some(Self {
+            conn: Mutex::new(conn),
+            root: root.to_path_buf(),
+        }))
     }
 
     /// In-memory index over a real `root` (tests).
@@ -392,6 +421,22 @@ impl ArtIndex {
         Ok(n.max(0) as u64)
     }
 
+    /// ok row count + bytes (the Settings cache stats line).
+    pub fn stats(&self) -> Result<ArtStats, String> {
+        let g = self.lock()?;
+        let (files, bytes): (i64, i64) = g
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM poster_files WHERE status = 'ok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("stats: {e}"))?;
+        Ok(ArtStats {
+            files: files.max(0) as usize,
+            bytes: bytes.max(0) as u64,
+        })
+    }
+
     /// LRU-evict `ok` rows whose key is not in `keep` (library art is never
     /// evicted), oldest `fetched_at` first, until the total is <= `cap_bytes`.
     pub fn evict_lru(&self, keep: &[String], cap_bytes: u64) -> Result<EvictReport, String> {
@@ -540,12 +585,71 @@ pub fn prefetch_with(
     now: i64,
     fetcher: &dyn ArtFetcher,
 ) -> Result<PrefetchReport, String> {
+    prefetch_with_progress(index, items, workers, now, fetcher, &|_| {})
+}
+
+#[derive(Default)]
+struct PrefetchCounters {
+    done: AtomicUsize,
+    skipped: AtomicUsize,
+    missing: AtomicUsize,
+    failed: AtomicUsize,
+}
+
+fn prefetch_one(index: &ArtIndex, item: &PrefetchItem, now: i64, fetcher: &dyn ArtFetcher, c: &PrefetchCounters) {
+    if !valid_key(&item.key) || key_from_url(&item.url).as_deref() != Some(item.key.as_str()) {
+        c.failed.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    match index.file_for(item.kind, &item.key) {
+        Ok(Some(_)) => {
+            c.skipped.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        Ok(None) => {}
+        Err(_) => {
+            c.failed.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+    }
+    if matches!(index.fresh_miss(item.kind, &item.key, now), Ok(true)) {
+        c.skipped.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    match fetcher.fetch(&item.url) {
+        Ok(bytes) => match index.put(item.kind, &item.key, &bytes, now) {
+            Ok(_) => {
+                c.done.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(_) => {
+                c.failed.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+        Err(FetchError::NotFound) => {
+            let _ = index.record_status(item.kind, &item.key, "miss", now);
+            c.missing.fetch_add(1, Ordering::SeqCst);
+        }
+        Err(FetchError::Retryable(_)) => {
+            c.failed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// prefetch_with plus an on_progress(processed) callback after every item
+/// (U8c: the Settings button shows processed / items.len() live). The
+/// callback runs on worker threads and must be cheap + thread-safe.
+pub fn prefetch_with_progress(
+    index: &ArtIndex,
+    items: &[PrefetchItem],
+    workers: usize,
+    now: i64,
+    fetcher: &dyn ArtFetcher,
+    on_progress: &(dyn Fn(usize) + Sync),
+) -> Result<PrefetchReport, String> {
     let workers = workers.clamp(1, MAX_WORKERS).min(items.len().max(1));
     let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let skipped = AtomicUsize::new(0);
-    let missing = AtomicUsize::new(0);
-    let failed = AtomicUsize::new(0);
+    let processed = AtomicUsize::new(0);
+    let c = PrefetchCounters::default();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
@@ -553,51 +657,17 @@ pub fn prefetch_with(
                 if i >= items.len() {
                     break;
                 }
-                let item = &items[i];
-                if !valid_key(&item.key) || key_from_url(&item.url).as_deref() != Some(item.key.as_str()) {
-                    failed.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-                match index.file_for(item.kind, &item.key) {
-                    Ok(Some(_)) => {
-                        skipped.fetch_add(1, Ordering::SeqCst);
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        failed.fetch_add(1, Ordering::SeqCst);
-                        continue;
-                    }
-                }
-                if matches!(index.fresh_miss(item.kind, &item.key, now), Ok(true)) {
-                    skipped.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-                match fetcher.fetch(&item.url) {
-                    Ok(bytes) => match index.put(item.kind, &item.key, &bytes, now) {
-                        Ok(_) => {
-                            done.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Err(_) => {
-                            failed.fetch_add(1, Ordering::SeqCst);
-                        }
-                    },
-                    Err(FetchError::NotFound) => {
-                        let _ = index.record_status(item.kind, &item.key, "miss", now);
-                        missing.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(FetchError::Retryable(_)) => {
-                        failed.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
+                prefetch_one(index, &items[i], now, fetcher, &c);
+                let n = processed.fetch_add(1, Ordering::SeqCst) + 1;
+                on_progress(n);
             });
         }
     });
     Ok(PrefetchReport {
-        done: done.into_inner(),
-        skipped: skipped.into_inner(),
-        missing: missing.into_inner(),
-        failed: failed.into_inner(),
+        done: c.done.into_inner(),
+        skipped: c.skipped.into_inner(),
+        missing: c.missing.into_inner(),
+        failed: c.failed.into_inner(),
     })
 }
 
@@ -898,5 +968,59 @@ mod tests {
         // Port 1 refuses immediately — no network needed.
         let r = f.fetch("http://127.0.0.1:1/abc.jpg");
         assert!(matches!(r, Err(FetchError::Retryable(_))));
+    }
+
+    #[test]
+    fn stats_and_open_existing_never_create_the_cache() {
+        let data = temp_root("stats");
+        let db = index_db_path(&data);
+        let root = posters_root(&data);
+        // Absent index -> Ok(None), and no file is created by the read.
+        assert!(ArtIndex::open_existing(&db, &root).unwrap().is_none());
+        assert!(!db.is_file());
+        let idx = ArtIndex::open(&db, &root).unwrap();
+        idx.put(ArtKind::Poster, "one", &jpeg(2000), 1).unwrap();
+        idx.put(ArtKind::Backdrop, "two", &jpeg(3000), 2).unwrap();
+        idx.record_status(ArtKind::Poster, "gone", "miss", 3).unwrap();
+        // Miss rows do not count as files or bytes.
+        assert_eq!(idx.stats().unwrap(), ArtStats { files: 2, bytes: 5000 });
+        assert_eq!(idx.stats().unwrap().bytes, idx.total_bytes().unwrap());
+        let reopened = ArtIndex::open_existing(&db, &root).unwrap().unwrap();
+        assert_eq!(reopened.stats().unwrap(), ArtStats { files: 2, bytes: 5000 });
+        // Empty existing cache is honest 0/0.
+        let empty = temp_root("stats_empty");
+        let eidx = ArtIndex::open(&index_db_path(&empty), &posters_root(&empty)).unwrap();
+        assert_eq!(eidx.stats().unwrap(), ArtStats { files: 0, bytes: 0 });
+        assert_eq!(cap_bytes_for_gb(4), 4 * 1024 * 1024 * 1024);
+        assert_eq!(cap_bytes_for_gb(0), 0);
+    }
+
+    #[test]
+    fn prefetch_reports_progress_for_every_item() {
+        let root = temp_root("progress");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        idx.put(ArtKind::Poster, "already", &jpeg(1500), 10).unwrap();
+        let items: Vec<PrefetchItem> = ["good", "gone", "already", "flaky"]
+            .iter()
+            .map(|k| PrefetchItem { key: k.to_string(), kind: ArtKind::Poster, url: url_for(k) })
+            .collect();
+        let fake = FakeFetcher {
+            ok: vec![(url_for("good"), jpeg(2500))],
+            missing: vec![url_for("gone")],
+            retry: vec![url_for("flaky")],
+        };
+        let seen = std::sync::Mutex::new(Vec::<usize>::new());
+        let cb = |n: usize| seen.lock().unwrap().push(n);
+        let rep = prefetch_with_progress(&idx, &items, 1, 1000, &fake, &cb).unwrap();
+        assert_eq!(rep, PrefetchReport { done: 1, skipped: 1, missing: 1, failed: 1 });
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen, vec![1, 2, 3, 4], "one callback per item, 1-based");
+        // Multi-worker run still reports each item exactly once.
+        let seen2 = std::sync::Mutex::new(Vec::<usize>::new());
+        let cb2 = |n: usize| seen2.lock().unwrap().push(n);
+        let _ = prefetch_with_progress(&idx, &items, 4, 1000, &fake, &cb2).unwrap();
+        let mut seen2 = seen2.into_inner().unwrap();
+        seen2.sort_unstable();
+        assert_eq!(seen2, vec![1, 2, 3, 4]);
     }
 }
