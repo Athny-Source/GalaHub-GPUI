@@ -1,19 +1,56 @@
-# GalaHub GPUI — redesign concept art (2026-12-22)
+# GalaHub GPUI — redesign concept art
 
-Model: `google/gemini-nano-banana-3` via OpenRouter Image API, 16:9 @ 2K (2720×1530), with `ref-aura-cinema.png` (owner's AURA Cinema reference) as the visual-language input. **Renders are moodboard / art-direction only — mockup text is not copy, and no layout is binding.** Layout verdict belongs to the owner's eye.
+Generators: OpenRouter Image API (`gen_concepts.py`, `aspect_ratio=16:9`, `resolution=2K`, `response_format=b64_json`). Default model `google/gemini-nano-banana-3` (2720×1530). **Renders are moodboard / art-direction only — mockup text is not copy, and no layout is binding.** Layout verdict belongs to the owner's eye. View copies (1376 px JPEG) in `view/`.
+
+References (in `docs/design/concepts/`):
+- `ref-aura-cinema.png` — owner's AURA Cinema reference #1 (warm espresso/amber, text rail).
+- `ref-original-launcher.png` — screenshot of the current Tauri GalaHub launcher (chrome to preserve: top bar with search/+ Open Media/Ask AI, 9-item rail, v0.1.0 + CPU/RAM card, Library Spotlight, Picked for you, now-playing bar with PiP/3D/Ambient/Split).
+- `ref-aura-navystream.png` — owner's AURA reference #2 (deep navy, slim 64px icon rail, gold accent, floating pill player, brand-tile row).
+
+## Set 1 — feature-expanded layout ideas (A–C)
+Model `google/gemini-nano-banana-3`, ref `ref-aura-cinema.png`.
 
 | file | screen | what it proposes | cost |
 |---|---|---|---|
-| `concept-a-home-hub.png` | Home / hub | hero Resume + Continue Watching + Recently Watched (left); Downloads queue, Airing This Week, Live Now (right); source health chips in top bar; bottom now-playing bar; rail: Home, Discover, Library, Downloads, Live TV, Calendar, Settings | $0.0737 |
-| `concept-b-discover.png` | Discover / source workbench | 3 panes: Sources/Lanes list (NEPU, Cinejoy Polaris/Nebula, Movy Seattle/Miami, IPTV, Pluto TV, Archive.org, Stremio addons) · result poster grid · selected-title detail with "Play from" stream rows, subtitles + audio chips | $0.0650 |
-| `concept-c-library-downloads.png` | Library + Downloads | backdrop banner + filter chips, dense 6-col poster grid with FILE/NEPU/URL badges and progress bars, right Downloads drawer (active jobs with speed/ETA + recently imported) | $0.0634 |
+| `concept-a-home-hub.png` | Home / hub | hero Resume + Continue Watching + Recently Watched; right column Downloads queue, Airing This Week, Live Now; source health chips; text rail + bottom bar | $0.0737 |
+| `concept-b-discover.png` | Discover workbench | 3 panes: Sources/Lanes (NEPU, Cinejoy Polaris/Nebula, Movy Seattle/Miami, IPTV, Pluto TV, Archive.org, Stremio addons) · poster grid · detail with "Play from" rows, subtitles/audio chips | $0.0650 |
+| `concept-c-library-downloads.png` | Library + Downloads | backdrop banner + filter chips, dense poster grid with FILE/NEPU/URL badges, right Downloads drawer | $0.0634 |
 
-Prompts: `prompt-a-home.txt`, `prompt-b-discover.txt`, `prompt-c-library.txt`; generator: `gen_concepts.py` (Image API, auto-drops rejected params). View copies (1376 px JPEG) in `view/`.
+Prompts: `prompt-a-home.txt`, `prompt-b-discover.txt`, `prompt-c-library.txt`.
 
-Total generation spend: **$0.202** (3 images, 0 retries). Balance after: see `GET /api/v1/credits` at time of run (~$67.8).
+## Set 2 — blends: original launcher chrome + concept additions (D–F)
+Model `google/gemini-nano-banana-3`, refs `ref-original-launcher.png` + `ref-aura-cinema.png`. Keeps the launcher's exact chrome and adds the concept layer.
+
+| file | screen | cost |
+|---|---|---|
+| `concept-d-home-blend.png` | Home blend: full-bleed hero behind Library Spotlight, poster art on Picked for you, right column Continue Watching / Downloads / Upcoming Releases / Live (2720×1530; Gemini needed 4 attempts — first 3 moderation-blocked) | $0.0887 |
+| `concept-e-discover-blend.png` | Movies/source workbench blend (2720×1530) | $0.0836 |
+| `concept-f-library-blend.png` | Library + Downloads drawer blend (2720×1530) | $0.0697 |
+
+Prompts: `prompt-d-home-blend.txt`, `prompt-e-discover-blend.txt`, `prompt-f-library-blend.txt`.
+Cross-model alternates (same prompts, refs, `qwen/qwen-image-3-pro`, 2048×1152, $0.081 each): `concept-d-home-blend-qwen.png`, `concept-e-discover-blend-qwen.png` (library variant pending/retry). `black-forest-labs/flux-3-1-image` returned 400 content-moderation on these prompts (even with AURA ref only) — no output.
+
+## Set 3 — navy "stream" style (G1–G4, owner pick)
+Model `google/gemini-nano-banana-3`, ref `ref-aura-navystream.png`. Slim icon-only rail, navy background, gold accent, painted hero with pill metadata, floating pill now-playing bar.
+
+| file | screen | what it proposes | cost |
+|---|---|---|---|
+| `concept-g1-home-stream.png` | Home | LIBRARY SPOTLIGHT hero with metadata pills + Resume/Watchlist/Trailers; "Source Hub Tiles" row (NEPU, CINEJOY, MOVY, IPTV, TWITCH, PLUTO TV painted tiles, first gold-outlined); Continue Watching row with %/time-left bars; Downloads row of 3 job cards | $0.0735 |
+| `concept-g2-discover-stream.png` | Movies / Discover | 3 panes: SOURCES list with status dots + speeds · 4-col poster grid with 4K·HDR badges + pill chip filters · detail panel (backdrop, THE SUBTERRANEAN, meta pills, PLAY FROM stream rows, gold Download, Bookmark, SUBTITLES chips, AUDIO chips) | $0.0777 |
+| `concept-g3-library-stream.png` | Library | backdrop banner "Library · 6,412 ITEMS" + pill filter chips; 5-col poster wall with FILE/NEPU/URL badges, gold progress bars, selected card outlined with check; right DOWNLOADS panel (3 jobs w/ source pill, %, speed, ETA, pause/cancel) + RECENTLY IMPORTED with green ticks | $0.0683 |
+| `concept-g4-live-epg-stream.png` | Live TV + Calendar | LIVE hero "CHAMPIONS FINAL: NORTH STAR vs EMBER" (● LIVE pill, pills, WATCH LIVE gold + RECORD + Guide); 5 painted channel tiles; "Guide — Tonight" EPG grid with hour ticks and live gold program bar; Upcoming Releases panel | $0.0761 |
+
+Prompts: `prompt-g1-home-stream.txt` … `prompt-g4-live-epg-stream.txt`.
 
 ## Known render flaws (for the eye)
-- A: bottom now-playing bar slightly overlaps the "Live Now" panel; poster row is cut by the bar (same overlay behaviour as the reference).
+- A: now-playing bar clips the "Live Now" panel; poster row cut by the bar.
 - B: filter controls appear twice (top bar + chips row) — pick one at build time.
-- C: now-playing bar overlays the bottom poster row (intended as overlay, but reduces grid height).
-- Mock text can garble on close read; do not quote it as real copy.
+- C: now-playing bar overlays the bottom poster row.
+- D: "Live" panel clipped by the now-playing bar.
+- E: top-left chip replaces the GalaHub breadcrumb; Download is one full-width gold button instead of per-stream rows; "4.8 MiB/s" repeats on the Cinejoy row.
+- F: two "Midnight Transit" rows in the queue (Cinejoy + Movy) — same title, different sources.
+- G1: Downloads cards are partly covered by the pill player.
+- G2: right panel IPTV row lacks a bitrate; poster grid bottom row clipped by pill bar.
+- G3: bottom poster rows clipped by pill bar.
+- G4: guide row 05 (Kids Orbit) is cut by the pill player.
+- Mock text can garble on close read; do not quote it as real copy. All titles/channels/dates are illustrative, not data from hub.db.

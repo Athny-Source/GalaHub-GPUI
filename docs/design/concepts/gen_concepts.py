@@ -37,9 +37,9 @@ def main():
     model, src, prompt_file, out = sys.argv[1:5]
     aspect = sys.argv[5] if len(sys.argv) > 5 else "16:9"
     resolution = sys.argv[6] if len(sys.argv) > 6 else "2K"
-    src = None if src in ("-", "null") else src
+    refs = [] if src in ("-", "null") else [x.strip() for x in src.split(";") if x.strip()]
     prompt = open(prompt_file, encoding="utf-8").read()
-    drop, t0 = [], time.time()
+    drop, t0, blocked = [], time.time(), 0
     for _attempt in range(6):
         body = {
             "model": model,
@@ -48,8 +48,8 @@ def main():
             "aspect_ratio": aspect,
             "resolution": resolution,
         }
-        if src:
-            body["input_references"] = [{"type": "image_url", "image_url": {"url": data_url(src)}}]
+        if refs:
+            body["input_references"] = [{"type": "image_url", "image_url": {"url": data_url(r)}} for r in refs]
         for k in drop:
             body.pop(k, None)
         try:
@@ -76,6 +76,12 @@ def main():
                 drop.append(m.group(1))
                 continue
             print(f"HTTP {e.code}: {msg}", file=sys.stderr)
+            if e.code == 400:
+                blocked += 1
+                if blocked >= 4:
+                    sys.exit("HTTP 400 four times: " + out)
+                time.sleep(4)
+                continue
             time.sleep(12)
         except Exception as e:
             print(str(e)[:300], file=sys.stderr)
