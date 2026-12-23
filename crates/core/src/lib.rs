@@ -17,3 +17,4 @@ pub mod paths;
 pub mod posters;
 pub mod subtitles;
 pub mod system;
+pub mod writes;

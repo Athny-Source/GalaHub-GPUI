@@ -20,6 +20,7 @@ use galahub_core::db::{
 };
 use galahub_core::paths;
 use galahub_core::system::{self, SystemSnapshot};
+use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
@@ -2276,10 +2277,80 @@ impl AppView {
     }
 
 
+    /// Apply a Settings edit through the U7 write gate: env check -> backup ->
+    /// set/unset -> reload from hub.db. Every outcome is an honest note.
+    fn settings_apply(&mut self, key: &'static str, value: Option<&str>, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.settings_note = Some(format!("{key}: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let path = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.settings_note = Some(format!("{key}: nothing saved — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let gate = writes::WriteGate::Allowed;
+        let now = writes::now_unix();
+        let res = match value {
+            Some(v) => writes::settings_set(&path, gate, key, v, now),
+            None => writes::settings_unset(&path, gate, key, now),
+        };
+        match res {
+            Ok(r) if r.changed => {
+                let backup = r
+                    .backup
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                self.settings_note = Some(match value {
+                    Some(v) => format!("Saved {key} = “{v}” · pre-write backup {backup}"),
+                    None => format!("{key} reset to the default (row removed) · pre-write backup {backup}"),
+                });
+                self.load();
+            }
+            Ok(_) => {
+                self.settings_note = Some(format!("{key} already had that value — nothing was written."));
+            }
+            Err(e) => {
+                self.settings_note = Some(format!("{key}: nothing saved — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// `↺ default` chip shown next to a stored arbitration/concurrency value:
+    /// deletes the row so the documented default applies again (gated).
+    fn reset_chip(&self, key: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .id(key)
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg3)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(10.5))
+            .text_color(t.text_dim)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_apply(key, None, cx)))
+            .child("↺ default")
+            .into_any_element()
+    }
+
     /// Settings page (U6, concept I5) — real `settings` rows from hub.db with
     /// credentials masked, Appearance (navy is the only ported theme) and the
-    /// Downloads / source-arbitration panel (documented defaults until U7/M4
-    /// store them). Read-only: every control click states that nothing changed.
+    /// Downloads / source-arbitration panel (documented defaults until the
+    /// owner stores a choice). Writes are gated by `GALAHUB_ALLOW_WRITES=1`
+    /// (U7): gate closed -> every click says nothing changed; gate open -> a
+    /// backup is taken first, the row is written and the page reloads from
+    /// hub.db (no optimistic UI).
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let map = match &self.settings_map {
@@ -2305,8 +2376,10 @@ impl AppView {
         let jobs = settings::concurrent_jobs(&map);
         let frags = settings::concurrent_fragments(&map);
         let secrets = settings::secret_count(&rows);
+        let gate_open = writes::WriteGate::from_env().is_allowed();
         let sub = format!(
-            "Read-only — {} settings read from hub.db, {} credential{} masked. Writes land with U7.",
+            "{} · {} settings read from hub.db, {} credential{} masked.",
+            if gate_open { settings::GATE_ON_LINE } else { settings::GATE_OFF_LINE },
             rows.len(),
             secrets,
             if secrets == 1 { "" } else { "s" }
@@ -2415,12 +2488,7 @@ impl AppView {
                             .hover(|s| s.border_color(t.border_strong).text_color(t.text))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_note = Some(format!(
-                            "Source priority → {} — {}",
-                            p.label(),
-                            settings::READ_ONLY_NOTE
-                        ));
-                        cx.notify();
+                        this.settings_apply(settings::KEY_SOURCE_PRIORITY, Some(p.key()), cx);
                     }))
                     .child(p.label()),
             );
@@ -2431,12 +2499,15 @@ impl AppView {
         } else {
             "documented default — not stored in hub.db yet"
         };
-        dl = dl.child(
-            div()
-                .text_size(px(theme::TEXT_TAG))
-                .text_color(t.text_faint)
-                .child(format!("{} · {}", arb.priority.note(), prio_state)),
-        );
+        let mut prio_line = div()
+            .flex().flex_row().items_center().gap(px(6.))
+            .text_size(px(theme::TEXT_TAG))
+            .text_color(t.text_faint)
+            .child(format!("{} · {}", arb.priority.note(), prio_state));
+        if arb.priority_stored {
+            prio_line = prio_line.child(self.reset_chip(settings::KEY_SOURCE_PRIORITY, cx));
+        }
+        dl = dl.child(prio_line);
 
         // Season rule (owner decision 2): sequential episodes, no choice stored.
         dl = dl.child(
@@ -2459,8 +2530,7 @@ impl AppView {
         // Slow-lane warning toggle (design default: on).
         let slow_on = arb.slow_lane_warning;
         let slow_state = if arb.slow_lane_stored { "stored in hub.db" } else { "documented default" };
-        dl = dl.child(
-            div()
+        let mut slow_row = div()
                 .flex().flex_row().items_center().gap(px(10.))
                 .child(
                     div()
@@ -2479,21 +2549,23 @@ impl AppView {
                         .when(slow_on, |d| d.bg(t.accent_soft).text_color(t.accent).border_1().border_color(t.accent))
                         .when(!slow_on, |d| d.bg(t.bg2).text_color(t.text_dim).border_1().border_color(t.border))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings_note = Some(format!(
-                                "Slow-lane warning → {} — {}",
-                                if slow_on { "Off" } else { "On" },
-                                settings::READ_ONLY_NOTE
-                            ));
-                            cx.notify();
+                            this.settings_apply(
+                                settings::KEY_SLOW_LANE_WARNING,
+                                Some(if slow_on { "0" } else { "1" }),
+                                cx,
+                            );
                         }))
                         .child(format!("{} · {}", if slow_on { "On" } else { "Off" }, slow_state)),
-                ),
-        );
+                );
+        if arb.slow_lane_stored {
+            slow_row = slow_row.child(self.reset_chip(settings::KEY_SLOW_LANE_WARNING, cx));
+        }
+        dl = dl.child(slow_row);
 
         // Poster cache cap (POSTER-STORAGE.md; stored key posters_max_gb).
+        let cap_now = arb.posters_max_gb;
         let cap_state = if arb.posters_stored { "stored in hub.db" } else { "default · not stored yet" };
-        dl = dl.child(
-            div()
+        let mut cap_row = div()
                 .flex().flex_row().items_center().gap(px(10.))
                 .child(
                     div()
@@ -2513,13 +2585,16 @@ impl AppView {
                         .text_color(t.text_dim)
                         .cursor_pointer()
                         .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_note = Some(format!("Poster cache cap — {}", settings::READ_ONLY_NOTE));
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = settings::next_poster_cap(cap_now).to_string();
+                            this.settings_apply(settings::KEY_POSTERS_MAX_GB, Some(&next), cx);
                         }))
                         .child(format!("{} GB · {}", arb.posters_max_gb, cap_state)),
-                ),
-        );
+                );
+        if arb.posters_stored {
+            cap_row = cap_row.child(self.reset_chip(settings::KEY_POSTERS_MAX_GB, cx));
+        }
+        dl = dl.child(cap_row);
 
         // Downloads at once (reference range 1..=4, default 2) + fragments.
         let mut jobs_row = div().flex().flex_row().items_center().gap(px(8.));
@@ -2536,24 +2611,23 @@ impl AppView {
                     .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
                     .when(!active, |d| d.bg(t.bg2).border_1().border_color(t.border).text_color(t.text_dim).hover(|s| s.border_color(t.border_strong).text_color(t.text)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_note = Some(format!(
-                            "Downloads at once → {n} — {}",
-                            settings::READ_ONLY_NOTE
-                        ));
-                        cx.notify();
+                        let v = n.to_string();
+                        this.settings_apply(settings::KEY_CONCURRENT_JOBS, Some(&v), cx);
                     }))
                     .child(n.to_string()),
             );
         }
+        let mut jobs_desc = div()
+                .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Downloads at once"))
+                .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(jobs.line(settings::DEFAULT_CONCURRENT_JOBS, settings::MAX_CONCURRENT_JOBS)));
+        if matches!(jobs.status, settings::ConcStatus::Stored) {
+            jobs_desc = jobs_desc.child(self.reset_chip(settings::KEY_CONCURRENT_JOBS, cx));
+        }
         dl = dl.child(
             div()
                 .flex().flex_row().items_center().gap(px(12.))
-                .child(
-                    div()
-                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
-                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Downloads at once"))
-                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(jobs.line(settings::DEFAULT_CONCURRENT_JOBS, settings::MAX_CONCURRENT_JOBS))),
-                )
+                .child(jobs_desc)
                 .child(jobs_row),
         );
         dl = dl.child(
@@ -2610,10 +2684,11 @@ impl AppView {
                 .text_size(px(theme::TEXT_TAG))
                 .text_color(t.text_faint)
                 .child(format!(
-                    "{} rows · {} credential{} masked · read-only until U7 · {}",
+                    "{} rows · {} credential{} masked · {} · {}",
                     rows.len(),
                     secrets,
                     if secrets == 1 { "" } else { "s" },
+                    if gate_open { "writes enabled" } else { "read-only (GALAHUB_ALLOW_WRITES unset)" },
                     self.db_path
                 )),
         );
@@ -2844,11 +2919,12 @@ mod tests {
 
     #[test]
     fn settings_page_opens_on_quality_first_until_writes_land() {
-        // I5: nothing stored yet -> documented defaults, read-only until U7.
+        // I5: nothing stored yet -> documented defaults; writes are gated (U7).
         let a = settings::arbitration(&BTreeMap::new());
         assert_eq!(a.priority, settings::SourcePriority::QualityFirst);
         assert!(!a.priority_stored);
-        assert!(settings::READ_ONLY_NOTE.contains("U7"));
+        assert!(settings::WRITES_DISABLED_NOTE.contains("GALAHUB_ALLOW_WRITES=1"));
+        assert!(settings::GATE_OFF_LINE.contains("read-only"));
         assert!(NAV.iter().any(|n| n.id == "settings"));
     }
 }

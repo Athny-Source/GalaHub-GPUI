@@ -230,6 +230,9 @@ pub fn secret_count(rows: &[SettingRow]) -> usize {
 pub const KEY_SOURCE_PRIORITY: &str = "downloads.source_priority";
 pub const KEY_SLOW_LANE_WARNING: &str = "downloads.slow_lane_warning";
 pub const KEY_POSTERS_MAX_GB: &str = "posters_max_gb";
+/// Reference concurrency keys (`downloads.rs` get_concurrent_jobs / _fragments).
+pub const KEY_CONCURRENT_JOBS: &str = "downloads.concurrent_jobs";
+pub const KEY_CONCURRENT_FRAGMENTS: &str = "downloads.concurrent_fragments";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SourcePriority {
@@ -253,6 +256,28 @@ impl SourcePriority {
             SourcePriority::NepuFirst => "Force NEPU ahead of every other source (owner override).",
         }
     }
+    /// Value stored in hub.db (round-trips through `parse_priority`).
+    pub fn key(self) -> &'static str {
+        match self {
+            SourcePriority::QualityFirst => "quality",
+            SourcePriority::Fastest => "fastest",
+            SourcePriority::NepuFirst => "nepu",
+        }
+    }
+}
+
+/// Choices the poster-cap control cycles through (GB). The documented default
+/// is 4; a reset (unset row) falls back to it.
+pub const POSTER_CAP_CHOICES: [u32; 4] = [2, 4, 8, 16];
+
+/// The next poster-cache cap after `current` in the fixed choice list
+/// (wraps; an off-list stored value advances to the first larger choice).
+pub fn next_poster_cap(current: u32) -> u32 {
+    POSTER_CAP_CHOICES
+        .iter()
+        .find(|c| **c > current)
+        .copied()
+        .unwrap_or(POSTER_CAP_CHOICES[0])
 }
 
 /// Design order for the option list (owner decision 1: quality first default).
@@ -368,7 +393,7 @@ fn parse_conc(
 pub fn concurrent_jobs(map: &BTreeMap<String, String>) -> Concurrency {
     parse_conc(
         map,
-        "downloads.concurrent_jobs",
+        KEY_CONCURRENT_JOBS,
         DEFAULT_CONCURRENT_JOBS,
         MIN_CONCURRENT_JOBS,
         MAX_CONCURRENT_JOBS,
@@ -379,16 +404,20 @@ pub fn concurrent_jobs(map: &BTreeMap<String, String>) -> Concurrency {
 pub fn concurrent_fragments(map: &BTreeMap<String, String>) -> Concurrency {
     parse_conc(
         map,
-        "downloads.concurrent_fragments",
+        KEY_CONCURRENT_FRAGMENTS,
         DEFAULT_CONCURRENT_FRAGMENTS,
         1,
         MAX_CONCURRENT_FRAGMENTS,
     )
 }
 
-/// Honest note shown when a read-only control is clicked.
-pub const READ_ONLY_NOTE: &str =
-    "Read-only until U7 — settings writes (GALAHUB_ALLOW_WRITES + hub.db backup) are not wired yet; nothing was changed.";
+/// Honest note shown when a write is attempted with the gate closed (U7).
+pub const WRITES_DISABLED_NOTE: &str =
+    "Nothing saved — writes are disabled. Set GALAHUB_ALLOW_WRITES=1 and restart GalaHub to enable them (hub.db is untouched).";
+
+/// Short gate line for the Settings subtitle / footer.
+pub const GATE_ON_LINE: &str = "writes enabled (GALAHUB_ALLOW_WRITES=1) — each save copies hub.db to hub.db.bak-<ts> first";
+pub const GATE_OFF_LINE: &str = "read-only — set GALAHUB_ALLOW_WRITES=1 and restart to edit";
 
 /// Colour themes the reference app ships. Only the first is ported to GPUI.
 pub const ACTIVE_THEME: &str = "Navy · stream";
@@ -567,12 +596,40 @@ mod tests {
 
     #[test]
     fn static_copy_is_honest() {
-        assert!(READ_ONLY_NOTE.contains("Read-only until U7"));
+        assert!(WRITES_DISABLED_NOTE.contains("GALAHUB_ALLOW_WRITES=1"));
         assert!(SEASON_NOTE.contains("one episode at a time"));
         assert!(SLOW_LANE_NOTE.contains("60 minutes"));
         assert!(UNPORTED_THEMES.contains(&"Ember") && UNPORTED_THEMES.contains(&"Midnight"));
         assert!(!UNPORTED_THEMES.contains(&ACTIVE_THEME));
         assert_eq!(MAX_CONCURRENT_JOBS, 4);
         assert_eq!(MAX_CONCURRENT_FRAGMENTS, 32);
+        assert!(!GATE_ON_LINE.contains("read-only"));
+        assert!(GATE_OFF_LINE.contains("GALAHUB_ALLOW_WRITES=1"));
+    }
+
+    #[test]
+    fn write_value_helpers_round_trip() {
+        // Source priority keys parse back to the same option.
+        for p in PRIORITIES {
+            assert_eq!(parse_priority(p.key()), Some(p), "{:?}", p.key());
+        }
+        // Poster cap cycles through the fixed choices and wraps.
+        assert_eq!(next_poster_cap(4), 8);
+        assert_eq!(next_poster_cap(16), 2);
+        assert_eq!(next_poster_cap(2), 4);
+        // An off-list stored value advances to the first larger choice.
+        assert_eq!(next_poster_cap(3), 4);
+        assert_eq!(next_poster_cap(99), 2);
+        // A stored key is read back by `arbitration` as stored.
+        let m = map(&[
+            ("downloads.source_priority", "fastest"),
+            ("downloads.slow_lane_warning", "0"),
+            ("posters_max_gb", "8"),
+        ]);
+        let a = arbitration(&m);
+        assert_eq!(a.priority, SourcePriority::Fastest);
+        assert!(a.priority_stored && a.slow_lane_stored && a.posters_stored);
+        assert!(!a.slow_lane_warning);
+        assert_eq!(a.posters_max_gb, 8);
     }
 }
