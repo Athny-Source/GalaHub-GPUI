@@ -1,6 +1,8 @@
-//! GalaHub GPUI shell — M0.
+//! GalaHub GPUI shell — navy/gold "stream" chrome (U1).
 //!
-//! Left rail (the Tauri app's `RAIL_PRIMARY` destinations) + a content area.
+//! Slim 64px icon-only rail, page top strip (`GALA HUB / <TAB>` tag + search
+//! field), and a floating now-playing pill that only renders while something
+//! is actually playing (MP3 supplies that state; until then it never shows).
 //! The Library page reads the real `%APPDATA%/media-hub/hub.db` read-only
 //! through `galahub-core`; an error or an empty table is shown honestly. The
 //! other pages are honest "not ported yet" cards — no mock rows, no invented
@@ -14,9 +16,11 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Window, div, px, relative,
 };
 
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 
 pub const TITLE: &str = "GalaHub";
+/// Tag shown at the left of every page top strip.
+pub const TAG_ROOT: &str = "GALA HUB";
 
 #[derive(Clone, Copy)]
 struct NavItem {
@@ -25,8 +29,9 @@ struct NavItem {
     icon: &'static str,
 }
 
-/// Same destinations as `RAIL_PRIMARY` in `src/components/Sidebar.tsx`.
-const NAV: [NavItem; 8] = [
+/// Rail destinations from UI-DECISIONS: Home, Calendar, Library, Movies, TV,
+/// Anime, Sources, Downloads, Settings. No Live TV tab (dropped by owner).
+const NAV: [NavItem; 9] = [
     NavItem { id: "home", label: "Home", icon: "⌂" },
     NavItem { id: "calendar", label: "Calendar", icon: "▦" },
     NavItem { id: "library", label: "Library", icon: "▤" },
@@ -34,9 +39,20 @@ const NAV: [NavItem; 8] = [
     NavItem { id: "tv", label: "TV", icon: "▣" },
     NavItem { id: "anime", label: "Anime", icon: "◈" },
     NavItem { id: "sources", label: "Sources", icon: "❖" },
+    NavItem { id: "downloads", label: "Downloads", icon: "⇩" },
     NavItem { id: "settings", label: "Settings", icon: "⚙" },
 ];
 
+/// The `GALA HUB / <TAB>` tag text, e.g. `GALA HUB / MOVIES`.
+#[allow(dead_code)] // whole-tag form for page titles (strip renders it two-tone)
+pub fn page_tag(page: &'static str) -> String {
+    match NAV.iter().find(|n| n.id == page) {
+        Some(n) => format!("{TAG_ROOT} / {}", n.label.to_uppercase()),
+        None => TAG_ROOT.to_string(),
+    }
+}
+
+#[allow(dead_code)]
 enum LibraryState {
     Loading,
     Loaded(Vec<LibraryItem>),
@@ -49,6 +65,11 @@ pub struct AppView {
     db_path: String,
     library: LibraryState,
     selected: Option<i64>,
+    /// Now-playing state owned by MP3; nothing plays yet, so the floating
+    /// pill stays hidden (never a fake "playing" bar).
+    player_playing: bool,
+    /// Seconds since the pointer last moved (updated once MP3 drives input).
+    player_idle_secs: f32,
 }
 
 impl AppView {
@@ -64,60 +85,152 @@ impl AppView {
             Err(e) => ("(no path)".into(), LibraryState::Failed(e)),
         };
         Self {
-            theme: Theme::ember(),
+            theme: Theme::navy(),
             page: "library",
             db_path,
             library,
             selected: None,
+            player_playing: false,
+            player_idle_secs: 0.0,
         }
     }
 
+    /// Slim icon-only rail: active icon sits in a gold square.
     fn render_rail(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let t = self.theme.clone();
         let mut rail = div()
             .flex()
             .flex_col()
-            .w(px(220.))
+            .items_center()
+            .w(px(theme::RAIL_W))
             .h(relative(1.))
-            .bg(t.bg2)
+            .py(px(14.))
+            .gap(px(6.))
+            .bg(t.surface2)
             .border_r_1()
             .border_color(t.border)
             .child(
                 div()
-                    .px(px(18.))
-                    .py(px(16.))
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::BOLD)
+                    .w(px(36.))
+                    .h(px(36.))
+                    .mb(px(8.))
+                    .rounded(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.accent_soft)
                     .text_color(t.accent)
-                    .child(TITLE),
-            )
-            .child(div().px(px(18.)).pb(px(10.)).text_size(px(11.)).text_color(t.text_faint).child("GPUI rework · M0"));
-        for item in NAV.iter() {
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("G"),
+            );
+        for (i, item) in NAV.iter().enumerate() {
             let id = item.id;
             let active = self.page == id;
             rail = rail.child(
                 div()
-                    .id(("nav", NAV.iter().position(|n| n.id == id).unwrap_or(0)))
-                    .mx(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
+                    .id(("nav", i))
+                    .w(px(40.))
+                    .h(px(40.))
+                    .rounded(px(12.))
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .justify_center()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(t.accent_soft).text_color(t.accent))
-                    .when(!active, |d| d.text_color(t.text_dim).hover(|s| s.bg(t.hover_bg)))
+                    .text_size(px(18.))
+                    .when(active, |d| {
+                        d.bg(t.accent)
+                            .text_color(t.on_accent)
+                            .hover(|s| s.bg(t.accent_hover))
+                    })
+                    .when(!active, |d| {
+                        d.text_color(t.text_dim).hover(|s| s.bg(t.hover_bg).text_color(t.text))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = id;
+                        this.player_idle_secs = 0.0;
                         cx.notify();
                     }))
-                    .child(div().w(px(18.)).text_size(px(14.)).child(item.icon))
-                    .child(div().text_size(px(14.)).child(item.label)),
+                    .child(item.icon),
             );
         }
         rail.into_any_element()
+    }
+
+    /// Page top strip: `GALA HUB / <TAB>` tag on the left, search field on
+    /// the right. The field is visual chrome only until U2 wires it to
+    /// `db::list_library_page` — its placeholder says so instead of faking
+    /// a working search.
+    fn render_top_strip(&self) -> impl IntoElement {
+        let t = self.theme.clone();
+        let active_label = NAV
+            .iter()
+            .find(|n| n.id == self.page)
+            .map(|n| n.label)
+            .unwrap_or("");
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(54.))
+            .px(px(22.))
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(div().text_color(t.accent).child(TAG_ROOT))
+                    .child(div().text_color(t.text_faint).child("/"))
+                    .child(div().text_color(t.text_dim).child(active_label.to_uppercase())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w(px(300.))
+                    .h(px(32.))
+                    .px(px(12.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.input_bg)
+                    .border_1()
+                    .border_color(t.input_border)
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(t.text_faint)
+                    .child("Search — wired in U2"),
+            )
+    }
+
+    /// Floating pill now-playing bar. Renders only while playing and not
+    /// idle; with no player wired (MP3 pending) this is `None`.
+    fn render_player_pill(&self) -> Option<impl IntoElement> {
+        let t = self.theme.clone();
+        if !theme::player_bar_visible(self.player_playing, self.player_idle_secs) {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .px(px(16.))
+                .py(px(8.))
+                .rounded(px(theme::RADIUS_PILL))
+                .bg(t.bg2)
+                .border_1()
+                .border_color(t.border_strong)
+                .text_size(px(theme::TEXT_UI))
+                .text_color(t.text)
+                .child(div().text_color(t.accent).child("▶"))
+                .child("Playing"),
+        )
     }
 
     fn page_heading(&self, title: &'static str, sub: Option<String>) -> impl IntoElement {
@@ -127,7 +240,7 @@ impl AppView {
             .flex_col()
             .gap(px(4.))
             .pb(px(14.))
-            .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
+            .child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
             .when_some(sub, |d, s| d.child(div().text_size(px(12.)).text_color(t.text_faint).child(s)))
     }
 
@@ -140,8 +253,8 @@ impl AppView {
                 .flex_col()
                 .gap(px(6.))
                 .p(px(14.))
-                .rounded(px(11.))
-                .bg(t.bg3)
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(t.bg2)
                 .border_1()
                 .border_color(t.border)
                 .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
@@ -168,8 +281,8 @@ impl AppView {
                             .id(("card", id as usize))
                             .w(px(180.))
                             .p(px(12.))
-                            .rounded(px(11.))
-                            .bg(if active { t.bg4 } else { t.bg3 })
+                            .rounded(px(theme::RADIUS_CARD))
+                            .bg(if active { t.bg4 } else { t.bg2 })
                             .border_1()
                             .border_color(if active { t.border_strong } else { t.border })
                             .cursor_pointer()
@@ -178,10 +291,19 @@ impl AppView {
                                 this.selected = Some(id);
                                 cx.notify();
                             }))
-                            .child(div().text_size(px(10.)).text_color(t.accent).child(badge))
                             .child(
                                 div()
-                                    .pt(px(4.))
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_PILL))
+                                    .bg(t.accent_soft)
+                                    .text_size(px(10.))
+                                    .text_color(t.accent)
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(6.))
                                     .text_size(px(13.))
                                     .text_color(t.text)
                                     .overflow_hidden()
@@ -206,7 +328,7 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(0.))
+            .min_h(px(0.))
             .gap(px(10.))
             .child(self.page_heading("Library", count_line))
             .child(div().id("library-scroll").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().child(body))
@@ -234,6 +356,7 @@ impl AppView {
                 "calendar" => ("Calendar", "The airing/release calendar is not ported yet."),
                 "movies" | "tv" | "anime" => ("Discover", "Source resolution lives behind WebView2 (M4); not ported yet."),
                 "sources" => ("Sources", "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4."),
+                "downloads" => ("Downloads", "The download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view."),
                 "settings" => ("Settings", "Settings pages are not ported yet."),
                 _ => ("GalaHub", "Not ported yet."),
             };
@@ -245,8 +368,8 @@ impl AppView {
                 .child(
                     div()
                         .p(px(14.))
-                        .rounded(px(11.))
-                        .bg(t.bg3)
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(t.bg2)
                         .border_1()
                         .border_color(t.border)
                         .text_color(t.text_dim)
@@ -260,8 +383,8 @@ impl AppView {
             .flex_1()
             .min_w(px(0.))
             .h(relative(1.))
-            .p(px(22.))
-            .child(content)
+            .child(self.render_top_strip())
+            .child(div().flex().flex_col().flex_1().min_h(px(0.)).p(px(22.)).child(content))
             .into_any_element()
     }
 }
@@ -271,14 +394,53 @@ impl Render for AppView {
         let t = self.theme.clone();
         let rail = self.render_rail(cx);
         let main = self.render_main(cx);
+        let pill = self.render_player_pill();
         div()
+            .relative()
             .flex()
             .flex_row()
             .w(relative(1.))
             .h(relative(1.))
             .bg(t.bg)
             .text_color(t.text)
+            .text_size(px(theme::TEXT_UI))
             .child(rail)
             .child(main)
+            .when_some(pill, |d, p| {
+                d.child(div().absolute().bottom(px(18.)).left(px(0.)).right(px(0.)).flex().justify_center().child(p))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::player_bar_visible;
+
+    #[test]
+    fn rail_matches_locked_destinations() {
+        let ids: Vec<&str> = NAV.iter().map(|n| n.id).collect();
+        assert_eq!(
+            ids,
+            ["home", "calendar", "library", "movies", "tv", "anime", "sources", "downloads", "settings"]
+        );
+        // Owner dropped the Live TV tab.
+        assert!(!ids.iter().any(|i| *i == "live" || *i == "livetv"));
+        assert!(NAV.iter().all(|n| !n.icon.is_empty()));
+    }
+
+    #[test]
+    fn page_tag_is_upper_root_slash_tab() {
+        assert_eq!(page_tag("home"), "GALA HUB / HOME");
+        assert_eq!(page_tag("movies"), "GALA HUB / MOVIES");
+        assert_eq!(page_tag("downloads"), "GALA HUB / DOWNLOADS");
+        assert_eq!(page_tag("nope"), "GALA HUB");
+    }
+
+    #[test]
+    fn idle_app_never_shows_player_pill() {
+        // Default state: nothing playing -> hidden regardless of idle time.
+        assert!(!player_bar_visible(false, 0.0));
+        assert!(!player_bar_visible(false, 0.5));
     }
 }
