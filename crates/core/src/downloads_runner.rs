@@ -4,9 +4,9 @@
 //! machine owns plain `Mutex`/`Atomic` fields; the UI observes changes through a
 //! callback passed to [`DownloadQueue::run_job`].
 //!
-//! Deferred: manager thread loop, desktop notifications, in-app library upsert
-//! on completion (`upsert_library_item` is a DB write → writes milestone),
-//! disk-space guard (`system::free_bytes_for`), SponsorBlock flags.
+//! The manager thread loop, notification batching, SponsorBlock flags and the
+//! library upsert live in `downloads_glue.rs`; the in-app library upsert is a
+//! DB write and stays deferred to the writes milestone (U7).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -18,9 +18,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::downloads::{
-    build_download_args, cleanup_temp_manifest, format_selector, fragments_for_job,
-    last_error_line, label_from_url, looks_rate_limited, materialize_data_url, normalize_quality,
-    parse_progress, validate_ytdlp_input, verify_duration, MH_DURATION_MARK, MH_FILEPATH_MARK,
+    build_download_args, check_disk_space, cleanup_temp_manifest, format_selector,
+    fragments_for_job, last_error_line, label_from_url, looks_rate_limited, materialize_data_url,
+    normalize_quality, parse_progress, validate_ytdlp_input, verify_duration, MH_DURATION_MARK,
+    MH_FILEPATH_MARK, MIN_FREE_BYTES,
 };
 
 #[cfg(windows)]
@@ -475,6 +476,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Everything one runner needs besides the job id. `run_job` keeps the bare
+/// signature (no extras, no disk guard); the manager calls `run_job_ctx`.
+pub struct RunContext<'a> {
+    pub ytdlp: &'a Path,
+    pub downloads_dir: &'a Path,
+    pub configured_fragments: u32,
+    /// Extra yt-dlp args appended before the `--` terminator (SponsorBlock).
+    pub extra_args: &'a [String],
+    /// Live free bytes on the target volume; `None` skips the disk guard.
+    pub free_bytes: Option<u64>,
+}
+
 impl DownloadQueue {
     pub fn new() -> Self {
         Self::default()
@@ -673,6 +686,27 @@ impl DownloadQueue {
         configured_fragments: u32,
         on_change: &mut F,
     ) {
+        let ctx = RunContext {
+            ytdlp,
+            downloads_dir,
+            configured_fragments,
+            extra_args: &[],
+            free_bytes: None,
+        };
+        self.run_job_ctx(id, &ctx, on_change)
+    }
+
+    /// Run one job with the full runner context: disk-space guard, SponsorBlock
+    /// extra args, concurrency budget. Used by the manager thread.
+    pub fn run_job_ctx<F: FnMut(&DownloadJob)>(
+        &self,
+        id: u64,
+        ctx: &RunContext<'_>,
+        on_change: &mut F,
+    ) {
+        let ytdlp = ctx.ytdlp;
+        let downloads_dir = ctx.downloads_dir;
+        let configured_fragments = ctx.configured_fragments;
         let (url, referer, quality) = match self.job(id) {
             Some(j) => (j.url, j.referer, j.quality),
             None => return,
@@ -704,6 +738,22 @@ impl DownloadQueue {
             set(&|j| j.status = STATUS_PAUSED.into());
             notify(on_change);
             return;
+        }
+
+        // Disk-space guard: refuse to start when the target volume is below the
+        // safety floor rather than fill the drive. Fails the job honestly with
+        // the clear message the UI shows.
+        if let Some(free) = ctx.free_bytes {
+            if let Err(msg) = check_disk_space(free, MIN_FREE_BYTES) {
+                set(&|j| {
+                    j.status = STATUS_FAILED.into();
+                    j.error = Some(msg.clone());
+                    j.speed.clear();
+                    j.eta.clear();
+                });
+                notify(on_change);
+                return;
+            }
         }
 
         let dir = downloads_dir.to_string_lossy().replace('\\', "/");
@@ -752,6 +802,7 @@ impl DownloadQueue {
             }
 
             let mut args = build_download_args(audio_only, &selector, frags, &out_template);
+            args.extend(ctx.extra_args.iter().cloned());
             if let Some(r) = referer.as_deref() {
                 args.push("--referer".into());
                 args.push(r.to_string());
@@ -825,6 +876,21 @@ impl DownloadQueue {
                     return;
                 }
             }
+        }
+    }
+
+    /// Force a job to `failed` with `msg` (the panic guard). Returns false when
+    /// the id is unknown. Clears speed/eta so the UI shows no stale progress.
+    pub fn fail_job(&self, id: u64, msg: &str) -> bool {
+        match lock(&self.jobs).iter_mut().find(|j| j.id == id) {
+            Some(j) => {
+                j.status = STATUS_FAILED.into();
+                j.error = Some(msg.to_string());
+                j.speed.clear();
+                j.eta.clear();
+                true
+            }
+            None => false,
         }
     }
 
