@@ -32,9 +32,15 @@
 //!   key is not in the caller's keep set (the library keys), oldest
 //!   `fetched_at` first, down to a byte cap.
 //!
-//! Not ported yet (U8b): GPUI texture loading + in-memory LRU, embedded local
-//! art (`local_art` table is created but unused), the one-shot Tauri
-//! `poster_cache` -> disk migration (seeding reads those rows directly).
+//! Not ported yet: the one-shot Tauri `poster_cache` -> disk migration
+//! (seeding reads those rows directly), the post-scan hook (the GPUI app has
+//! no library scan yet).
+//!
+//! **Local embedded art (U8d):** unmatched local files get one extracted
+//! frame at `posters/local/<sha1(path)[0..12]>.jpg`, indexed in `local_art`
+//! (same JPEG magic + >1 KB + `.part` rename rules as TMDB art). Extraction
+//! runs `ffmpeg`: a missing ffmpeg or a failed decode is an honest `failed`
+//! count and nothing is written (never a synthesized image).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -45,6 +51,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
+use sha1::Digest as _;
 
 use crate::posters::MISS_TTL;
 
@@ -721,6 +728,286 @@ pub fn now() -> i64 {
     now_secs()
 }
 
+// ---------------------------------------------------------------------------
+// Local embedded art (U8d)
+// ---------------------------------------------------------------------------
+
+/// Directory under `posters/` for art extracted from local files.
+pub const LOCAL_DIR: &str = "local";
+
+/// Seeks (seconds) tried when extracting a frame: a point mid-video first,
+/// then the very beginning for clips shorter than that.
+pub const FRAME_SEEKS: [f64; 2] = [30.0, 0.0];
+
+/// Local art key: first 12 hex chars of SHA-1 of the source path
+/// (POSTER-STORAGE.md: `posters/local/<sha1[0..12]>.jpg`).
+pub fn local_key(path: &str) -> String {
+    let digest = sha1::Sha1::digest(path.as_bytes());
+    let mut hex = String::with_capacity(40);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex.truncate(12);
+    hex
+}
+
+/// Relative path `local/<key>.jpg` for a 12-hex lowercase local key.
+pub fn local_rel_path(key: &str) -> Option<String> {
+    if key.len() == 12 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        Some(format!("{LOCAL_DIR}/{key}.jpg"))
+    } else {
+        None
+    }
+}
+
+impl ArtIndex {
+    /// Path to the extracted local-art file for a key when its `local_art` row
+    /// is `ok` AND the file is on disk.
+    pub fn local_file_for(&self, key: &str) -> Result<Option<PathBuf>, String> {
+        if local_rel_path(key).is_none() {
+            return Ok(None);
+        }
+        let g = self.lock()?;
+        let row: Option<(String, String)> = g
+            .query_row(
+                "SELECT path, status FROM local_art WHERE file_hash = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        drop(g);
+        Ok(match row {
+            Some((p, st)) if st == "ok" => {
+                let full = self.root.join(p);
+                full.is_file().then_some(full)
+            }
+            _ => None,
+        })
+    }
+
+    /// Validate + atomically store extracted art for a local file and upsert
+    /// the `local_art` row as `ok`. Same JPEG magic + >1 KB + `.part` rename
+    /// rules as TMDB art.
+    pub fn put_local(&self, key: &str, bytes: &[u8], now: i64) -> Result<ArtWrite, String> {
+        let rel = local_rel_path(key).ok_or_else(|| format!("invalid local art key {key:?}"))?;
+        if bytes.len() <= MIN_ART_BYTES {
+            return Err(format!("image too small ({} bytes)", bytes.len()));
+        }
+        if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+            return Err("not a JPEG (bad magic)".into());
+        }
+        let final_path = self.root.join(&rel);
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        }
+        let mut part = final_path.clone().into_os_string();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let write = (|| -> Result<(), String> {
+            let mut f = fs::File::create(&part).map_err(|e| format!("create {}: {e}", part.display()))?;
+            f.write_all(bytes).map_err(|e| format!("write {}: {e}", part.display()))?;
+            f.flush().map_err(|e| format!("flush {}: {e}", part.display()))?;
+            drop(f);
+            fs::rename(&part, &final_path).map_err(|e| format!("rename into place: {e}"))
+        })();
+        if let Err(e) = write {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+        let g = self.lock()?;
+        g.execute(
+            "INSERT INTO local_art (file_hash, path, bytes, fetched_at, status)
+             VALUES (?1, ?2, ?3, ?4, 'ok')
+             ON CONFLICT(file_hash) DO UPDATE SET
+                 path       = excluded.path,
+                 bytes      = excluded.bytes,
+                 fetched_at = excluded.fetched_at,
+                 status     = excluded.status",
+            params![key, rel, bytes.len() as i64, now],
+        )
+        .map_err(|e| format!("local_art upsert: {e}"))?;
+        Ok(ArtWrite {
+            key: key.to_string(),
+            path: final_path,
+            bytes: bytes.len(),
+        })
+    }
+
+    /// ok `local_art` rows + bytes.
+    pub fn local_stats(&self) -> Result<ArtStats, String> {
+        let g = self.lock()?;
+        let (files, bytes): (i64, i64) = g
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM local_art WHERE status = 'ok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("local_stats: {e}"))?;
+        Ok(ArtStats {
+            files: files.max(0) as usize,
+            bytes: bytes.max(0) as u64,
+        })
+    }
+}
+
+/// Locate ffmpeg, same rules as the reference clips/iptv modules: explicit
+/// `FFMPEG_BIN` (if it exists), a repo-relative bundled copy
+/// (`tools/ffmpeg.exe`, `vendor/ffmpeg/bin/ffmpeg.exe`), else bare `ffmpeg`
+/// on PATH.
+pub fn ffmpeg_bin() -> String {
+    if let Ok(v) = std::env::var("FFMPEG_BIN") {
+        if !v.is_empty() && Path::new(&v).is_file() {
+            return v;
+        }
+    }
+    let root = crate::paths::repo_root();
+    let bundled = [
+        root.join("tools").join("ffmpeg.exe"),
+        root.join("vendor").join("ffmpeg").join("bin").join("ffmpeg.exe"),
+    ];
+    for c in bundled.iter() {
+        if c.is_file() {
+            return c.to_string_lossy().into_owned();
+        }
+    }
+    "ffmpeg".to_string()
+}
+
+/// Run `ffmpeg` for one JPEG frame at `seek_secs` and return its stdout
+/// bytes (342 px wide, aspect kept). No frame -> Err with ffmpeg's own first
+/// stderr line (never a synthesized image).
+pub fn extract_frame(ffmpeg: &str, input: &Path, seek_secs: f64) -> Result<Vec<u8>, String> {
+    use std::process::{Command, Stdio};
+    let seek = format!("{seek_secs:.2}");
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        &seek,
+        "-i",
+        &input.to_string_lossy(),
+        "-an",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=342:-2",
+        "-f",
+        "mjpeg",
+        "-q:v",
+        "4",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::downloads_runner::CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| format!("spawn {ffmpeg}: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr);
+        let line = msg
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("ffmpeg exited with an error");
+        return Err(format!("ffmpeg: {line}"));
+    }
+    if out.stdout.len() <= MIN_ART_BYTES {
+        return Err(format!(
+            "ffmpeg produced no usable frame at {seek_secs:.1}s ({} bytes)",
+            out.stdout.len()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Extract a frame for ONE local video path and store it under its
+/// `local_key` (tries [`FRAME_SEEKS`] in order). Non-local paths, missing
+/// files and non-video extensions are rejected — nothing is written.
+pub fn extract_local_art_for(
+    index: &ArtIndex,
+    ffmpeg: &str,
+    path: &str,
+    now: i64,
+) -> Result<ArtWrite, String> {
+    if path.contains("://") {
+        return Err("not a local file".into());
+    }
+    let p = Path::new(path);
+    if !p.is_file() {
+        return Err("file not found".into());
+    }
+    if !crate::organize::is_video_path(path) {
+        return Err("not a video file".into());
+    }
+    let key = local_key(path);
+    let mut last_err = String::new();
+    for seek in FRAME_SEEKS {
+        match extract_frame(ffmpeg, p, seek) {
+            Ok(bytes) => match index.put_local(&key, &bytes, now) {
+                Ok(w) => return Ok(w),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// What one local-art run did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalArtReport {
+    pub extracted: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    /// First few real error lines (ffmpeg's own message / spawn failure).
+    pub errors: Vec<String>,
+}
+
+/// Walk `paths` sequentially: URLs, missing/non-video files and already
+/// extracted keys are skipped; each remaining local video gets one ffmpeg
+/// frame stored under its `local_key`. `on_progress(processed)` runs after
+/// every path.
+pub fn extract_local_art(
+    index: &ArtIndex,
+    ffmpeg: &str,
+    paths: &[String],
+    now: i64,
+    on_progress: &(dyn Fn(usize) + Sync),
+) -> LocalArtReport {
+    let mut report = LocalArtReport::default();
+    for (i, path) in paths.iter().enumerate() {
+        let local_video =
+            !path.contains("://") && crate::organize::is_video_path(path) && Path::new(path).is_file();
+        if !local_video {
+            report.skipped += 1;
+        } else {
+            let key = local_key(path);
+            if matches!(index.local_file_for(&key), Ok(Some(_))) {
+                report.skipped += 1;
+            } else {
+                match extract_local_art_for(index, ffmpeg, path, now) {
+                    Ok(_) => report.extracted += 1,
+                    Err(e) => {
+                        report.failed += 1;
+                        if report.errors.len() < 3 {
+                            report.errors.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        on_progress(i + 1);
+    }
+    report
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,5 +1309,144 @@ mod tests {
         let mut seen2 = seen2.into_inner().unwrap();
         seen2.sort_unstable();
         assert_eq!(seen2, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn local_key_is_the_sha1_prefix_and_rejects_unsafe_paths() {
+        // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+        assert_eq!(local_key("abc"), "a9993e364706");
+        assert_eq!(local_key("abc").len(), 12);
+        assert_eq!(
+            local_rel_path("a9993e364706").as_deref(),
+            Some("local/a9993e364706.jpg")
+        );
+        assert_eq!(local_rel_path("a9993e36470"), None, "too short");
+        assert_eq!(local_rel_path("../a9993e36"), None, "traversal rejected");
+        assert_eq!(local_rel_path("A9993E364706"), None, "uppercase rejected");
+        assert_ne!(local_key("D:/a.mkv"), local_key("D:/b.mkv"));
+    }
+
+    #[test]
+    fn put_local_stores_atomically_and_indexes_local_art() {
+        let root = temp_root("local");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let key = local_key("D:/media/clip.mkv");
+        let w = idx.put_local(&key, &jpeg(2048), 100).unwrap();
+        assert_eq!(w.path, root.join("local").join(format!("{key}.jpg")));
+        assert!(w.path.is_file());
+        assert!(!root.join("local").join(format!("{key}.jpg.part")).exists());
+        assert_eq!(idx.local_file_for(&key).unwrap(), Some(w.path.clone()));
+        assert_eq!(idx.local_file_for("000000000000").unwrap(), None, "unknown key");
+        assert_eq!(idx.local_file_for("../bad").unwrap(), None, "bad key rejected");
+        let st = idx.local_stats().unwrap();
+        assert_eq!((st.files, st.bytes), (1, 2048));
+        // Overwrite keeps one row with the new size.
+        idx.put_local(&key, &jpeg(3000), 200).unwrap();
+        let st = idx.local_stats().unwrap();
+        assert_eq!((st.files, st.bytes), (1, 3000));
+        // Bad key / bad bytes write nothing.
+        assert!(idx.put_local("xyz", &jpeg(2048), 300).is_err());
+        assert!(idx.put_local(&local_key("D:/other.mp4"), b"tiny", 300).is_err());
+        assert!(idx.put_local(&local_key("D:/other.mp4"), &[0u8; 4096], 300).is_err());
+        assert_eq!(idx.local_stats().unwrap().files, 1);
+        // TMDB art slots are untouched by local rows.
+        assert_eq!(idx.stats().unwrap().files, 0);
+        // Deleting the file on disk makes local_file_for honest again.
+        fs::remove_file(&w.path).unwrap();
+        assert_eq!(idx.local_file_for(&key).unwrap(), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_frame_reports_a_missing_ffmpeg_honestly() {
+        let root = temp_root("noffmpeg");
+        let clip = root.join("clip.mp4");
+        fs::write(&clip, b"not a real video").unwrap();
+        let err = extract_frame("galahub-no-such-ffmpeg-xyz", &clip, 0.0).unwrap_err();
+        assert!(err.starts_with("spawn galahub-no-such-ffmpeg-xyz:"), "got {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_local_art_skips_nonlocal_missing_and_already_stored() {
+        let root = temp_root("localwalk");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let media = root.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let existing = media.join("already.mp4");
+        fs::write(&existing, b"x").unwrap();
+        let bad = media.join("notes.txt");
+        fs::write(&bad, b"x").unwrap();
+        let dummy = media.join("new.mp4");
+        fs::write(&dummy, b"not a real video").unwrap();
+        let existing_s = existing.to_string_lossy().into_owned();
+        let key = local_key(&existing_s);
+        idx.put_local(&key, &jpeg(1500), 1).unwrap();
+        let paths = vec![
+            "https://example.com/stream.mp4".to_string(),
+            existing_s.clone(),
+            bad.to_string_lossy().into_owned(),
+            media.join("missing.mp4").to_string_lossy().into_owned(),
+        ];
+        let seen = AtomicUsize::new(0);
+        let rep = extract_local_art(&idx, "galahub-no-such-ffmpeg-xyz", &paths, 50, &|n| {
+            seen.store(n, Ordering::SeqCst);
+        });
+        assert_eq!((rep.extracted, rep.skipped, rep.failed), (0, 4, 0), "{rep:?}");
+        assert_eq!(seen.load(Ordering::SeqCst), 4, "one progress call per path");
+        // A new local video is attempted; the missing ffmpeg is an honest
+        // failure (nothing written, real error text kept).
+        let rep = extract_local_art(
+            &idx,
+            "galahub-no-such-ffmpeg-xyz",
+            &[dummy.to_string_lossy().into_owned()],
+            51,
+            &|_| {},
+        );
+        assert_eq!((rep.extracted, rep.skipped, rep.failed), (0, 0, 1), "{rep:?}");
+        assert!(
+            rep.errors[0].contains("spawn galahub-no-such-ffmpeg-xyz"),
+            "{:?}",
+            rep.errors
+        );
+        assert_eq!(idx.local_stats().unwrap().files, 1, "only the pre-stored art");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg on PATH; run with --ignored to verify a real extraction"]
+    fn live_extract_local_art_with_real_ffmpeg() {
+        let root = temp_root("live_ffmpeg");
+        let clip = root.join("clip.mp4");
+        let status = std::process::Command::new(ffmpeg_bin())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=10:duration=4",
+                "-c:v",
+                "mpeg4",
+                "-y",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not build a test clip with ffmpeg");
+        let idx = ArtIndex::open_in_memory(&root).unwrap();
+        let path = clip.to_string_lossy().into_owned();
+        let rep = extract_local_art(&idx, &ffmpeg_bin(), &[path.clone()], 100, &|_| {});
+        assert_eq!((rep.extracted, rep.skipped, rep.failed), (1, 0, 0), "{rep:?}");
+        let key = local_key(&path);
+        let file = idx.local_file_for(&key).unwrap().expect("stored local art");
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "JPEG magic");
+        assert!(bytes.len() > MIN_ART_BYTES);
+        // Second pass skips the already extracted path.
+        let rep2 = extract_local_art(&idx, &ffmpeg_bin(), &[path], 101, &|_| {});
+        assert_eq!((rep2.extracted, rep2.skipped, rep2.failed), (0, 1, 0));
+        let _ = fs::remove_dir_all(&root);
     }
 }

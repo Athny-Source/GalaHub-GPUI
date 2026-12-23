@@ -486,6 +486,34 @@ pub const PREFETCH_EMPTY_NOTE: &str =
 /// Copy for a prefetch started while one is already running.
 pub const PREFETCH_BUSY_NOTE: &str = "Prefetch already running — its result line will appear here.";
 
+/// Honest result line for one local-cover-art run: real counts, plus the
+/// ffmpeg that was used and its first error line when anything failed.
+pub fn local_art_note(
+    report: &galahub_core::poster_store::LocalArtReport,
+    ffmpeg: &str,
+) -> String {
+    let mut s = format!(
+        "Local cover art: {} extracted · {} skipped (not a local video, missing file, or already extracted) · {} failed.",
+        report.extracted, report.skipped, report.failed
+    );
+    if report.failed > 0 {
+        s.push_str(&format!(" ffmpeg: {ffmpeg}."));
+        if let Some(e) = report.errors.first() {
+            s.push_str(&format!(" First error: {e}."));
+        }
+    }
+    s
+}
+
+/// Copy for an empty candidate list: no local library rows without a TMDB
+/// poster in hub.db -> nothing to extract.
+pub const LOCAL_ART_EMPTY_NOTE: &str =
+    "Nothing to extract — hub.db has no local video rows without a TMDB poster.";
+
+/// Copy for an extraction started while one is already running.
+pub const LOCAL_ART_BUSY_NOTE: &str =
+    "Local cover art extraction already running — its result line will appear here.";
+
 /// Colour themes the reference app ships. Only the first is ported to GPUI.
 pub const ACTIVE_THEME: &str = "Navy · stream";
 pub const UNPORTED_THEMES: [&str; 10] = [
@@ -739,5 +767,28 @@ mod tests {
         assert!(a.priority_stored && a.slow_lane_stored && a.posters_stored);
         assert!(!a.slow_lane_warning);
         assert_eq!(a.posters_max_gb, 8);
+    }
+
+    #[test]
+    fn local_art_note_states_counts_and_first_error() {
+        use galahub_core::poster_store::LocalArtReport;
+        let ok = LocalArtReport { extracted: 3, skipped: 2, failed: 0, errors: vec![] };
+        let n = local_art_note(&ok, "ffmpeg");
+        assert!(n.starts_with("Local cover art: 3 extracted · 2 skipped"), "{n}");
+        assert!(n.contains("0 failed"), "{n}");
+        assert!(!n.contains("First error"), "no error text when nothing failed: {n}");
+
+        let bad = LocalArtReport {
+            extracted: 0,
+            skipped: 1,
+            failed: 2,
+            errors: vec!["spawn ffmpeg: program not found".into()],
+        };
+        let n = local_art_note(&bad, "ffmpeg");
+        assert!(n.contains("2 failed"), "{n}");
+        assert!(n.contains("ffmpeg: ffmpeg."), "{n}");
+        assert!(n.contains("First error: spawn ffmpeg: program not found."), "{n}");
+        assert!(LOCAL_ART_EMPTY_NOTE.contains("no local video rows"));
+        assert!(LOCAL_ART_BUSY_NOTE.contains("already running"));
     }
 }

@@ -48,6 +48,19 @@ pub fn backdrop_for(keys: &ArtKeys, data_dir: &Path, path: &str) -> Option<PathB
     art_file(data_dir, ArtKind::Backdrop, key)
 }
 
+/// Extracted local cover art for a local file path:
+/// `posters/local/<sha1(path)[0..12]>.jpg` iff the file is really on disk.
+/// `None` for URLs and when no frame was extracted yet (honest placeholder).
+pub fn local_art_file(data_dir: &Path, path: &str) -> Option<PathBuf> {
+    if path.contains("://") {
+        return None;
+    }
+    let key = poster_store::local_key(path);
+    let rel = poster_store::local_rel_path(&key)?;
+    let p = poster_store::posters_root(data_dir).join(rel);
+    p.is_file().then_some(p)
+}
+
 /// The lookup key an `ImageCache` uses for a GPUI `Resource`: the local path
 /// for poster tiles (`Resource::Path`), the URI / embedded name otherwise.
 fn resource_key(resource: &Resource) -> String {
@@ -301,5 +314,20 @@ mod tests {
             resource_key(&Resource::Embedded("a".into())),
             resource_key(&Resource::Embedded("b".into()))
         );
+    }
+
+    #[test]
+    fn local_art_file_is_the_hash_path_only_when_extracted() {
+        let dir = temp_dir("localart");
+        let path = "D:/media/unmatched.mkv";
+        assert_eq!(local_art_file(&dir, path), None, "nothing extracted yet");
+        let key = poster_store::local_key(path);
+        let p = dir.join("posters").join("local").join(format!("{key}.jpg"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &[0xFFu8, 0xD8, 0xFF]).unwrap();
+        assert_eq!(local_art_file(&dir, path), Some(p));
+        assert_eq!(local_art_file(&dir, "D:/media/other.mkv"), None);
+        assert_eq!(local_art_file(&dir, "https://example.com/x.mp4"), None, "urls never local art");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

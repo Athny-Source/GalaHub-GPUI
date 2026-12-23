@@ -189,6 +189,10 @@ pub struct AppView {
     art_stats: Option<poster_store::ArtStats>,
     prefetch: Option<(usize, usize)>,
     prefetch_note: Option<String>,
+    /// U8d local cover art: the running extraction's (processed, total) and
+    /// the last result note.
+    local_art: Option<(usize, usize)>,
+    local_art_note: Option<String>,
 }
 
 impl AppView {
@@ -230,6 +234,8 @@ impl AppView {
             art_stats: None,
             prefetch: None,
             prefetch_note: None,
+            local_art: None,
+            local_art_note: None,
         };
         view.load();
         view
@@ -719,7 +725,9 @@ impl AppView {
                 linear_color_stop(t.bg3, 0.),
                 linear_color_stop(t.bg2, 1.),
             ));
-        match art::poster_for(&self.art_keys, &self.art_root, path) {
+        match art::poster_for(&self.art_keys, &self.art_root, path)
+            .or_else(|| art::local_art_file(&self.art_root, path))
+        {
             Some(file) => base.child(
                 img(file)
                     .absolute()
@@ -2666,6 +2674,115 @@ impl AppView {
         cx.notify();
     }
 
+    /// Settings "Extract local cover art" (U8d): one ffmpeg frame per local
+    /// library video that has no TMDB poster, stored at
+    /// `posters/local/<sha1[0..12]>.jpg` with a `local_art` index row. Reads
+    /// hub.db read-only; only the poster cache is written.
+    fn start_local_art(&mut self, cx: &mut Context<Self>) {
+        if self.local_art.is_some() {
+            self.local_art_note = Some(settings::LOCAL_ART_BUSY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let dir = match paths::default_db_path() {
+            Ok(p) => match p.parent() {
+                Some(d) => d.to_path_buf(),
+                None => {
+                    self.local_art_note = Some(
+                        "Local cover art: hub.db has no parent directory — nothing started.".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            },
+            Err(e) => {
+                self.local_art_note = Some(format!("Local cover art: nothing started — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let mut list: Vec<String> = match &self.library {
+            Ok(items) => items
+                .iter()
+                .filter(|i| !i.path.contains("://") && !self.art_keys.posters.contains_key(&i.path))
+                .map(|i| i.path.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        list.sort();
+        list.dedup();
+        if list.is_empty() {
+            self.local_art_note = Some(settings::LOCAL_ART_EMPTY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let ffmpeg = poster_store::ffmpeg_bin();
+        let total = list.len();
+        self.local_art = Some((0, total));
+        self.local_art_note = None;
+        cx.notify();
+
+        let progress = Arc::new(AtomicUsize::new(0));
+        let p_work = progress.clone();
+        let work_dir = dir;
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let idx = poster_store::ArtIndex::open(
+                    &poster_store::index_db_path(&work_dir),
+                    &poster_store::posters_root(&work_dir),
+                )?;
+                let on_progress = |n: usize| {
+                    p_work.store(n, Ordering::SeqCst);
+                };
+                Ok::<_, String>((
+                    poster_store::extract_local_art(
+                        &idx,
+                        &ffmpeg,
+                        &list,
+                        poster_store::now(),
+                        &on_progress,
+                    ),
+                    ffmpeg,
+                ))
+            });
+            loop {
+                let n = progress.load(Ordering::SeqCst);
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(la) = view.local_art.as_mut() {
+                        la.0 = n;
+                    }
+                    cx.notify();
+                });
+                if work.is_ready() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| view.finish_local_art(result, cx));
+        })
+        .detach();
+    }
+
+    /// Apply a finished local-art run: honest result note from the real
+    /// report (no DB reload needed — tiles re-check the files on disk).
+    fn finish_local_art(
+        &mut self,
+        result: Result<(poster_store::LocalArtReport, String), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_art = None;
+        match result {
+            Ok((report, ffmpeg)) => {
+                self.local_art_note = Some(settings::local_art_note(&report, &ffmpeg));
+            }
+            Err(e) => {
+                self.local_art_note = Some(format!("Local cover art failed — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
     /// Apply a Settings edit through the U7 write gate: env check -> backup ->
     /// set/unset -> reload from hub.db. Every outcome is an honest note.
     fn settings_apply(&mut self, key: &'static str, value: Option<&str>, cx: &mut Context<Self>) {
@@ -3196,6 +3313,40 @@ impl AppView {
             div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(stats_line),
         );
         if let Some(note) = &self.prefetch_note {
+            pc = pc.child(
+                div().px(px(12.)).py(px(8.)).rounded(px(10.))
+                    .bg(t.accent_soft).border_1().border_color(t.accent)
+                    .text_size(px(11.5)).text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        let la_label = match self.local_art {
+            Some((p, n)) => format!("Extracting… {p} / {n}"),
+            None => "Extract local cover art".to_string(),
+        };
+        pc = pc.child(
+            div()
+                .flex().flex_row().items_center().gap(px(12.))
+                .child(
+                    div()
+                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Local cover art"))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint)
+                            .child("Extracts one frame with ffmpeg for each local library video that has no TMDB poster and stores it at <data dir>/posters/local/<sha1[0..12]>.jpg with a local_art index row. A missing ffmpeg or a failed decode is reported; no placeholder image is written. Cache only — hub.db is not modified.")),
+                )
+                .child(
+                    div()
+                        .id("local-cover-art")
+                        .px(px(12.)).py(px(6.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.accent).text_color(t.on_accent)
+                        .text_size(px(theme::TEXT_TAG)).font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.start_local_art(cx)))
+                        .child(la_label),
+                ),
+        );
+        if let Some(note) = &self.local_art_note {
             pc = pc.child(
                 div().px(px(12.)).py(px(8.)).rounded(px(10.))
                     .bg(t.accent_soft).border_1().border_color(t.accent)
