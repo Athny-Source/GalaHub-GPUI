@@ -1,4 +1,4 @@
-//! GalaHub GPUI shell — navy/gold "stream" chrome (U1) + Library page (U2).
+//! GalaHub GPUI shell — navy/gold "stream" chrome (U1), Home (U3), Library (U2).
 //!
 //! Slim 64px icon-only rail, page top strip (`GALA HUB / <TAB>` tag + a real
 //! search field wired to `db::list_library_page`), and a floating now-playing
@@ -15,8 +15,9 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use galahub_core::db::{self, LibraryItem, WatchProgress};
+use galahub_core::db::{self, HistoryEntry, LibraryItem, Recommendation, WatchProgress};
 use galahub_core::paths;
+use galahub_core::system::{self, SystemSnapshot};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
@@ -24,6 +25,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, relative,
 };
 
+use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::theme::{self, Theme};
 
@@ -86,6 +88,12 @@ pub struct AppView {
     search_focus: FocusHandle,
     /// Rotating banner over the library's movie rows.
     showcase: Showcase,
+    /// Top stored recommendation (Home Spotlight) or its read error.
+    rec: Result<Option<Recommendation>, String>,
+    /// Real unfinished `watch_history` rows, newest per path (Home).
+    continue_rows: Result<Vec<HistoryEntry>, String>,
+    /// Live CPU/RAM snapshot from Win32 (`None` = API unavailable).
+    sys: Option<SystemSnapshot>,
     /// Now-playing state owned by MP3; nothing plays yet, so the floating
     /// pill stays hidden (never a fake "playing" bar).
     player_playing: bool,
@@ -98,7 +106,7 @@ impl AppView {
         let search_focus = cx.focus_handle();
         let mut view = Self {
             theme: Theme::navy(),
-            page: "library",
+            page: "home",
             db_path: "(no path)".into(),
             library: Err("not loaded yet".into()),
             progress: HashMap::new(),
@@ -107,6 +115,9 @@ impl AppView {
             search: String::new(),
             search_focus,
             showcase: Showcase::default(),
+            rec: Ok(None),
+            continue_rows: Ok(Vec::new()),
+            sys: None,
             player_playing: false,
             player_idle_secs: 0.0,
         };
@@ -114,27 +125,47 @@ impl AppView {
         view
     }
 
-    /// (Re)read hub.db read-only: paged/search rows + per-path progress.
+    /// (Re)read hub.db read-only: paged/search rows + per-path progress, the
+    /// Home Spotlight pick and Continue Watching rows; plus a live CPU/RAM
+    /// snapshot (cached ~2 s, real Win32 counters).
     fn load(&mut self) {
         let needle = self.search.trim().to_string();
-        let outcome = paths::default_db_path().and_then(|p| {
-            self.db_path = p.display().to_string();
-            let conn = db::open_read_only(&p).map_err(|e| e.to_string())?;
-            let search = if needle.is_empty() { None } else { Some(needle.as_str()) };
-            let items = db::list_library_page(&conn, 500, 0, search).map_err(|e| e.to_string())?;
-            let progress = db::watch_progress(&conn).map_err(|e| e.to_string())?;
-            Ok((items, progress))
-        });
-        match outcome {
-            Ok((items, progress)) => {
-                self.library = Ok(items);
-                self.progress = progress;
+        let opened = paths::default_db_path()
+            .map(|p| {
+                self.db_path = p.display().to_string();
+                p
+            })
+            .and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string()));
+        match opened {
+            Ok(conn) => {
+                let search = if needle.is_empty() { None } else { Some(needle.as_str()) };
+                let items = db::list_library_page(&conn, 500, 0, search).map_err(|e| e.to_string());
+                let progress = db::watch_progress(&conn).map_err(|e| e.to_string());
+                match (items, progress) {
+                    (Ok(items), Ok(progress)) => {
+                        self.library = Ok(items);
+                        self.progress = progress;
+                    }
+                    (Err(e), _) => {
+                        self.library = Err(e);
+                        self.progress.clear();
+                    }
+                    (_, Err(e)) => {
+                        self.library = Err(e);
+                        self.progress.clear();
+                    }
+                }
+                self.rec = db::top_recommendation(&conn).map_err(|e| e.to_string());
+                self.continue_rows = db::continue_watching(&conn, 12).map_err(|e| e.to_string());
             }
             Err(e) => {
-                self.library = Err(e);
+                self.library = Err(e.clone());
                 self.progress.clear();
+                self.rec = Err(e.clone());
+                self.continue_rows = Err(e);
             }
         }
+        self.sys = system::system_snapshot();
         let n = self.showcase_count();
         if n != self.showcase.len() {
             self.showcase.reshape(n, now_seed());
@@ -251,6 +282,9 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = id;
                         this.player_idle_secs = 0.0;
+                        if id == "home" {
+                            this.sys = system::system_snapshot();
+                        }
                         cx.notify();
                     }))
                     .child(item.icon),
@@ -837,14 +871,278 @@ impl AppView {
             .into_any_element()
     }
 
+    /// Home (H1): Library Spotlight hero (real `recommendations` top row),
+    /// Source Hub tiles, Continue Watching (real `watch_history` progress),
+    /// Downloads row (honest empty until MP4), live CPU/RAM footer.
+    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut col = div()
+            .id("home-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll();
+
+        // Library Spotlight hero
+        let hero: AnyElement = match &self.rec {
+            Ok(Some(r)) => {
+                let mut meta = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .px(px(9.))
+                            .py(px(3.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.accent_soft)
+                            .text_size(px(theme::TEXT_TAG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child(home::rec_source_label(&r.source)),
+                    );
+                let picked = home::picked_label(r.created_at);
+                if !picked.is_empty() {
+                    meta = meta.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(picked));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w(relative(1.))
+                    .p(px(24.))
+                    .rounded(px(20.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(linear_gradient(
+                        115.,
+                        linear_color_stop(t.bg3, 0.),
+                        linear_color_stop(t.accent_soft, 1.),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child("LIBRARY SPOTLIGHT"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text)
+                            .overflow_hidden()
+                            .child(r.title.clone()),
+                    )
+                    .child(meta)
+                    .when(!r.reason.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(px(640.))
+                                .text_size(px(theme::TEXT_UI))
+                                .text_color(t.text_dim)
+                                .child(r.reason.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.text_faint)
+                            .child("Pick artwork arrives with the poster store (U8) — gradient shown, no fake image."),
+                    )
+                    .into_any_element()
+            }
+            Ok(None) => self.home_empty_card(
+                "LIBRARY SPOTLIGHT",
+                "No picks stored yet. The recommender writes to the `recommendations` table in hub.db when it runs in the Tauri app; until then there is nothing to spotlight.",
+            ),
+            Err(msg) => self.home_error_card("Could not read recommendations", msg),
+        };
+        col = col.child(hero);
+
+        // Source Hub tiles
+        let mut tiles = div().flex().flex_row().flex_wrap().gap(px(10.)).w(relative(1.));
+        for (i, tile) in home::SOURCE_TILES.iter().enumerate() {
+            let tile = *tile;
+            tiles = tiles.child(
+                div()
+                    .id(("src-tile", i))
+                    .flex().flex_col().gap(px(4.)).flex_1().min_w(px(150.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(linear_gradient(135., linear_color_stop(t.bg2, 0.), linear_color_stop(t.bg3, 1.)))
+                    .border_1()
+                    .border_color(t.border)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = "sources";
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(18.)).text_color(t.accent).child(tile.glyph))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(tile.label))
+                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(tile.note)),
+            );
+        }
+        col = col.child(self.home_section("SOURCE HUBS", tiles.into_any_element()));
+
+        // Continue Watching
+        let cont: AnyElement = match &self.continue_rows {
+            Ok(rows) if rows.is_empty() => self.home_empty_card(
+                "",
+                "Nothing in progress. Cards appear here once watch_history has an unfinished title (under 95% watched).",
+            ),
+            Ok(rows) => {
+                let mut row = div().flex().flex_row().flex_wrap().gap(px(10.)).w(relative(1.));
+                for e in rows.clone() {
+                    let pct = home::progress_pct(&e);
+                    let tag = home::source_tag(&e.path, &e.source);
+                    let watched = library::fmt_date(e.watched_at);
+                    let sub = if watched.is_empty() {
+                        "in progress".to_string()
+                    } else {
+                        format!("last watched {watched}")
+                    };
+                    row = row.child(
+                        div()
+                            .flex().flex_row().items_center().gap(px(12.))
+                            .w(px(340.))
+                            .p(px(12.))
+                            .rounded(px(theme::RADIUS_CARD))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .flex().items_center().justify_center()
+                                    .w(px(48.)).h(px(48.))
+                                    .rounded(px(12.))
+                                    .bg(t.bg4)
+                                    .text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_dim)
+                                    .child(tag),
+                            )
+                            .child(
+                                div()
+                                    .flex().flex_col().flex_1().min_w(px(0.)).gap(px(5.))
+                                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).overflow_hidden().child(e.title.clone()))
+                                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sub))
+                                    .child(
+                                        div()
+                                            .flex().flex_row().items_center().gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1().h(px(4.))
+                                                    .rounded(px(theme::RADIUS_PILL))
+                                                    .bg(t.bg4)
+                                                    .child(div().w(relative(pct as f32 / 100.0)).h(px(4.)).rounded(px(theme::RADIUS_PILL)).bg(t.accent)),
+                                            )
+                                            .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(format!("{pct}%"))),
+                                    ),
+                            ),
+                    );
+                }
+                row.into_any_element()
+            }
+            Err(msg) => self.home_error_card("Could not read watch_history", msg),
+        };
+        col = col.child(self.home_section("CONTINUE WATCHING", cont));
+
+        // Downloads row (honest empty until MP4)
+        let downloads = self.home_empty_card(
+            "",
+            "No downloads are running. The queue UI lands with MP4; the core runner (P8) is ported but not wired to this view — no invented jobs here.",
+        );
+        col = col.child(self.home_section("DOWNLOADS", downloads));
+
+        // Live CPU/RAM footer (real Win32 counters)
+        col = col.child(
+            div()
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(t.border)
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_faint)
+                .child(home::cpu_ram_line(self.sys.as_ref())),
+        );
+
+        col.into_any_element()
+    }
+
+    fn home_section(&self, title: &'static str, body: AnyElement) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w(relative(1.))
+            .when(!title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(theme::TEXT_TAG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_dim)
+                        .child(title),
+                )
+            })
+            .child(body)
+            .into_any_element()
+    }
+
+    fn home_empty_card(&self, title: &'static str, msg: &str) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w(relative(1.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .when(!title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child(title),
+                )
+            })
+            .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text_dim).child(msg.to_string()))
+            .into_any_element()
+    }
+
+    fn home_error_card(&self, title: &str, msg: &str) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .w(relative(1.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.danger).child(title.to_string()))
+            .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text_dim).child(msg.to_string()))
+            .into_any_element()
+    }
+
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let page = self.page;
         let content: AnyElement = if page == "library" {
             self.render_library(cx)
+        } else if page == "home" {
+            self.render_home(cx)
         } else {
             let (title, note) = match page {
-                "home" => ("Home", "Dashboard widgets (recently watched, system stats) are not ported yet."),
                 "calendar" => ("Calendar", "The airing/release calendar is not ported yet."),
                 "movies" | "tv" | "anime" => ("Discover", "Source resolution lives behind WebView2 (M4); not ported yet."),
                 "sources" => ("Sources", "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4."),

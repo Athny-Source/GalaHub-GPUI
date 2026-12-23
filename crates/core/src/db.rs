@@ -276,6 +276,94 @@ pub fn watch_progress(conn: &Connection) -> Result<HashMap<String, WatchProgress
     Ok(out)
 }
 
+/// One `recommendations` row (Tauri `recommender::Recommendation` parity).
+/// `poster` / `play_url` / `play_stream_id` are additive columns — `None` on
+/// an older hub.db that predates them (see [`has_column`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Recommendation {
+    pub id: i64,
+    pub title: String,
+    pub reason: String,
+    pub source: String,
+    pub poster: Option<String>,
+    pub created_at: i64,
+    pub play_url: Option<String>,
+    pub play_stream_id: Option<String>,
+}
+
+/// The top stored pick — the Spotlight hero. Reference parity: the Tauri
+/// recommender lists `ORDER BY created_at DESC, id ASC` and the UI surfaces
+/// `picks[0]` (the first row of the newest run). `Ok(None)` when the table is
+/// empty OR absent (an older hub.db without the recommender); a broken schema
+/// is otherwise an honest error.
+pub fn top_recommendation(conn: &Connection) -> Result<Option<Recommendation>, DbError> {
+    let poster = if has_column(conn, "recommendations", "poster") { "poster" } else { "NULL" };
+    let play_url = if has_column(conn, "recommendations", "play_url") { "play_url" } else { "NULL" };
+    let stream = if has_column(conn, "recommendations", "play_stream_id") { "play_stream_id" } else { "NULL" };
+    let sql = format!(
+        "SELECT id, title, reason, source, {poster}, created_at, {play_url}, {stream} FROM recommendations ORDER BY created_at DESC, id ASC LIMIT 1"
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(None),
+        Err(e) => return Err(DbError::Query(e.to_string())),
+    };
+    let mut rows = stmt
+        .query_map([], |r| {
+            Ok(Recommendation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                reason: r.get(2)?,
+                source: r.get(3)?,
+                poster: r.get(4)?,
+                created_at: r.get(5)?,
+                play_url: r.get(6)?,
+                play_stream_id: r.get(7)?,
+            })
+        })
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    match rows.next() {
+        Some(row) => row.map(Some).map_err(|e| DbError::Query(e.to_string())),
+        None => Ok(None),
+    }
+}
+
+/// "Continue watching" rows: the newest `watch_history` row per path that is
+/// actually in progress — `position_sec > 0`, not `completed`, and under 95%
+/// watched (the reference Dashboard's `continueWatching` filter). Newest
+/// first, capped at `limit`. A missing `watch_history` table yields an empty
+/// list (same tolerance as [`watch_progress`]).
+pub fn continue_watching(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, DbError> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let all = match list_history(conn, 5000) {
+        Ok(v) => v,
+        Err(DbError::Query(m)) if m.contains("no such table") => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in all {
+        // Only the newest row for each path counts (a path reset to 0 or
+        // finished most recently must not resurface an older partial row).
+        if !seen.insert(e.path.clone()) {
+            continue;
+        }
+        if e.position_sec <= 0.0 || e.completed {
+            continue;
+        }
+        if e.duration_sec > 0.0 && e.position_sec / e.duration_sec >= 0.95 {
+            continue;
+        }
+        out.push(e);
+        if out.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +606,104 @@ mod tests {
         // Missing table -> empty map, not an error.
         let bare = Connection::open_in_memory().unwrap();
         assert!(watch_progress(&bare).unwrap().is_empty());
+    }
+
+    fn rec_fixture() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE recommendations (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 title TEXT NOT NULL, reason TEXT NOT NULL,
+                 source TEXT NOT NULL DEFAULT 'library',
+                 poster TEXT, created_at INTEGER NOT NULL,
+                 play_url TEXT, play_stream_id TEXT);
+             INSERT INTO recommendations (title, reason, source, poster, created_at, play_url, play_stream_id) VALUES
+               ('Old Pick', 'older run', 'tmdb', 'https://img/old.jpg', 1000, NULL, NULL),
+               ('Top Pick', 'newest run first', 'taste', 'https://img/top.jpg', 2000, NULL, NULL),
+               ('Second Pick', 'newest run second', 'nepu-release', NULL, 2000, 'https://nepu/x', '1574163');",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn top_recommendation_is_newest_run_first_row() {
+        let c = rec_fixture();
+        let r = top_recommendation(&c).unwrap().unwrap();
+        assert_eq!(r.title, "Top Pick");
+        assert_eq!(r.source, "taste");
+        assert_eq!(r.reason, "newest run first");
+        assert_eq!(r.poster.as_deref(), Some("https://img/top.jpg"));
+        assert_eq!(r.created_at, 2000);
+        assert_eq!(r.play_url, None);
+        assert_eq!(r.play_stream_id, None);
+        // The NEPU-release row's play columns are read too.
+        let c2 = Connection::open_in_memory().unwrap();
+        c2.execute_batch(
+            "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, title TEXT NOT NULL, reason TEXT NOT NULL,
+                source TEXT NOT NULL, poster TEXT, created_at INTEGER NOT NULL, play_url TEXT, play_stream_id TEXT);
+             INSERT INTO recommendations VALUES (1, 'Release', 'why', 'nepu-release', NULL, 5, 'https://nepu/r', '99');",
+        )
+        .unwrap();
+        let r = top_recommendation(&c2).unwrap().unwrap();
+        assert_eq!(r.play_url.as_deref(), Some("https://nepu/r"));
+        assert_eq!(r.play_stream_id.as_deref(), Some("99"));
+    }
+
+    #[test]
+    fn top_recommendation_empty_or_missing_table_is_none() {
+        let empty = Connection::open_in_memory().unwrap();
+        assert!(top_recommendation(&empty).unwrap().is_none());
+        empty
+            .execute_batch(
+                "CREATE TABLE recommendations (id INTEGER PRIMARY KEY, title TEXT NOT NULL, reason TEXT NOT NULL,
+                    source TEXT NOT NULL, created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        assert!(top_recommendation(&empty).unwrap().is_none());
+        // Old schema (no poster/play columns) still reads, with None extras.
+        empty
+            .execute_batch(
+                "INSERT INTO recommendations (title, reason, source, created_at) VALUES ('Legacy', 'old db', 'library', 42);",
+            )
+            .unwrap();
+        let r = top_recommendation(&empty).unwrap().unwrap();
+        assert_eq!(r.title, "Legacy");
+        assert_eq!(r.poster, None);
+        assert_eq!(r.play_url, None);
+        assert_eq!(r.play_stream_id, None);
+    }
+
+    #[test]
+    fn continue_watching_keeps_unfinished_newest_per_path() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE watch_history (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL DEFAULT 'local', title TEXT NOT NULL, path TEXT NOT NULL,
+                duration_sec REAL NOT NULL DEFAULT 0, position_sec REAL NOT NULL DEFAULT 0,
+                watched_at INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO watch_history (source, title, path, duration_sec, position_sec, watched_at, completed) VALUES
+               ('local', 'Mid Film', 'mid.mp4', 100.0, 40.0, 100, 0),
+               ('local', 'Mid Film', 'mid.mp4', 100.0, 60.0, 200, 0),
+               ('local', 'Done Film', 'done.mp4', 100.0, 100.0, 300, 1),
+               ('local', 'Almost', 'almost.mp4', 100.0, 96.0, 400, 0),
+               ('local', 'Reset', 'reset.mp4', 100.0, 50.0, 500, 0),
+               ('local', 'Reset', 'reset.mp4', 100.0, 0.0, 600, 0),
+               ('nepu', 'Ep 1', 'https://nepu/1', 1440.0, 300.0, 700, 0),
+               ('local', 'Unknown length', 'stream.mkv', 0.0, 12.0, 50, 0);",
+        )
+        .unwrap();
+        let rows = continue_watching(&c, 10).unwrap();
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        // Newest first; done/almost/reset(0) dropped; mid.mp4 keeps position 60.
+        assert_eq!(titles, vec!["Ep 1", "Mid Film", "Unknown length"]);
+        assert_eq!(rows[1].position_sec, 60.0);
+        // Limit applies.
+        assert_eq!(continue_watching(&c, 1).unwrap().len(), 1);
+        assert!(continue_watching(&c, 0).unwrap().is_empty());
+        // Missing table -> empty, not an error.
+        let bare = Connection::open_in_memory().unwrap();
+        assert!(continue_watching(&bare, 10).unwrap().is_empty());
     }
 }
 
