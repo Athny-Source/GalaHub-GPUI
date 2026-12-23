@@ -5,6 +5,7 @@ mod discover;
 mod home;
 mod library;
 mod releases;
+mod settings;
 mod shell;
 mod theme;
 

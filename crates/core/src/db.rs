@@ -159,12 +159,18 @@ pub fn settings_get(conn: &Connection, key: &str) -> Result<Option<String>, DbEr
 }
 
 /// Every `settings` row as a key-sorted map (raw stored values, unparsed).
+/// A NULL value reads as the empty string (shown as "not set" by callers).
 pub fn settings_all(conn: &Connection) -> Result<BTreeMap<String, String>, DbError> {
     let mut stmt = conn
         .prepare("SELECT key, value FROM settings ORDER BY key")
         .map_err(|e| DbError::Query(e.to_string()))?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
         .map_err(|e| DbError::Query(e.to_string()))?;
     let mut out = BTreeMap::new();
     for row in rows {
@@ -536,6 +542,21 @@ mod tests {
         let keys: Vec<&str> = all.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["alpha", "autodl_cap_gb", "theme"]);
         assert_eq!(all["alpha"], "raw-value");
+    }
+
+    #[test]
+    fn settings_all_reads_null_value_as_empty() {
+        // A nullable `value` column (the real Tauri schema has no NOT NULL
+        // here): a NULL row must not break the whole settings read.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO settings (key, value) VALUES ('a', '1'), ('nullable', NULL);",
+        )
+        .unwrap();
+        let all = settings_all(&c).unwrap();
+        assert_eq!(all.get("a").map(String::as_str), Some("1"));
+        assert_eq!(all.get("nullable").map(String::as_str), Some(""));
     }
 
     #[test]

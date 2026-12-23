@@ -1,0 +1,578 @@
+//! Settings page model (U6, concept I5) — pure, tabled.
+//!
+//! Reads the real `settings` rows from hub.db (via `galahub_core::db::settings_all`)
+//! and describes the download-arbitration preferences from
+//! `docs/design/DOWNLOAD-ARBITRATION.md` + `POSTER-STORAGE.md`. **Read-only
+//! until U7**: nothing here writes, and the page never shows a value it did not
+//! read from the database (or a documented default clearly labelled as one).
+
+use std::collections::BTreeMap;
+
+/// Mask used for credential values. Only the last 4 characters stay visible
+/// (and only when the value is longer than 4 characters).
+pub const MASK: &str = "••••••••";
+
+/// Keys whose value is a credential: never rendered in full.
+pub fn is_secret(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.ends_with("_key")
+        || k.ends_with("_secret")
+        || k.ends_with("_token")
+        || k.ends_with("_password")
+        || k.contains("api_key")
+        || k.contains("client_secret")
+}
+
+/// Keys that store a boolean flag ("1" / "0") in the reference app.
+const FLAG_KEYS: &[&str] = &[
+    "downloads.auto_delete_watched_30d",
+    "downloads.notify_complete",
+    "subtitle_auto",
+    "anime4k_enabled",
+    "skip_intros",
+    "skip_recaps",
+    "skip_credits",
+    "sb_enabled",
+    "sb_dearrow",
+    "scrob_enabled",
+    "trakt_scrobble_enabled",
+    "discord_enabled",
+    "nepu_autoplay",
+    "stream_buffer_aggressive",
+    "autodl_enabled",
+    "stremio_player_enabled",
+];
+
+pub fn is_flag_key(key: &str) -> bool {
+    FLAG_KEYS.contains(&key)
+}
+
+/// Display value: secrets masked, empty = "not set", known flags On/Off,
+/// long free-form values clipped with an ellipsis.
+pub fn display_value(key: &str, raw: &str) -> String {
+    if raw.is_empty() {
+        return "not set".to_string();
+    }
+    if is_secret(key) {
+        let n = raw.chars().count();
+        if n <= 4 {
+            return MASK.to_string();
+        }
+        let tail: String = raw.chars().skip(n - 4).collect();
+        return format!("{MASK}{tail}");
+    }
+    if is_flag_key(key) {
+        return match raw.trim() {
+            "1" => "On".to_string(),
+            "0" => "Off".to_string(),
+            _ => raw.to_string(),
+        };
+    }
+    if raw.chars().count() > 72 {
+        let head: String = raw.chars().take(72).collect();
+        return format!("{head}…");
+    }
+    raw.to_string()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Appearance,
+    Downloads,
+    Playback,
+    Subtitles,
+    Sources,
+    Keys,
+    Other,
+}
+
+/// Section order on the page; headings are uppercase tag labels.
+pub const SECTIONS: [(Section, &str); 7] = [
+    (Section::Appearance, "APPEARANCE"),
+    (Section::Downloads, "DOWNLOADS"),
+    (Section::Playback, "PLAYBACK"),
+    (Section::Subtitles, "SUBTITLES"),
+    (Section::Sources, "SOURCES"),
+    (Section::Keys, "API KEYS"),
+    (Section::Other, "OTHER STORED SETTINGS"),
+];
+
+pub fn section_of(key: &str) -> Section {
+    match key {
+        "ui_theme" => Section::Appearance,
+        "tmdb_api_key" | "openrouter_api_key" => Section::Keys,
+        "subtitle_lang" | "subtitle_auto" => Section::Subtitles,
+        _ => {
+            if key.starts_with("downloads.")
+                || key.starts_with("autodl_")
+                || key.starts_with("posters_")
+                || key == "prefer_source"
+            {
+                Section::Downloads
+            } else if key.starts_with("igdb_") {
+                Section::Keys
+            } else if key.starts_with("subtitle_") {
+                Section::Subtitles
+            } else if key.starts_with("nepu_") || key.starts_with("stremio_") {
+                Section::Sources
+            } else if matches!(
+                key,
+                "video_fill_mode"
+                    | "stream_buffer_aggressive"
+                    | "discord_enabled"
+                    | "discord_app_id"
+                    | "trakt_scrobble_enabled"
+            ) || key.starts_with("anime4k_")
+                || key.starts_with("skip_")
+                || key.starts_with("sb_")
+                || key.starts_with("scrob_")
+            {
+                Section::Playback
+            } else {
+                Section::Other
+            }
+        }
+    }
+}
+
+/// Friendly label for the known keys the reference app writes; unknown keys
+/// fall through to the raw key (shown verbatim so nothing is hidden).
+pub fn label_of(key: &str) -> &str {
+    match key {
+        "ui_theme" => "Colour theme (Tauri picker)",
+        "downloads.concurrent_jobs" => "Downloads at once",
+        "downloads.concurrent_fragments" => "Fragments per download",
+        "downloads.auto_delete_watched_30d" => "Auto-delete watched downloads after 30 days",
+        "downloads.notify_complete" => "Notify when a download completes",
+        "downloads.source_priority" => "Source priority",
+        "downloads.slow_lane_warning" => "Slow-lane warning",
+        "posters_max_gb" => "Poster cache cap (GB)",
+        "subtitle_lang" => "Subtitle language",
+        "subtitle_auto" => "Auto-load subtitles",
+        "video_fill_mode" => "Video fill mode",
+        "stream_buffer_aggressive" => "Aggressive stream buffering",
+        "anime4k_enabled" => "Anime4K enabled",
+        "anime4k_mode" => "Anime4K mode",
+        "skip_intros" => "Skip intros",
+        "skip_recaps" => "Skip recaps",
+        "skip_credits" => "Skip credits",
+        "sb_enabled" => "SponsorBlock",
+        "sb_categories" => "SponsorBlock categories",
+        "sb_dearrow" => "DeArrow titles",
+        "scrob_enabled" => "Scrobbling",
+        "scrob_base_url" => "Scrobble server",
+        "scrob_api_key" => "Scrobble API key",
+        "trakt_scrobble_enabled" => "Trakt scrobbling",
+        "discord_enabled" => "Discord Rich Presence",
+        "discord_app_id" => "Discord app id",
+        "nepu_base_url" => "NEPU base URL",
+        "nepu_domain_override" => "NEPU domain override",
+        "nepu_domain_probe" => "NEPU domain probe results",
+        "nepu_autoplay" => "NEPU autoplay",
+        "stremio_addons" => "Stremio addons",
+        "stremio_addons_disabled" => "Stremio addons disabled",
+        "autodl_enabled" => "Auto-download new episodes",
+        "autodl_cap_gb" => "Auto-download size cap (GB)",
+        "tmdb_api_key" => "TMDB API key",
+        "openrouter_api_key" => "OpenRouter API key",
+        "igdb_client_id" => "IGDB client id",
+        "igdb_client_secret" => "IGDB client secret",
+        "recommend_last_run" => "Recommendation last run",
+        "recommend_model_used" => "Recommendation model used",
+        "launcher_entries_seeded" => "Launcher entries seeded",
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingRow {
+    pub key: String,
+    pub label: String,
+    pub section: Section,
+    pub value: String,
+    pub secret: bool,
+}
+
+/// Every stored row, grouped by section (locked section order) then key.
+pub fn entries(map: &BTreeMap<String, String>) -> Vec<SettingRow> {
+    let mut out: Vec<SettingRow> = map
+        .iter()
+        .map(|(k, v)| SettingRow {
+            key: k.clone(),
+            label: label_of(k).to_string(),
+            section: section_of(k),
+            value: display_value(k, v),
+            secret: is_secret(k),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let sa = SECTIONS.iter().position(|(s, _)| *s == a.section).unwrap_or(usize::MAX);
+        let sb = SECTIONS.iter().position(|(s, _)| *s == b.section).unwrap_or(usize::MAX);
+        sa.cmp(&sb).then_with(|| a.key.cmp(&b.key))
+    });
+    out
+}
+
+pub fn rows_in(rows: &[SettingRow], section: Section) -> Vec<SettingRow> {
+    rows.iter().filter(|r| r.section == section).cloned().collect()
+}
+
+/// Number of stored rows whose value is a masked credential.
+pub fn secret_count(rows: &[SettingRow]) -> usize {
+    rows.iter().filter(|r| r.secret && r.value != "not set").count()
+}
+
+// ── Download source arbitration (DOWNLOAD-ARBITRATION.md) ────────────────
+
+/// Planned hub.db keys for the arbitration preferences. Absent today (the
+/// Tauri app keeps `prefer_source` per job); the page shows the documented
+/// defaults and labels them as defaults, never as stored choices.
+pub const KEY_SOURCE_PRIORITY: &str = "downloads.source_priority";
+pub const KEY_SLOW_LANE_WARNING: &str = "downloads.slow_lane_warning";
+pub const KEY_POSTERS_MAX_GB: &str = "posters_max_gb";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourcePriority {
+    QualityFirst,
+    Fastest,
+    NepuFirst,
+}
+
+impl SourcePriority {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourcePriority::QualityFirst => "Quality first (recommended)",
+            SourcePriority::Fastest => "Fastest",
+            SourcePriority::NepuFirst => "NEPU first",
+        }
+    }
+    pub fn note(self) -> &'static str {
+        match self {
+            SourcePriority::QualityFirst => "Highest quality bucket (4K/HDR > 1080p) wins; fastest lane within it. Never below 1080p.",
+            SourcePriority::Fastest => "Fastest measured lane first, still never below 1080p.",
+            SourcePriority::NepuFirst => "Force NEPU ahead of every other source (owner override).",
+        }
+    }
+}
+
+/// Design order for the option list (owner decision 1: quality first default).
+pub const PRIORITIES: [SourcePriority; 3] = [
+    SourcePriority::QualityFirst,
+    SourcePriority::Fastest,
+    SourcePriority::NepuFirst,
+];
+
+pub fn parse_priority(s: &str) -> Option<SourcePriority> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "quality" | "quality_first" | "quality-first" => Some(SourcePriority::QualityFirst),
+        "fastest" | "speed" => Some(SourcePriority::Fastest),
+        "nepu" | "nepu_first" | "nepu-first" => Some(SourcePriority::NepuFirst),
+        _ => None,
+    }
+}
+
+pub const DEFAULT_POSTERS_MAX_GB: u32 = 4;
+/// Season/episode rule shown on the Downloads card.
+pub const SEASON_NOTE: &str =
+    "Season downloads run one episode at a time (E01 → E0N) — never all episodes at once.";
+/// Design rule: amber slow-lane chip when NEPU is the only candidate and the
+/// estimate at measured speed exceeds 60 minutes.
+pub const SLOW_LANE_NOTE: &str =
+    "When only the slow lane (NEPU) is left and the estimate exceeds 60 minutes, the job card gets an amber “slow lane” chip. No blocking prompt.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArbitrationView {
+    pub priority: SourcePriority,
+    /// Whether the priority came from hub.db (`false` = documented default).
+    pub priority_stored: bool,
+    pub slow_lane_warning: bool,
+    pub slow_lane_stored: bool,
+    pub posters_max_gb: u32,
+    pub posters_stored: bool,
+}
+
+pub fn arbitration(map: &BTreeMap<String, String>) -> ArbitrationView {
+    let stored_priority = map.get(KEY_SOURCE_PRIORITY).and_then(|v| parse_priority(v));
+    let stored_slow = map.get(KEY_SLOW_LANE_WARNING).map(|v| v.trim() != "0");
+    let stored_cap = map
+        .get(KEY_POSTERS_MAX_GB)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n >= 1);
+    ArbitrationView {
+        priority: stored_priority.unwrap_or(SourcePriority::QualityFirst),
+        priority_stored: stored_priority.is_some(),
+        slow_lane_warning: stored_slow.unwrap_or(true),
+        slow_lane_stored: stored_slow.is_some(),
+        posters_max_gb: stored_cap.unwrap_or(DEFAULT_POSTERS_MAX_GB),
+        posters_stored: stored_cap.is_some(),
+    }
+}
+
+// ── Download concurrency (reference downloads.rs defaults/ranges) ────────
+
+pub const DEFAULT_CONCURRENT_JOBS: u32 = 2;
+pub const MIN_CONCURRENT_JOBS: u32 = 1;
+pub const MAX_CONCURRENT_JOBS: u32 = 4;
+pub const DEFAULT_CONCURRENT_FRAGMENTS: u32 = 8;
+pub const MAX_CONCURRENT_FRAGMENTS: u32 = 32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConcStatus {
+    /// Stored value parsed and is in range — the effective value is the stored one.
+    Stored,
+    /// Key absent (or blank): the reference default applies.
+    Default,
+    /// Stored value is not a number in range: the reference falls back to the default.
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Concurrency {
+    pub effective: u32,
+    pub status: ConcStatus,
+}
+
+impl Concurrency {
+    /// One honest line: effective value + where it came from.
+    pub fn line(&self, default: u32, max: u32) -> String {
+        match &self.status {
+            ConcStatus::Stored => format!("{} (stored in hub.db)", self.effective),
+            ConcStatus::Default => format!("{} (default · not stored yet)", self.effective),
+            ConcStatus::Invalid(raw) => format!(
+                "{} (default · stored “{raw}” is outside 1–{max}; using {default})",
+                self.effective
+            ),
+        }
+    }
+}
+
+fn parse_conc(
+    map: &BTreeMap<String, String>,
+    key: &str,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Concurrency {
+    match map.get(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        None => Concurrency { effective: default, status: ConcStatus::Default },
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(n) if (min..=max).contains(&n) => {
+                Concurrency { effective: n, status: ConcStatus::Stored }
+            }
+            _ => Concurrency { effective: default, status: ConcStatus::Invalid(raw) },
+        },
+    }
+}
+
+/// Effective "downloads at once" (reference `get_concurrent_jobs`).
+pub fn concurrent_jobs(map: &BTreeMap<String, String>) -> Concurrency {
+    parse_conc(
+        map,
+        "downloads.concurrent_jobs",
+        DEFAULT_CONCURRENT_JOBS,
+        MIN_CONCURRENT_JOBS,
+        MAX_CONCURRENT_JOBS,
+    )
+}
+
+/// Effective HLS/DASH fragment concurrency (`yt-dlp -N`).
+pub fn concurrent_fragments(map: &BTreeMap<String, String>) -> Concurrency {
+    parse_conc(
+        map,
+        "downloads.concurrent_fragments",
+        DEFAULT_CONCURRENT_FRAGMENTS,
+        1,
+        MAX_CONCURRENT_FRAGMENTS,
+    )
+}
+
+/// Honest note shown when a read-only control is clicked.
+pub const READ_ONLY_NOTE: &str =
+    "Read-only until U7 — settings writes (GALAHUB_ALLOW_WRITES + hub.db backup) are not wired yet; nothing was changed.";
+
+/// Colour themes the reference app ships. Only the first is ported to GPUI.
+pub const ACTIVE_THEME: &str = "Navy · stream";
+pub const UNPORTED_THEMES: [&str; 10] = [
+    "Ember", "Midnight", "Forest", "Plum", "Mono", "Sunset", "Ocean", "Vanta", "Daylight", "Bloom",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn secrets_are_detected_and_masked() {
+        for k in ["tmdb_api_key", "openrouter_api_key", "scrob_api_key", "igdb_client_secret", "x_token", "y_password"] {
+            assert!(is_secret(k), "{k} should be secret");
+        }
+        for k in ["downloads.concurrent_jobs", "ui_theme", "nepu_base_url", "sb_categories"] {
+            assert!(!is_secret(k), "{k} should not be secret");
+        }
+        assert_eq!(display_value("tmdb_api_key", "6e5468226cc8834c9ecced3dd7988b56"), "••••••••8b56");
+        assert_eq!(display_value("openrouter_api_key", "sk-or-v1-abcdef12349a40"), "••••••••9a40");
+        assert_eq!(display_value("tmdb_api_key", "abcd"), MASK);
+        assert_eq!(display_value("tmdb_api_key", ""), "not set");
+        // Never leaks more than 4 characters of a long secret.
+        let shown = display_value("scrob_api_key", "Ea4Eq-N5i5m7aMglvYKpBsL193sRNs_wmine9lNLlUc");
+        assert!(!shown.contains("Ea4Eq"));
+        assert!(shown.ends_with("LlUc"));
+    }
+
+    #[test]
+    fn plain_values_and_flags_render() {
+        assert_eq!(display_value("ui_theme", "ember"), "ember");
+        assert_eq!(display_value("sb_enabled", "0"), "Off");
+        assert_eq!(display_value("subtitle_auto", "1"), "On");
+        assert_eq!(display_value("nepu_autoplay", "1"), "On");
+        assert_eq!(display_value("nepu_autoplay", "yes"), "yes");
+        assert_eq!(display_value("sb_categories", ""), "not set");
+        let long = "x".repeat(120);
+        assert_eq!(display_value("sb_categories", &long).chars().count(), 73);
+        assert!(is_flag_key("downloads.notify_complete"));
+    }
+
+    #[test]
+    fn sections_and_labels_cover_the_reference_keys() {
+        assert_eq!(section_of("ui_theme"), Section::Appearance);
+        assert_eq!(section_of("downloads.concurrent_jobs"), Section::Downloads);
+        assert_eq!(section_of("autodl_cap_gb"), Section::Downloads);
+        assert_eq!(section_of("subtitle_lang"), Section::Subtitles);
+        assert_eq!(section_of("nepu_base_url"), Section::Sources);
+        assert_eq!(section_of("stremio_addons"), Section::Sources);
+        assert_eq!(section_of("tmdb_api_key"), Section::Keys);
+        assert_eq!(section_of("igdb_client_secret"), Section::Keys);
+        assert_eq!(section_of("sb_enabled"), Section::Playback);
+        assert_eq!(section_of("anime4k_mode"), Section::Playback);
+        assert_eq!(section_of("recommend_last_run"), Section::Other);
+        assert_eq!(label_of("downloads.concurrent_jobs"), "Downloads at once");
+        assert_eq!(label_of("tmdb_api_key"), "TMDB API key");
+        assert_eq!(label_of("unknown_key_xyz"), "unknown_key_xyz");
+        // Locked section order: Appearance first, Other last.
+        assert_eq!(SECTIONS[0].0, Section::Appearance);
+        assert_eq!(SECTIONS[SECTIONS.len() - 1].0, Section::Other);
+    }
+
+    #[test]
+    fn entries_group_by_section_then_key() {
+        let m = map(&[
+            ("ui_theme", "ember"),
+            ("sb_enabled", "0"),
+            ("tmdb_api_key", "6e5468226cc8834c9ecced3dd7988b56"),
+            ("downloads.concurrent_jobs", "8"),
+            ("downloads.concurrent_fragments", "8"),
+            ("zzz_unknown", "1"),
+            ("openrouter_api_key", "sk-or-abcdef9a40"),
+        ]);
+        let rows = entries(&m);
+        let secs: Vec<Section> = rows.iter().map(|r| r.section).collect();
+        assert_eq!(secs, [Section::Appearance, Section::Downloads, Section::Downloads,
+            Section::Playback, Section::Keys, Section::Keys, Section::Other]);
+        // Same-section rows are key-sorted.
+        assert_eq!(rows[1].key, "downloads.concurrent_fragments");
+        assert_eq!(rows[2].key, "downloads.concurrent_jobs");
+        assert_eq!(rows[0].label, "Colour theme (Tauri picker)");
+        assert_eq!(rows[3].value, "Off");
+        assert_eq!(rows[4].key, "openrouter_api_key");
+        assert!(rows[4].secret && rows[4].value == "••••••••9a40");
+        assert_eq!(rows[5].key, "tmdb_api_key");
+        assert!(rows[5].secret && rows[5].value == "••••••••8b56");
+        assert!(!rows[2].secret);
+        assert_eq!(secret_count(&rows), 2);
+        assert_eq!(rows_in(&rows, Section::Downloads).len(), 2);
+        assert_eq!(rows_in(&rows, Section::Subtitles).len(), 0);
+        assert_eq!(rows.iter().find(|r| r.key == "zzz_unknown").unwrap().label, "zzz_unknown");
+    }
+
+    #[test]
+    fn arbitration_defaults_match_the_design_note() {
+        let a = arbitration(&BTreeMap::new());
+        assert_eq!(a.priority, SourcePriority::QualityFirst);
+        assert!(!a.priority_stored);
+        assert!(a.slow_lane_warning);
+        assert!(!a.slow_lane_stored);
+        assert_eq!(a.posters_max_gb, DEFAULT_POSTERS_MAX_GB);
+        assert!(!a.posters_stored);
+        // Design order: Quality first (recommended), Fastest, NEPU first.
+        assert_eq!(PRIORITIES[0], SourcePriority::QualityFirst);
+        assert_eq!(PRIORITIES[1], SourcePriority::Fastest);
+        assert_eq!(PRIORITIES[2], SourcePriority::NepuFirst);
+        assert_eq!(parse_priority("fastest"), Some(SourcePriority::Fastest));
+        assert_eq!(parse_priority("nepu_first"), Some(SourcePriority::NepuFirst));
+        assert_eq!(parse_priority("warp"), None);
+        assert_eq!(PRIORITIES[0].label(), "Quality first (recommended)");
+        assert_eq!(PRIORITIES[2].label(), "NEPU first");
+    }
+
+    #[test]
+    fn arbitration_reads_stored_preferences() {
+        let m = map(&[
+            ("downloads.source_priority", "fastest"),
+            ("downloads.slow_lane_warning", "0"),
+            ("posters_max_gb", "8"),
+        ]);
+        let a = arbitration(&m);
+        assert_eq!(a.priority, SourcePriority::Fastest);
+        assert!(a.priority_stored);
+        assert!(!a.slow_lane_warning);
+        assert!(a.slow_lane_stored);
+        assert_eq!(a.posters_max_gb, 8);
+        assert!(a.posters_stored);
+        // Unknown priority / bogus cap fall back to documented defaults.
+        let b = arbitration(&map(&[("downloads.source_priority", "warp"), ("posters_max_gb", "0")]));
+        assert_eq!(b.priority, SourcePriority::QualityFirst);
+        assert!(!b.priority_stored);
+        assert_eq!(b.posters_max_gb, DEFAULT_POSTERS_MAX_GB);
+        assert!(!b.posters_stored);
+        assert_eq!(parse_priority("NEPU"), Some(SourcePriority::NepuFirst));
+        assert_eq!(parse_priority("quality_first"), Some(SourcePriority::QualityFirst));
+    }
+
+    #[test]
+    fn concurrency_follows_reference_defaults_and_range() {
+        // Absent keys -> reference defaults, labelled default.
+        let none = BTreeMap::new();
+        let jobs = concurrent_jobs(&none);
+        assert_eq!(jobs.effective, DEFAULT_CONCURRENT_JOBS);
+        assert_eq!(jobs.status, ConcStatus::Default);
+        assert_eq!(jobs.line(DEFAULT_CONCURRENT_JOBS, MAX_CONCURRENT_JOBS), "2 (default · not stored yet)");
+        let frags = concurrent_fragments(&none);
+        assert_eq!(frags.effective, DEFAULT_CONCURRENT_FRAGMENTS);
+        assert_eq!(frags.status, ConcStatus::Default);
+        // Stored in-range value wins.
+        let ok = map(&[("downloads.concurrent_jobs", "3"), ("downloads.concurrent_fragments", "8")]);
+        assert_eq!(concurrent_jobs(&ok).effective, 3);
+        assert_eq!(concurrent_jobs(&ok).status, ConcStatus::Stored);
+        assert_eq!(concurrent_jobs(&ok).line(DEFAULT_CONCURRENT_JOBS, MAX_CONCURRENT_JOBS), "3 (stored in hub.db)");
+        assert_eq!(concurrent_fragments(&ok).status, ConcStatus::Stored);
+        // The real hub.db carries downloads.concurrent_jobs = 8, outside 1..=4:
+        // the reference falls back to 2 — shown honestly, never as 8.
+        let bad = map(&[("downloads.concurrent_jobs", "8"), ("downloads.concurrent_fragments", "99")]);
+        let j = concurrent_jobs(&bad);
+        assert_eq!(j.effective, 2);
+        assert_eq!(j.status, ConcStatus::Invalid("8".into()));
+        assert_eq!(j.line(DEFAULT_CONCURRENT_JOBS, MAX_CONCURRENT_JOBS),
+            "2 (default · stored “8” is outside 1–4; using 2)");
+        let f = concurrent_fragments(&bad);
+        assert_eq!(f.effective, 8);
+        assert_eq!(f.status, ConcStatus::Invalid("99".into()));
+        // Non-numeric, zero and blank values.
+        assert_eq!(concurrent_jobs(&map(&[("downloads.concurrent_jobs", "abc")])).effective, 2);
+        assert_eq!(concurrent_jobs(&map(&[("downloads.concurrent_jobs", "0")])).status, ConcStatus::Invalid("0".into()));
+        assert_eq!(concurrent_jobs(&map(&[("downloads.concurrent_jobs", "  ")])).status, ConcStatus::Default);
+    }
+
+    #[test]
+    fn static_copy_is_honest() {
+        assert!(READ_ONLY_NOTE.contains("Read-only until U7"));
+        assert!(SEASON_NOTE.contains("one episode at a time"));
+        assert!(SLOW_LANE_NOTE.contains("60 minutes"));
+        assert!(UNPORTED_THEMES.contains(&"Ember") && UNPORTED_THEMES.contains(&"Midnight"));
+        assert!(!UNPORTED_THEMES.contains(&ACTIVE_THEME));
+        assert_eq!(MAX_CONCURRENT_JOBS, 4);
+        assert_eq!(MAX_CONCURRENT_FRAGMENTS, 32);
+    }
+}

@@ -12,7 +12,7 @@
 //! art itself is NOT rendered yet — U8 stores posters on disk; tiles say
 //! "no poster yet" instead of faking an image.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use galahub_core::db::{
@@ -30,6 +30,7 @@ use gpui_kit::{
 use crate::browse::{self, AnimeChip, TvChip};
 use crate::discover::{self, DiscoverChip, Sort};
 use crate::releases::{self, CalendarChip};
+use crate::settings;
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::theme::{self, Theme};
@@ -125,6 +126,10 @@ pub struct AppView {
     player_playing: bool,
     /// Seconds since the pointer last moved (updated once MP3 drives input).
     player_idle_secs: f32,
+    /// Real `settings` table rows (U6 Settings page), or the read error.
+    settings_map: Result<BTreeMap<String, String>, String>,
+    /// Honest note from a read-only Settings control click (U7 note).
+    settings_note: Option<String>,
 }
 
 impl AppView {
@@ -158,6 +163,8 @@ impl AppView {
             sys: None,
             player_playing: false,
             player_idle_secs: 0.0,
+            settings_map: Ok(BTreeMap::new()),
+            settings_note: None,
         };
         view.load();
         view
@@ -197,6 +204,7 @@ impl AppView {
                 self.continue_rows = db::continue_watching(&conn, 12).map_err(|e| e.to_string());
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
                 self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
+                self.settings_map = db::settings_all(&conn).map_err(|e| e.to_string());
             }
             Err(e) => {
                 self.library = Err(e.clone());
@@ -204,7 +212,8 @@ impl AppView {
                 self.rec = Err(e.clone());
                 self.continue_rows = Err(e.clone());
                 self.speeds = Err(e.clone());
-                self.watchlist = Err(e);
+                self.watchlist = Err(e.clone());
+                self.settings_map = Err(e);
             }
         }
         self.sys = system::system_snapshot();
@@ -325,6 +334,7 @@ impl AppView {
                         this.page = id;
                         this.discover_hover = None;
                         this.discover_note = None;
+                        this.settings_note = None;
                         this.player_idle_secs = 0.0;
                         if id == "home" {
                             this.sys = system::system_snapshot();
@@ -2265,6 +2275,435 @@ impl AppView {
             .into_any_element()
     }
 
+
+    /// Settings page (U6, concept I5) — real `settings` rows from hub.db with
+    /// credentials masked, Appearance (navy is the only ported theme) and the
+    /// Downloads / source-arbitration panel (documented defaults until U7/M4
+    /// store them). Read-only: every control click states that nothing changed.
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let map = match &self.settings_map {
+            Ok(m) => m.clone(),
+            Err(msg) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read settings"))
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
+                    .into_any_element();
+            }
+        };
+        let rows = settings::entries(&map);
+        let arb = settings::arbitration(&map);
+        let jobs = settings::concurrent_jobs(&map);
+        let frags = settings::concurrent_fragments(&map);
+        let secrets = settings::secret_count(&rows);
+        let sub = format!(
+            "Read-only — {} settings read from hub.db, {} credential{} masked. Writes land with U7.",
+            rows.len(),
+            secrets,
+            if secrets == 1 { "" } else { "s" }
+        );
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(self.page_heading("Settings", Some(sub)));
+
+        if let Some(note) = &self.settings_note {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+
+        // ── Appearance ────────────────────────────────────────────────
+        let stored_theme = map.get("ui_theme").map(|v| v.as_str()).filter(|v| !v.is_empty());
+        let mut app_body = div().flex().flex_col().gap(px(8.));
+        app_body = app_body.child(
+            div()
+                .flex().flex_row().items_center().gap(px(12.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .bg(t.bg3)
+                .border_1()
+                .border_color(t.accent)
+                .child(
+                    div()
+                        .flex().flex_row().gap(px(4.))
+                        .child(div().w(px(34.)).h(px(22.)).rounded(px(6.)).bg(t.bg))
+                        .child(div().w(px(34.)).h(px(22.)).rounded(px(6.)).bg(t.bg2).border_1().border_color(t.border))
+                        .child(div().w(px(34.)).h(px(22.)).rounded(px(6.)).bg(t.accent)),
+                )
+                .child(
+                    div()
+                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(settings::ACTIVE_THEME))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child("Navy panels, gold accent — the only theme ported to this build")),
+                )
+                .child(
+                    div()
+                        .px(px(9.)).py(px(3.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.accent_soft)
+                        .text_size(px(theme::TEXT_TAG)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent)
+                        .child("✓ Active"),
+                ),
+        );
+        app_body = app_body.child(
+            div()
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_faint)
+                .child(format!("Reference themes not ported: {}", settings::UNPORTED_THEMES.join(" · "))),
+        );
+        if let Some(v) = stored_theme {
+            app_body = app_body.child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .child(format!("hub.db ui_theme = “{v}” (the Tauri picker's value — not applied here).")),
+            );
+        }
+        col = col.child(self.settings_card("APPEARANCE", app_body.into_any_element()));
+
+        // ── Downloads & source arbitration ────────────────────────────
+        let mut dl = div().flex().flex_col().gap(px(10.));
+
+        dl = dl.child(
+            div()
+                .text_size(px(theme::TEXT_TAG))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_dim)
+                .child("SOURCE PRIORITY"),
+        );
+        let mut prio_row = div().flex().flex_row().flex_wrap().items_center().gap(px(8.));
+        for (i, p) in settings::PRIORITIES.iter().enumerate() {
+            let p = *p;
+            let active = arb.priority == p;
+            prio_row = prio_row.child(
+                div()
+                    .id(("set-prio", i))
+                    .px(px(12.)).py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_note = Some(format!(
+                            "Source priority → {} — {}",
+                            p.label(),
+                            settings::READ_ONLY_NOTE
+                        ));
+                        cx.notify();
+                    }))
+                    .child(p.label()),
+            );
+        }
+        dl = dl.child(prio_row);
+        let prio_state = if arb.priority_stored {
+            "stored in hub.db"
+        } else {
+            "documented default — not stored in hub.db yet"
+        };
+        dl = dl.child(
+            div()
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_faint)
+                .child(format!("{} · {}", arb.priority.note(), prio_state)),
+        );
+
+        // Season rule (owner decision 2): sequential episodes, no choice stored.
+        dl = dl.child(
+            div()
+                .flex().flex_row().items_center().gap(px(10.))
+                .p(px(10.))
+                .rounded(px(12.))
+                .bg(t.bg3)
+                .child(
+                    div()
+                        .px(px(8.)).py(px(2.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg4)
+                        .text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_dim)
+                        .child("SEQUENTIAL"),
+                )
+                .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).flex_1().min_w(px(0.)).child(settings::SEASON_NOTE)),
+        );
+
+        // Slow-lane warning toggle (design default: on).
+        let slow_on = arb.slow_lane_warning;
+        let slow_state = if arb.slow_lane_stored { "stored in hub.db" } else { "documented default" };
+        dl = dl.child(
+            div()
+                .flex().flex_row().items_center().gap(px(10.))
+                .child(
+                    div()
+                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Slow-lane warning"))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(settings::SLOW_LANE_NOTE)),
+                )
+                .child(
+                    div()
+                        .id("set-slow-lane")
+                        .px(px(12.)).py(px(5.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .text_size(px(theme::TEXT_TAG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .when(slow_on, |d| d.bg(t.accent_soft).text_color(t.accent).border_1().border_color(t.accent))
+                        .when(!slow_on, |d| d.bg(t.bg2).text_color(t.text_dim).border_1().border_color(t.border))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_note = Some(format!(
+                                "Slow-lane warning → {} — {}",
+                                if slow_on { "Off" } else { "On" },
+                                settings::READ_ONLY_NOTE
+                            ));
+                            cx.notify();
+                        }))
+                        .child(format!("{} · {}", if slow_on { "On" } else { "Off" }, slow_state)),
+                ),
+        );
+
+        // Poster cache cap (POSTER-STORAGE.md; stored key posters_max_gb).
+        let cap_state = if arb.posters_stored { "stored in hub.db" } else { "default · not stored yet" };
+        dl = dl.child(
+            div()
+                .flex().flex_row().items_center().gap(px(10.))
+                .child(
+                    div()
+                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Poster cache cap"))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("posters_max_gb — library art is never evicted; only Discover art is LRU-pruned (U8).")),
+                )
+                .child(
+                    div()
+                        .id("set-poster-cap")
+                        .px(px(12.)).py(px(5.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(theme::TEXT_TAG))
+                        .text_color(t.text_dim)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_note = Some(format!("Poster cache cap — {}", settings::READ_ONLY_NOTE));
+                            cx.notify();
+                        }))
+                        .child(format!("{} GB · {}", arb.posters_max_gb, cap_state)),
+                ),
+        );
+
+        // Downloads at once (reference range 1..=4, default 2) + fragments.
+        let mut jobs_row = div().flex().flex_row().items_center().gap(px(8.));
+        for n in settings::MIN_CONCURRENT_JOBS..=settings::MAX_CONCURRENT_JOBS {
+            let active = jobs.effective == n;
+            jobs_row = jobs_row.child(
+                div()
+                    .id(("set-jobs", n as usize))
+                    .w(px(30.)).h(px(28.))
+                    .flex().items_center().justify_center()
+                    .rounded(px(9.))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| d.bg(t.bg2).border_1().border_color(t.border).text_color(t.text_dim).hover(|s| s.border_color(t.border_strong).text_color(t.text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_note = Some(format!(
+                            "Downloads at once → {n} — {}",
+                            settings::READ_ONLY_NOTE
+                        ));
+                        cx.notify();
+                    }))
+                    .child(n.to_string()),
+            );
+        }
+        dl = dl.child(
+            div()
+                .flex().flex_row().items_center().gap(px(12.))
+                .child(
+                    div()
+                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Downloads at once"))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(jobs.line(settings::DEFAULT_CONCURRENT_JOBS, settings::MAX_CONCURRENT_JOBS))),
+                )
+                .child(jobs_row),
+        );
+        dl = dl.child(
+            div()
+                .flex().flex_col().gap(px(2.))
+                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child("Fragments per download"))
+                .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(format!("yt-dlp -N · {}", frags.line(settings::DEFAULT_CONCURRENT_FRAGMENTS, settings::MAX_CONCURRENT_FRAGMENTS)))),
+        );
+
+        // Every stored download-related row, raw (secrets masked).
+        let dl_rows = settings::rows_in(&rows, settings::Section::Downloads);
+        if !dl_rows.is_empty() {
+            let mut stored = div()
+                .flex().flex_col().gap(px(2.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(t.border)
+                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_faint).child("STORED IN hub.db"));
+            for r in &dl_rows {
+                stored = stored.child(self.settings_kv(r));
+            }
+            dl = dl.child(stored);
+        }
+        col = col.child(self.settings_card("DOWNLOADS & SOURCE ARBITRATION", dl.into_any_element()));
+
+        // Remaining stored sections (only when they have rows).
+        for (sec, title) in settings::SECTIONS {
+            if matches!(sec, settings::Section::Appearance | settings::Section::Downloads) {
+                continue;
+            }
+            let sec_rows = settings::rows_in(&rows, sec);
+            if sec_rows.is_empty() {
+                continue;
+            }
+            let mut body = div().flex().flex_col().gap(px(2.));
+            for r in &sec_rows {
+                body = body.child(self.settings_kv(r));
+            }
+            col = col.child(self.settings_card(title, body.into_any_element()));
+        }
+        if rows.is_empty() {
+            col = col.child(self.settings_card(
+                "STORED SETTINGS",
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .child("The settings table is empty — nothing stored yet.")
+                    .into_any_element(),
+            ));
+        }
+
+        col = col.child(
+            div()
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_faint)
+                .child(format!(
+                    "{} rows · {} credential{} masked · read-only until U7 · {}",
+                    rows.len(),
+                    secrets,
+                    if secrets == 1 { "" } else { "s" },
+                    self.db_path
+                )),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(col),
+            )
+            .into_any_element()
+    }
+
+    /// One settings section card: uppercase tag heading + body.
+    fn settings_card(&self, title: &'static str, body: AnyElement) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_faint)
+                    .child(title),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// One stored setting: friendly label (or raw key) + display value, with
+    /// a MASKED tag for credentials.
+    fn settings_kv(&self, r: &settings::SettingRow) -> AnyElement {
+        let t = self.theme.clone();
+        let raw_key = r.key != r.label;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .py(px(3.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child(r.label.clone()))
+                    .when(raw_key, |d| {
+                        d.child(div().text_size(px(10.)).text_color(t.text_faint).child(r.key.clone()))
+                    }),
+            )
+            .when(r.secret, |d| {
+                d.child(
+                    div()
+                        .px(px(7.)).py(px(2.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg4)
+                        .text_size(px(10.))
+                        .text_color(t.text_dim)
+                        .child("MASKED"),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(if r.secret { t.text_dim } else { t.text })
+                    .child(r.value.clone()),
+            )
+            .into_any_element()
+    }
+
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let page = self.page;
@@ -2280,11 +2719,12 @@ impl AppView {
             self.render_tab_page(cx, false)
         } else if page == "calendar" {
             self.render_calendar(cx)
+        } else if page == "settings" {
+            self.render_settings(cx)
         } else {
             let (title, note) = match page {
                 "sources" => ("Sources", "Nepu, Cinejoy, Movy, Twitch, IPTV, Pluto, Archive.org — M4."),
                 "downloads" => ("Downloads", "The download queue UI lands with MP4; the core runner (P8) is ported but not wired to this view."),
-                "settings" => ("Settings", "Settings pages are not ported yet."),
                 _ => ("GalaHub", "Not ported yet."),
             };
             div()
@@ -2400,5 +2840,15 @@ mod tests {
         assert_eq!(discover::SORTS[0], Sort::RecentlyAdded);
         assert!(!discover::SORTS.iter().any(|s| s.label().contains("Popular")));
         assert!(!discover::SORTS.iter().any(|s| s.label().contains("Trending")));
+    }
+
+    #[test]
+    fn settings_page_opens_on_quality_first_until_writes_land() {
+        // I5: nothing stored yet -> documented defaults, read-only until U7.
+        let a = settings::arbitration(&BTreeMap::new());
+        assert_eq!(a.priority, settings::SourcePriority::QualityFirst);
+        assert!(!a.priority_stored);
+        assert!(settings::READ_ONLY_NOTE.contains("U7"));
+        assert!(NAV.iter().any(|n| n.id == "settings"));
     }
 }
