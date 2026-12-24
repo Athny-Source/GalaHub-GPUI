@@ -13,6 +13,17 @@ reading into observed behaviour.
   `Playable 1080p` resolve, and the honest *writes are disabled* note. Everything
   still unticked is unverified. Tick a line only when you have actually seen it,
   and paste the real on-screen text on failure.
+- **2026-12-24 (00:04) live pass — new ticks.** A follow-up pass on `HEAD 46caf53`
+  observed and ticked the items marked `[x]` in §2 (Home), §11 (Playback) and §15
+  (Sources): a **resolved stream now paints picture** (not audio-only), posters
+  **auto-fill at startup** from the poster cache and render on Home spotlight /
+  Picked-for-you, the **PICKED FOR YOU** row wraps with no nested horizontal
+  scroll (mouse wheel no longer scrolls the page and the row at once), the
+  **spotlight poster sits inside the rounded hero** (never overflows), mpv
+  receives the source `http-header-fields`, and **Cinejoy resolves live**
+  (intermittent upstream oracle 502s). Everything still unticked below remains
+  unverified; the TV/Anime **NEPU catalog browse** is explicitly *pending*, not
+  done.
 - **Wired-by-code notes** of the form `(wired: file:fn)` mean the behaviour is
   implemented and reachable in the source — still **not** a pass; a pass needs the
   window observed.
@@ -55,16 +66,17 @@ Each line reads *action → expected visible result*.
 ## 2. Home
 
 - [ ] Open Home. → A "LIBRARY SPOTLIGHT" hero shows the real top `recommendations` row (title, source tag, picked date, reason) or an honest empty card. (wired: `shell.rs:render_home` → `db::top_recommendation`)
-- [ ] Check the hero art. → A warm navy→gold gradient (or the real backdrop when U8 has one); the footnote says the gradient stands in until artwork arrives — no fake image. (wired: `shell.rs:render_showcase`, `art::backdrop_for`)
-- [ ] Look at "SOURCE HUBS". → **Removed:** Home no longer shows the six SOURCE HUBS tiles (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV); the row is gone from the page. (was `home.rs:SOURCE_TILES`, `shell.rs:render_home`)
-- [ ] Look under "CONTINUE WATCHING". → A new **"PICKED FOR YOU"** row is present below Continue Watching (poster cards with a source tag and a one-line reason); it did not exist when this checklist was first written. (wired: `shell.rs:render_home`)
+- [x] Check the hero art. → **Verified live 2026-12-24:** the spotlight **poster renders inside the rounded hero** (clipped to the card — it can never overflow the rounded corners), drawn from the poster cache; the warm navy→gold gradient is only the fallback when a title has no cached art. (wired: `shell.rs:render_showcase`, `art::poster_for`/`art::backdrop_for`)
+- [x] Look at "SOURCE HUBS". → **Removed & verified live 2026-12-24:** Home no longer shows the six SOURCE HUBS tiles (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV); the row is gone from the page. (was `home.rs:SOURCE_TILES`, `shell.rs:render_home`)
+- [x] Look under "CONTINUE WATCHING". → **Verified live 2026-12-24:** a **"PICKED FOR YOU"** row sits below Continue Watching (poster cards with a source tag and a one-line reason). The row **wraps** — it is **not** a nested horizontal scroller, so a mouse wheel over it scrolls the page by one step instead of scrolling the page *and* the row at once. (wired: `shell.rs:render_home`)
 - [ ] Look at "CONTINUE WATCHING". → Real unfinished `watch_history` rows with a progress bar/percent, or the honest "Nothing in progress" card. Play button starts playback. (wired: `shell.rs:render_home` → `db::continue_watching`, `play_path`)
-- [ ] Confirm posters appear automatically. → Home, Library and Discover cards draw real poster art as soon as the poster cache holds it — no manual refresh or restart. (wired: `shell.rs:poster_tile`, `art::poster_for`)
+- [x] Confirm posters appear automatically. → **Verified live 2026-12-24:** posters auto-fill at startup — the library's `poster_cache` rows plus the recommendation poster URLs are fetched to `%APPDATA%/media-hub/posters/w342` (11 files present) with no manual refresh or restart — and Home spotlight / Picked-for-you, Library and Discover cards then draw the real art from the cache. (wired: `shell.rs:poster_tile`, `art::poster_for`)
 - [ ] Read the footer. → A live CPU/RAM line from Win32 counters (or an honest unavailable label). (wired: `home::cpu_ram_line`)
 
 ## 3. Calendar
 
 - [ ] Open Calendar. → Left month panel (M–S header, 30 px day cells) + right release list grouped by day, both from real `releases_watchlist` rows. (wired: `shell.rs:render_calendar`)
+- [ ] Check the release-row art. → **Known gap (2026-12-24):** release rows render **text only — no poster art** yet; unlike Home/Library/Discover the Calendar rows are not wired to the poster cache. Expected until that wiring lands, not a fake image. (wired: `shell.rs:render_calendar`; poster path not yet attached)
 - [ ] Click the month pill / ‹ › arrows. → The shown month shifts; today (UTC) keeps the gold ring, days with a watchlist release show a gold dot. (wired: `releases::month_cells`, `cal_month_offset`)
 - [ ] Use the chips (All, Movies, TV, Anime, Tracked). → The list re-filters on real rows. (wired: `releases::CAL_CHIPS`)
 - [ ] Click **+ Track** on a row with the gate **closed**. → An honest "Track: Nothing saved — writes are disabled…" note; hub.db untouched. (wired: `shell.rs:toggle_watch`)
@@ -85,6 +97,7 @@ Each line reads *action → expected visible result*.
 
 - [ ] Open Movies. → Left 240 px SOURCES lane pane + a "Discover" heading + one row of chips starting at **Movie** (no "All") with a Sort control. (wired: `shell.rs:render_discover`)
 - [ ] Inspect the SOURCES pane. → Each known source (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV, Archive.org) shows "not connected", or its real `source_speed` lanes; the fastest measured lane gets the gold left edge. Footer names M4 for resolvers. (wired: `discover::build_groups`, `db::source_speeds`)
+- [ ] Read the pane's source status copy. → **Known gap (2026-12-24):** the Discover SOURCES pane still shows **stale copy** — per-source strings like `(live-unverified)` and `not probed yet` — that predates the live resolves (NEPU 1080p, Cinejoy live). The statuses are no longer accurate; the line must be refreshed to mirror the Sources tab. Expected until that copy is updated. (wired: `shell.rs:render_discover_pane`)
 - [ ] Click the Sort control. → It cycles Recently added → Title A–Z → Last played (no invented "Popular"/"Trending"). (wired: `discover::Sort`)
 - [ ] Hover a card. → Three hover actions appear: ☆/★ bookmark, ⇩ download, and a gold "▶ PLAY" bar. (wired: `shell.rs:render_discover_card`)
 - [ ] Click **PLAY** on a card. → Playback attempted for that path (see Playback). Bookmark toggles favourite (gated). (wired: `play_path`, `toggle_favourite`)
@@ -93,6 +106,7 @@ Each line reads *action → expected visible result*.
 ## 6. TV
 
 - [ ] Open TV. → Wall scoped to real TV rows, chips Series / 4K / HDR / Unwatched, 5-col wall, its own Sort. (wired: `shell.rs:render_tab_page(tv)`, `browse::TV_CHIPS`)
+- [ ] Browse the NEPU TV **catalog**. → **Pending — not done (2026-12-24):** the TV tab currently only filters the **local library** (`library_items` heuristics), so with this DB it can look empty; there is **no NEPU catalog browse** wired yet. An app worker is wiring NEPU catalog browse now — check back; expected, not a defect. (wired future: NEPU `browse_with` → TV tab; `browse.rs` local filter today)
 - [ ] Inspect a TV card badge. → `S<n>` from the `SxxEyy` pattern when present, else the quality pill, else `TV`. (wired: `browse::tv_badge`)
 - [ ] Click **Unwatched**. → Filters out rows with `watch_history` progress. (wired: `browse::TvChip::Unwatched`)
 - [ ] Hover + PLAY a TV card. → Same honest hover actions as Discover; playback attempted. (wired: `render_discover_card`)
@@ -100,6 +114,7 @@ Each line reads *action → expected visible result*.
 ## 7. Anime
 
 - [ ] Open Anime. → Wall scoped to real anime rows, dense 6-col, chips All / Series / Movies / 4K / HDR. (wired: `shell.rs:render_tab_page(false)`, `browse::ANIME_CHIPS`, `ANIME_COLS = 6`)
+- [ ] Browse the NEPU Anime **catalog**. → **Pending — not done (2026-12-24):** like TV, the Anime tab today only filters the **local library** (empty for this DB) and has **no NEPU catalog browse** wired yet; an app worker is wiring NEPU catalog browse now — expected, not a defect. (wired future: NEPU `browse_with` → Anime tab; `browse.rs` local filter today)
 - [ ] Inspect an anime card badge. → Quality pill when real 4K/HDR markers exist, else `ANIME` (no fake SUB/DUB pills). (wired: `browse::anime_badge`)
 - [ ] Click Movies then Series. → Movies = non-episode rows, Series = episode-like rows within the anime scope. (wired: `browse::AnimeChip::matches`)
 
@@ -131,8 +146,8 @@ Each line reads *action → expected visible result*.
 
 - [ ] PLAY a card / Continue-watching row when `vendor/mpv/mpv.exe` is **absent**. → An honest note naming the exact path ("mpv not found at <path> — playback is unavailable until vendor/mpv/mpv.exe is present.") and the player pill stays hidden. (mpv.exe is now present locally, so this is a negative test only.) (wired: `shell.rs:play_path`, `player_bar::missing_mpv_note`)
 - [x] PLAY a local file (mpv vendored). → **Verified live 2026-12-23:** mpv spawns with `--wid=<child HWND>` and the local clip's **picture plays full-size in the embedded child window**; the app stays responsive throughout. (wired: `shell.rs:play_path`, `sync_video_host`, `MpvWindow::create`)
-- [ ] PLAY a **resolved stream**. → The video picture is visibly rendered inside the window during the stream. **Currently failing — audio only:** when the resolver hands mpv a slow HLS manifest on a throttling/307-redirecting host the child can stay hidden even though mpv is playing (the start-of-stream is not yet confirmed to paint). (wired: `shell.rs:sync_video_host`; `PLAYER_LOOP_IDLE_GRACE_TICKS` raised to 150 s so the child outlasts a slow connect)
-- [ ] PLAY a **resolved stream with source headers**. → mpv is handed the source's `Referer`/`User-Agent` via `http-header-fields` before the load (and headers are cleared for a later local file); the resolve note ends "source headers (Referer/User-Agent) forwarded to mpv". (wired: `shell.rs:play_path_with_headers`, `player::PlayerSession::load_with_headers`)
+- [x] PLAY a **resolved stream**. → **Verified live 2026-12-24:** the resolved stream's **video picture now renders** inside the embedded window (no longer audio-only) — `player::PlayerSession::poll` polls mpv best-effort and `video_active` shows the child once the stream loads; the child window is created `WS_VISIBLE`. The playing note **labels the stream by title**. A slow HLS manifest on a throttling/307-redirecting host can still delay the first paint, but the child now outlasts the connect (`PLAYER_LOOP_IDLE_GRACE_TICKS` = 150 s). (wired: `shell.rs:sync_video_host`, `player::PlayerSession::poll`, `MpvWindow::create`)
+- [x] PLAY a **resolved stream with source headers**. → **Verified live 2026-12-24:** mpv is handed the source's `Referer`/`User-Agent` via `http-header-fields` before the load (and headers are cleared for a later local file); the resolve note ends "source headers (Referer/User-Agent) forwarded to mpv". (wired: `shell.rs:play_path_with_headers`, `player::PlayerSession::load_with_headers`)
 - [ ] While playing, watch the pill. → It auto-hides after 3 s of no pointer movement over it and reappears on hover. It never paints while nothing is playing. (wired: `player_bar::IdleHide`, `theme::PLAYER_IDLE_HIDE_SECS = 3.0`)
 - [ ] Use pill controls. → ⏮/⏭ seek ±10 s, ⏸/▶ toggles pause, −/+ change volume (read back from mpv, shown "vol N" or "vol --"), ⛶ toggles fullscreen. (wired: `shell.rs:render_player_pill`)
 - [ ] Click PiP / 3D / Amb / Split. → Each prints an honest "not wired yet — lands with a later MP item" note; no fake toggle. (wired: `shell.rs:render_player_pill`)
@@ -164,7 +179,7 @@ Each line reads *action → expected visible result*.
 
 - [x] Confirm the resolve chain runs and does not block the UI. → **Verified live 2026-12-23:** clicking ▶ on a non-direct row (Home Continue / Library card) shows the note `Resolving "…" via Cinejoy → Movy → NEPU…` and the window stays responsive (no hang, `IsHungAppWindow` 0) while it works. (wired: `shell.rs:resolve_and_play`, `resolver_host.rs:ResolverPump`)
 - [x] On failure, read the note. → **Verified live 2026-12-23:** an honest per-source failure list, e.g. `Resolve "…" failed — cinejoy: HTTP 502 · movy: a numeric tmdb id is required · nepu: cloudflare-challenge: page not ready after 90s — Cloudflare challenge not cleared`; also logged as `[resolve] FAILED …`. Each source fails for a real, reported reason. (wired: `shell.rs:failed_note`)
-- [x] On success, read the note. → A NEPU resolve returned **Playable 1080p** after the INIT_JS + visible off-screen host fix; the note reads `Resolved "…" via … (1080p) … — source headers (Referer/User-Agent) forwarded to mpv`, logged as `[resolve] PLAYABLE …`. (wired: `shell.rs:playable_note`, `webview.rs:WebviewHost::build_offscreen`, `nepu::INIT_JS`)
+- [x] On success, read the note. → **Verified live 2026-12-24:** a NEPU resolve returns **Playable 1080p** (after the INIT_JS + visible off-screen host fix) and the stream's **picture paints**; the note labels the stream **by title** and reads `Resolved "…" via … (1080p) … — source headers (Referer/User-Agent) forwarded to mpv`, logged as `[resolve] PLAYABLE …`. **Cinejoy also resolves live** (expect intermittent upstream oracle 502s — see the failure note). (wired: `shell.rs:playable_note`, `webview.rs:WebviewHost::build_offscreen`, `nepu::INIT_JS`)
 - [ ] Look for the resolver UI. → Discover **PLAY** and the NEPU / Movy / Cinejoy / Stremio resolve buttons are wired to the resolver; there is no standalone source-search box. (wired: `shell.rs:resolve_and_play`)
 - [ ] Confirm the WebView2 host is now built. → Three **visible, off-screen** popup hosts (`build_offscreen`: `WS_POPUP` parked at (-32000,-32000), background throttling disabled) each carry the source's `INIT_JS` at document start. The host is visible to the compositor on purpose — a fully hidden WebView2 suspends rendering and Cloudflare's managed challenge never clears. (wired: `webview.rs:WebviewHost::build_offscreen`, `shell.rs:build` closure)
 - [ ] Confirm source headers reach mpv. → A resolved stream's `Referer`/`User-Agent` are forwarded to mpv via `http-header-fields` before the load (see §11). (wired: `shell.rs:play_path_with_headers`, `player::load_with_headers`)
@@ -184,10 +199,20 @@ Each line reads *action → expected visible result*.
   cover-art extraction honestly report "not found". Expected, not a defect.
 - **The wry / WebView2 resolver host is now wired into the shell** (`resolver_host.rs`
   `ResolverWebviews` + `webview.rs:WebviewHost::build_offscreen`; three visible,
-  off-screen popup hosts carrying the source `INIT_JS`). NEPU / Cinejoy / Movy / Stremio
-  resolve run live; **still open:** NEPU's Cloudflare challenge does not always clear, and
-  a resolved stream currently paints **audio only** (picture not confirmed). Live-verified
-  2026-12-23.
+  off-screen popup hosts carrying the source `INIT_JS`). NEPU and Cinejoy resolve run
+  live and a resolved stream now **paints its picture** (audio **and** video; updated
+  2026-12-24). **Still open:** NEPU's Cloudflare challenge does not always clear (can
+  fail `cloudflare-challenge: page not ready after 90s`) and Cinejoy's upstream oracle
+  returns intermittent HTTP 502s. Live-verified 2026-12-23 / updated 2026-12-24.
+- **TV and Anime tabs are local-library filters only.** Both currently filter
+  `library_items` heuristics and show nothing for a DB with no local TV/anime rows
+  ("needs work"); the **NEPU catalog browse** for those tabs is **pending** — an app
+  worker is wiring it now. Expected gap, not a defect (2026-12-24).
+- **Calendar release rows and the Discover SOURCES pane have known copy/art gaps.**
+  Calendar rows render **text only (no poster art)**; the Discover SOURCES pane still
+  shows stale `(live-unverified)` / `not probed yet` per-source strings that predate the
+  live NEPU/Cinejoy resolves. Both expected until the wiring/copy is refreshed
+  (2026-12-24).
 - **Downloads queue UI is wired** (`downloads_ui.rs` QueueView + `downloads_service.rs`
   facade + the Downloads tab). Still not wired: the Tauri auto-download watcher (`autodl`)
   and per-episode season queueing UI.

@@ -13,6 +13,22 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 
 ---
 
+> **Refresher note (2026-12-24 00:04):** a follow-up live pass on `HEAD 46caf53`
+> moved two areas from "live-unverified" to **live-observed** and flagged one
+> pending. 1) **Playback:** a **resolved stream now paints its picture** for NEPU
+> (1080p) and Cinejoy — no longer audio-only; `player::PlayerSession::poll` polls
+> mpv best-effort, `video_active` shows the child once loaded, and the child window
+> is created `WS_VISIBLE`; the playing note labels the stream by title. 2) **Home /
+> Posters:** posters **auto-fill at startup** (library `poster_cache` rows +
+> recommendation poster URLs → `%APPDATA%/media-hub/posters/w342`, 11 files) and
+> render on the Home spotlight (**clipped inside the rounded hero**), Picked-for-you,
+> Library and Discover — no manual refresh; the **PICKED FOR YOU** row wraps with no
+> nested horizontal scroll. 3) **TV / Anime catalog browse is pending** (an app
+> worker is wiring NEPU catalog browse now) — both tabs today only filter the local
+> `library_items`, so the TV/Anime rows stay *partial*. Cinejoy resolves live with
+> intermittent upstream oracle 502s. The 7 `H` rows below remain 7 (**count
+> unchanged**); NEPU/Cinejoy are now live-verified among them.
+>
 > **Refresher note (2026-12-23 23:20):** after a live pass and fix wave, three areas
 > changed. 1) **Home:** the "SOURCE HUBS" tile row was **removed** and a
 > **"Picked-for-you"** row added; posters now render automatically from the cache on
@@ -26,7 +42,7 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 > are now **"host wired, live-unverified"** rather than "host missing"; bucket counts are
 > unchanged. Live-verified that day: embedded mpv playback, the non-blocking resolve
 > chain + per-source failure list, and a NEPU `Playable 1080p` resolve; a resolved
-> stream still paints **audio only** (picture not yet confirmed).
+> stream still painted **audio only** that day (superseded 2026-12-24 — see top note).
 >
 > **Refresher note (2026-12-23 17:05):** the pages table rows for Sources and Downloads were updated after the M4b wave (sources_ui.rs / downloads_service.rs / downloads_ui.rs / resolver_host.rs). Command-matrix counts and the gaps list below are from the 16:26 audit and still treat those modules as not-yet where they were stubs; the 'not-yet' bucket is therefore a slight overcount.
 
@@ -37,17 +53,17 @@ palette exposes ~24 `NavId`s. GPUI rail is 9 items (`shell.rs:113 NAV`).
 
 | Tauri page (route) | GPUI page | Status | Evidence (file:fn) |
 |---|---|---|---|
-| Home (`home`) | Home | ported (updated 23:20) | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `system::system_snapshot`); **SOURCE HUBS row removed**, **Picked-for-you** row added; posters auto-render from the cache |
-| Calendar (`calendar`) | Calendar | ported | `shell.rs:render_calendar` + `releases.rs` (month math, watchlist rows) |
+| Home (`home`) | Home | ported (updated 2026-12-24) | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `system::system_snapshot`); **SOURCE HUBS row removed**, **Picked-for-you** row added (wraps, no nested horizontal scroll); spotlight **poster clipped inside the rounded hero**; posters auto-render from the cache at startup |
+| Calendar (`calendar`) | Calendar | ported | `shell.rs:render_calendar` + `releases.rs` (month math, watchlist rows); release rows are **text-only — no poster art yet** (known gap 2026-12-24) |
 | Library (`library`, incl. Playlists tab) | Library | partial — wall/chips/showcase ported; **Playlists tab not ported** | `shell.rs:render_library`, `library.rs`; no `core::playlists` |
-| Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; resolver PLAY wired (see Sources row) | `shell.rs:render_discover`, `discover.rs` |
-| TV (`tv`) | TV | partial — poster wall + chips from local `library_items` heuristics; no source browse | `shell.rs:render_tab_page(tv=true)`, `browse.rs` |
-| Anime (`anime`) | Anime | partial — same shape as TV | `shell.rs:render_tab_page(tv=false)`, `browse.rs` |
+| Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; resolver PLAY wired (see Sources row); SOURCES pane still shows **stale `(live-unverified)`/`not probed yet` copy** (known gap 2026-12-24) | `shell.rs:render_discover`, `discover.rs` |
+| TV (`tv`) | TV | partial — poster wall + chips from local `library_items` heuristics; **NEPU catalog browse pending** (an app worker is wiring it now), so it shows only local rows (empty for this DB) | `shell.rs:render_tab_page(tv=true)`, `browse.rs` |
+| Anime (`anime`) | Anime | partial — same shape as TV; **NEPU catalog browse pending** | `shell.rs:render_tab_page(tv=false)`, `browse.rs` |
 | Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported**: real source cards + per-source pages over hub.db/arbitration data; interactive WebView2 resolvers wired (**visible off-screen host + `INIT_JS`, non-blocking pump; live-verified 2026-12-23**); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_sources` / `render_source_page`; `resolver_host.rs`; `webview.rs:WebviewHost::build_offscreen` |
 | Downloads (`downloads`) | Downloads | **ported (updated 17:05)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; Discover direct-URL download enqueue | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
 | Settings (`settings`, incl. Plugins tab) | Settings | partial — read-only cards, gated writes, poster cache; **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs` |
 | Search (`search`) | — (top-strip field) | partial — library-only search via `db::list_library_page`; no dedicated page | `shell.rs:render_top_strip` |
-| Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; resolved-stream header forwarding (`http-header-fields`); embedded **picture** live-verified for local files, **audio-only** for resolved streams; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `play_path_with_headers`, `player.rs`, `mpv_window.rs` |
+| Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; resolved-stream header forwarding (`http-header-fields`); embedded **picture** live-verified for local files **and now for resolved streams** (NEPU 1080p, Cinejoy — 2026-12-24); playing note labels the stream by title; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `play_path_with_headers`, `player.rs`, `mpv_window.rs` |
 | Stats (`hub` → WatchStats / ReleaseWatcher) | — | not ported | no GPUI page; `releases.rs` covers calendar only |
 | Torrents (`torrents`) | — | not ported (torrent engine absent, see gaps) | `torrent.rs` Tauri-only |
 | Misc / Launcher (`launcher` → Clipboard/Notes/Tasks/RSS) | — | not ported | `launcher.rs`, `rss_watch.rs` Tauri-only |
@@ -72,6 +88,9 @@ Legend: `P` = ported (a `galahub-core`/app fn with equivalent behaviour exists),
 built into the shell — visible off-screen popup + `INIT_JS`, non-blocking pump — but the
 live resolution is not yet confirmed for every source), `D` = dropped intentionally,
 `N` = not-yet (no core fn yet).
+As of 2026-12-24 **NEPU and Cinejoy** among the `H` rows are now **live-verified**
+(resolve + picture paint); the rest remain host-wired but live-unverified. The `H`
+bucket is still counted as 7 (bucket counts unchanged).
 All `P` mappings are to functions verified present in `crates/core/src/<mod>.rs`
 or `crates/app/src/`.
 
@@ -100,6 +119,7 @@ or `crates/app/src/`.
 - cinejoy_resolve → `core::cinejoy::resolve_query` (P)
 - cinejoy_play → N (needs live player + library upsert; app wiring W2-D)
 - cinejoy_download → N (downloads queue app wiring; W2-C)
+- Note (2026-12-24): Cinejoy **resolves live** via the shell resolver and its stream **paints**; the upstream oracle returns **intermittent HTTP 502s**. Counts unchanged.
 
 ### clips.rs (11) — N 11
 - clip_current_source, clip_delete, clip_jobs, clip_list, clip_reveal, clip_start, clips_dir_path, open_clips_folder, open_screenshots_folder, screenshot, screenshots_dir_path → N (clip recorder not ported)
@@ -150,7 +170,7 @@ or `crates/app/src/`.
 - media_prefs_get → `core::mpv_ipc::media_prefs_from_settings` · media_prefs_set → `apply_media_prefs` · sub_delay_get → `MpvIpc::sub_delay` · sub_delay_set → `MpvIpc::set_sub_delay` (P)
 
 ### nepu.rs (11) — H 6, P 2, N 3
-- nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (host **wired**: off-screen visible WebView2 + `INIT_JS`, non-blocking; live-unverified — Cloudflare challenge does not always clear)
+- nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (host **wired** + **live-verified 2026-12-24**: off-screen visible WebView2 + `INIT_JS`, non-blocking; resolves **Playable 1080p** and the picture paints; the Cloudflare challenge still does not always clear)
 - nepu_domain_status → `core::nepu::DomainManager::build_status` · nepu_set_domain → `DomainManager::set_domain` (P)
 - nepu_autoplay_get, nepu_autoplay_set, nepu_download → N
 
@@ -168,6 +188,7 @@ or `crates/app/src/`.
 
 ### posters.rs (5) — P 5
 - poster_cache_lookup → `core::posters::PosterStore::poster_cache_lookup` · poster_fetch → `::poster_fetch` · backdrop_cache_lookup → `::backdrop_cache_lookup` · backdrop_fetch → `::backdrop_fetch` · export_nfo → `core::posters::export_nfo`
+- Auto-fill (2026-12-24): at startup the app fetches the library's `poster_cache` rows + recommendation poster URLs into `%APPDATA%/media-hub/posters/w342` (11 files present), and Home/Library/Discover then render from the cache with no manual prefetch.
 
 ### recommender.rs (5) — N 5
 - recommendation_clear_dismissals, recommendation_dismiss, recommendation_status, recommendations_list, recommendations_refresh → N (`core::db::top_recommendation` reads the table only)
@@ -249,9 +270,15 @@ or `crates/app/src/`.
   disabled) carry the source `INIT_JS`, and resolve is **non-blocking**
   (`resolver_host.rs:ResolverPump`, GPUI-timer drained). The 7 `H` commands above are
   now host-wired, live-unverified. **Remaining:** NEPU's Cloudflare challenge does not
-  always clear, and a resolved stream paints **audio only** (picture not confirmed);
-  mpv header forwarding (`http-header-fields`) landed, so guarded streams get
-  `Referer`/`User-Agent`.
+  always clear, and Cinejoy's upstream oracle returns intermittent HTTP 502s; mpv header
+  forwarding (`http-header-fields`) landed, so guarded streams get `Referer`/`User-Agent`.
+  **Updated 2026-12-24:** NEPU and Cinejoy resolve **live** and a resolved stream now
+  **paints its picture** (audio **and** video; `PlayerSession::poll` best-effort,
+  `video_active` shows a `WS_VISIBLE` child on load) — the earlier "audio only" gap is
+  closed.
+- **TV / Anime catalog browse — pending.** The TV and Anime tabs today filter the local
+  `library_items` only (empty for a DB with no local rows) and have **no NEPU catalog
+  browse** wired; an app worker is wiring it now. Expected gap (2026-12-24).
 - **Torrent engine.** `torrent.rs` and `stremio_torrent.rs` are Tauri-only; no core
   port. Stremio's torrent streams carry the honest note "needs a debrid service (not
   integrated)". 9 commands not ported.
