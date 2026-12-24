@@ -321,6 +321,29 @@ pub fn filter(items: &[WatchItem], chip: CalendarChip, query: &str) -> Vec<Watch
         .collect()
 }
 
+/// TMDB image CDN prefix for a release poster (w342, the size the on-disk
+/// store keeps). Matches `galahub_core::poster_store::POSTER_SIZE`.
+pub const TMDB_POSTER_PREFIX: &str = "https://image.tmdb.org/t/p/w342";
+
+/// Build the TMDB w342 poster URL for a `releases_watchlist.poster_path` (a
+/// TMDB relative path like `/abc.jpg`). Returns `None` for a blank value or one
+/// that is already an absolute URL (some rows may store a full URL) — never a
+/// fabricated path. The result maps straight onto the on-disk art store via
+/// [`galahub_core::poster_store::key_from_url`].
+pub fn release_poster_url(poster_path: &str) -> Option<String> {
+    let p = poster_path.trim();
+    if p.is_empty() {
+        return None;
+    }
+    if p.starts_with("http://") || p.starts_with("https://") {
+        return Some(p.to_string());
+    }
+    if p.starts_with('/') {
+        return Some(format!("{TMDB_POSTER_PREFIX}{p}"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +475,22 @@ mod tests {
         assert_eq!(ids(CalendarChip::Tracked, ""), vec![1, 3]);
         assert_eq!(ids(CalendarChip::All, "  STRANGER "), vec![2]);
         assert!(filter(&rows, CalendarChip::All, "nothing").is_empty());
+    }
+
+    #[test]
+    fn release_poster_url_uses_tmdb_w342_or_none() {
+        assert_eq!(
+            release_poster_url("/ntjF2gemedf3ZcWzARGt6cuZlnJ.jpg").as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/ntjF2gemedf3ZcWzARGt6cuZlnJ.jpg")
+        );
+        // An already-absolute URL is passed through.
+        assert_eq!(
+            release_poster_url("https://image.tmdb.org/t/p/w342/x.jpg").as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/x.jpg")
+        );
+        // Blank / relative-without-slash are honest None (no fabricated path).
+        assert_eq!(release_poster_url(""), None);
+        assert_eq!(release_poster_url("   "), None);
+        assert_eq!(release_poster_url("poster.jpg"), None);
     }
 }

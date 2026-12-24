@@ -2,6 +2,7 @@
 
 mod art;
 mod browse;
+mod catalog;
 mod discover;
 mod home;
 mod library;

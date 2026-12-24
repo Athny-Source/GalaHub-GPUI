@@ -1158,6 +1158,95 @@ impl ResolverService {
             &headers,
         )])
     }
+
+    // -- NEPU catalog browse / play-from-page (TV & Anime tabs) --------------
+
+    /// Browse a NEPU listing or detail page through the NEPU page host — the
+    /// same off-screen WebView2 host the movie resolver uses. Used by the
+    /// TV/Anime catalog tabs to load `/shows` or `/anime`. Blocking; drive it
+    /// from `cx.background_spawn` over a [`PageBridge`].
+    pub fn nepu_browse(&mut self, url: &str) -> Result<nepu::NepuPage, String> {
+        let to = self.timeouts.clone();
+        let host = self
+            .nepu_host
+            .as_mut()
+            .ok_or_else(|| "nepu: no page host configured".to_string())?;
+        let mut nh = NepuHost::new(host.as_mut());
+        nepu::browse_with(&mut nh, url, &to)
+    }
+
+    /// Resolve a playable NEPU stream starting from a known page URL (a catalog
+    /// card's href): browse the page; if it exposes a stream, resolve the first;
+    /// if it is a SERIES page, descend to the first episode's own page and
+    /// resolve there. Returns the fresh manifest + the mpv header string, or an
+    /// honest error. Blocking; drive it from `cx.background_spawn`.
+    pub fn nepu_play_from_page(&mut self, page_url: &str) -> Result<NepuPlayable, String> {
+        let to = self.timeouts.clone();
+        let host = self
+            .nepu_host
+            .as_mut()
+            .ok_or_else(|| "nepu: no page host configured".to_string())?;
+        let mut nh = NepuHost::new(host.as_mut());
+
+        let page = nepu::browse_with(&mut nh, page_url, &to)?;
+        let page_title = page.title.clone();
+
+        // A detail page exposing a stream id: resolve it directly.
+        if let Some(stream) = page.streams.first() {
+            let sid = stream.stream_id.clone();
+            let label = stream.label.clone();
+            let resolved = nepu::resolve_with(&mut nh, &sid, page_url, &to)?;
+            return Ok(NepuPlayable {
+                url: resolved.m3u8_url,
+                headers: nepu::mpv_header_fields(&resolved.referer),
+                label,
+                page_title,
+            });
+        }
+
+        // A series page: descend to the first episode that has its own page.
+        let ep = page
+            .seasons
+            .iter()
+            .flat_map(|s| s.episodes.iter())
+            .find(|e| !e.href.trim().is_empty())
+            .cloned()
+            .ok_or_else(|| format!("nepu: {page_url} exposed no stream and no episodes"))?;
+        let ep_url = ep.href.clone();
+        let ep_page = nepu::browse_with(&mut nh, &ep_url, &to)?;
+        let stream = ep_page
+            .streams
+            .first()
+            .or_else(|| page.streams.first())
+            .ok_or_else(|| format!("nepu: episode page {ep_url} exposed no stream"))?;
+        let sid = stream.stream_id.clone();
+        let label = if stream.label.is_empty() {
+            ep.title.clone()
+        } else {
+            stream.label.clone()
+        };
+        let resolved = nepu::resolve_with(&mut nh, &sid, &ep_url, &to)?;
+        Ok(NepuPlayable {
+            url: resolved.m3u8_url,
+            headers: nepu::mpv_header_fields(&resolved.referer),
+            label,
+            page_title,
+        })
+    }
+}
+
+/// A playable NEPU stream resolved straight from a catalog/detail page URL
+/// (see [`ResolverService::nepu_play_from_page`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NepuPlayable {
+    /// The fresh, signed manifest URL to hand mpv.
+    pub url: String,
+    /// The mpv `http-header-fields` string ([`nepu::mpv_header_fields`]).
+    pub headers: String,
+    /// The stream's own label (e.g. `Full HD`).
+    pub label: String,
+    /// The browsed page's own title (for the now-playing label).
+    pub page_title: String,
 }
 
 /// Build a candidate from a Cinejoy resolve. Cinejoy does not report an explicit
@@ -1867,5 +1956,96 @@ mod tests {
         g.finish();
         assert!(!g.is_running());
         assert!(g.begin(), "after finishing, a new resolve may start");
+    }
+
+    // ---- NEPU catalog browse / play-from-page -----------------------------
+
+    fn nepu_svc(host: FakeHost) -> ResolverService {
+        let mut svc = ResolverService::default();
+        svc.timeouts = Timeouts {
+            ready: Duration::from_secs(2),
+            op: Duration::from_secs(2),
+            poll: Duration::from_millis(0),
+            eval: Duration::from_secs(1),
+        };
+        svc.nepu_host = Some(Box::new(host));
+        svc
+    }
+
+    #[test]
+    fn nepu_browse_returns_the_listing_cards() {
+        let browse = r#"{"ok":true,"kind":"listing","title":"Shows","items":[
+            {"href":"https://nepu.us/show/a","title":"A","year":"2022","quality":"Full HD","rating":"8.4"},
+            {"href":"https://nepu.us/show/b","title":"B","year":"2021","quality":"","rating":""}
+        ]}"#;
+        let host = FakeHost::new()
+            .reply(Ok(r#"{"ready":true}"#.to_string()))
+            .reply(Ok(browse.to_string()));
+        let mut svc = nepu_svc(host);
+        let page = svc.nepu_browse("https://nepu.us/shows").unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.kind, "listing");
+        assert_eq!(page.items[0].title, "A");
+        assert_eq!(page.items[1].href, "https://nepu.us/show/b");
+    }
+
+    #[test]
+    fn nepu_play_from_page_resolves_the_first_stream() {
+        let browse = r#"{"ok":true,"kind":"detail","title":"Severance","streams":[{"stream_id":"555","label":"Full HD"}],"items":[]}"#;
+        let out = serde_json::json!({
+            "m3u8_url": "https://cdn.maho/x.m3u8",
+            "manifest": "#EXTM3U",
+            "referer": "https://nepu.us/movie/severance",
+            "stream_id": "555"
+        })
+        .to_string();
+        let done = serde_json::json!({"state": "done", "out": out}).to_string();
+        let host = FakeHost::new()
+            .reply(Ok(r#"{"ready":true}"#.to_string()))
+            .reply(Ok(browse.to_string()))
+            .reply(Ok(r#"{"ready":true}"#.to_string()))
+            .reply(Ok("true".to_string()))
+            .reply(Ok(done))
+            .reply(Ok("true".to_string()));
+        let mut svc = nepu_svc(host);
+        let p = svc.nepu_play_from_page("https://nepu.us/movie/severance").unwrap();
+        assert_eq!(p.url, "https://cdn.maho/x.m3u8");
+        assert_eq!(p.label, "Full HD");
+        assert_eq!(p.page_title, "Severance");
+        assert!(p.headers.contains("nepu.us"), "referer forwarded: {}", p.headers);
+    }
+
+    #[test]
+    fn nepu_play_from_page_descends_into_a_series_episode() {
+        let series = r#"{"ok":true,"kind":"series","title":"Show","streams":[],"seasons":[{"number":1,"label":"Season 1","episodes":[{"season":1,"episode":1,"title":"Pilot","href":"https://nepu.us/show/s/season/1/episode/1","stream_id":""}]}]}"#;
+        let ep = r#"{"ok":true,"kind":"detail","title":"Pilot","streams":[{"stream_id":"777","label":"HD"}],"items":[]}"#;
+        let out = serde_json::json!({
+            "m3u8_url": "https://cdn.maho/ep.m3u8",
+            "manifest": "#EXTM3U",
+            "referer": "https://nepu.us/show/s/season/1/episode/1",
+            "stream_id": "777"
+        })
+        .to_string();
+        let done = serde_json::json!({"state": "done", "out": out}).to_string();
+        let host = FakeHost::new()
+            .reply(Ok(r#"{"ready":true}"#.to_string()))
+            .reply(Ok(series.to_string()))
+            .reply(Ok(r#"{"ready":true}"#.to_string()))
+            .reply(Ok(ep.to_string()))
+            .reply(Ok(r#"{"ready":true}"#.to_string()))
+            .reply(Ok("true".to_string()))
+            .reply(Ok(done))
+            .reply(Ok("true".to_string()));
+        let mut svc = nepu_svc(host);
+        let p = svc.nepu_play_from_page("https://nepu.us/show/s").unwrap();
+        assert_eq!(p.url, "https://cdn.maho/ep.m3u8");
+        assert_eq!(p.label, "HD");
+    }
+
+    #[test]
+    fn nepu_play_from_page_reports_no_host_honestly() {
+        let mut svc = ResolverService::default();
+        let e = svc.nepu_play_from_page("https://nepu.us/show/s").unwrap_err();
+        assert!(e.contains("no page host"), "{e}");
     }
 }

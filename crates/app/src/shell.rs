@@ -47,6 +47,7 @@ use gpui_kit::{
 
 use crate::art;
 use crate::browse::{self, AnimeChip, TvChip};
+use crate::catalog::{self, CatalogState, CatalogTab, CatalogView};
 use crate::discover::{self, DiscoverChip, Sort};
 use crate::downloads_service::{DownloadsService, ResolvedJob, ServiceConfig};
 use crate::downloads_ui::{
@@ -375,6 +376,17 @@ pub struct AppView {
     tv_sort: Sort,
     anime_chip: AnimeChip,
     anime_sort: Sort,
+    /// TV / Anime tab view mode + the live NEPU catalog browse state. Each tab
+    /// can either show its scoped local library rows (the previous behaviour)
+    /// or browse the live NEPU catalog (`/shows`, `/anime`) through the same
+    /// off-screen WebView2 resolver host the movies use.
+    tv_view: CatalogView,
+    anime_view: CatalogView,
+    tv_catalog: CatalogState,
+    anime_catalog: CatalogState,
+    /// Whether a background catalog poster-fill task is running (guards a
+    /// duplicate fill per tab while one is in flight).
+    catalog_posters_running: bool,
     /// Calendar chip, `releases_watchlist` rows, and the month shown relative
     /// to the current UTC month (0 = this month).
     cal_chip: CalendarChip,
@@ -552,6 +564,11 @@ impl AppView {
             tv_sort: Sort::RecentlyAdded,
             anime_chip: AnimeChip::All,
             anime_sort: Sort::RecentlyAdded,
+            tv_view: CatalogView::Library,
+            anime_view: CatalogView::Library,
+            tv_catalog: CatalogState::Idle,
+            anime_catalog: CatalogState::Idle,
+            catalog_posters_running: false,
             cal_chip: CalendarChip::All,
             watchlist: Ok(Vec::new()),
             cal_month_offset: 0,
@@ -622,6 +639,7 @@ impl AppView {
         };
         view.load();
         view.ensure_posters(cx);
+        view.ensure_release_posters(cx);
         view
     }
 
@@ -1522,6 +1540,522 @@ impl AppView {
             }
         }
         cx.notify();
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // NEPU catalog browsing for the TV / Anime tabs
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// The catalog browse state for a tab.
+    fn catalog_state(&self, tab: CatalogTab) -> &CatalogState {
+        match tab {
+            CatalogTab::Tv => &self.tv_catalog,
+            CatalogTab::Anime => &self.anime_catalog,
+        }
+    }
+
+    /// The view mode (library rows vs NEPU catalog) for a tab.
+    fn catalog_view(&self, tab: CatalogTab) -> CatalogView {
+        match tab {
+            CatalogTab::Tv => self.tv_view,
+            CatalogTab::Anime => self.anime_view,
+        }
+    }
+
+    fn set_catalog_state(&mut self, tab: CatalogTab, state: CatalogState) {
+        match tab {
+            CatalogTab::Tv => self.tv_catalog = state,
+            CatalogTab::Anime => self.anime_catalog = state,
+        }
+    }
+
+    fn set_catalog_view(&mut self, tab: CatalogTab, view: CatalogView) {
+        match tab {
+            CatalogTab::Tv => self.tv_view = view,
+            CatalogTab::Anime => self.anime_view = view,
+        }
+    }
+
+    /// Load the live NEPU catalog for a TV/Anime tab through the off-screen
+    /// WebView2 host. Non-blocking: the browse runs on `cx.background_spawn`
+    /// over a [`resolver_host::PageBridge`], pumped by the same ~30 ms timer the
+    /// movie resolver uses. The shared [`ResolveGate`] keeps the pump alive
+    /// until the browse finishes (and stops a duplicate click).
+    fn load_catalog(&mut self, tab: CatalogTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.resolver_gate.begin() {
+            self.set_resolver_note(
+                "NEPU catalog: a resolve/browse is already running — wait for it to finish.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.set_catalog_state(tab, CatalogState::Error(format!("resolver host unavailable — {e}")));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.set_catalog_state(
+                    tab,
+                    CatalogState::Error("the webview hosts were not available".to_string()),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let url = tab.base_url().to_string();
+        self.set_catalog_state(tab, CatalogState::Loading);
+        self.set_resolver_note(format!("Loading NEPU catalog ({url})…"));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_browse(&url)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_finished(tab, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a background catalog browse (main thread): store the real
+    /// cards, then start the poster fill. A browse error is surfaced verbatim.
+    fn catalog_finished(&mut self, tab: CatalogTab, res: Result<nepu::NepuPage, String>, cx: &mut Context<Self>) {
+        self.resolver_gate.finish();
+        match res {
+            Ok(page) => {
+                let cards = catalog::cards(&page);
+                eprintln!(
+                    "[catalog] {} {} -> {} row(s) from {}",
+                    tab.label(),
+                    tab.base_url(),
+                    cards.len(),
+                    page.url
+                );
+                self.set_catalog_state(tab, CatalogState::Loaded(cards));
+                let status = catalog::status_line(self.catalog_state(tab), tab);
+                self.set_resolver_note(status);
+                self.ensure_catalog_posters(tab, cx);
+            }
+            Err(e) => {
+                eprintln!("[catalog] {} FAILED: {e}", tab.label());
+                self.set_catalog_state(tab, CatalogState::Error(e.clone()));
+                let status = catalog::status_line(&CatalogState::Error(e), tab);
+                self.set_resolver_note(status);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolve + download poster art for a loaded catalog off the UI thread.
+    /// Each card uses its explicit TMDB poster URL when the site published one,
+    /// else the title is looked up on TMDB (`tmdb_api_key` in hub.db, read-only).
+    /// The images are then prefetched into the on-disk store. Nothing is
+    /// fabricated: a card with no resolved URL keeps the honest gradient tile.
+    fn ensure_catalog_posters(&mut self, tab: CatalogTab, cx: &mut Context<Self>) {
+        if self.catalog_posters_running {
+            return;
+        }
+        let cards = match self.catalog_state(tab) {
+            CatalogState::Loaded(c) if !c.is_empty() => c.clone(),
+            _ => return,
+        };
+        let dir = match paths::default_db_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            Some(d) => d,
+            None => return,
+        };
+        let tmdb_key = db::open_read_only(&dir.join(paths::DB_FILE))
+            .ok()
+            .and_then(|c| db::settings_get(&c, "tmdb_api_key").ok().flatten())
+            .unwrap_or_default();
+        self.catalog_posters_running = true;
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut urls: Vec<String> = vec![String::new(); cards.len()];
+                let mut need: Vec<usize> = Vec::new();
+                for (i, c) in cards.iter().enumerate() {
+                    let u = c.poster_url.trim();
+                    if !u.is_empty() && poster_store::key_from_url(u).is_some() {
+                        urls[i] = u.to_string();
+                    } else {
+                        need.push(i);
+                    }
+                }
+                for &i in &need {
+                    if let Ok(Some(u)) = posters::tmdb_poster_url_for_title(&cards[i].title, &tmdb_key) {
+                        urls[i] = u;
+                    }
+                }
+                let mut items: Vec<poster_store::PrefetchItem> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for u in &urls {
+                    if let Some(key) = poster_store::key_from_url(u) {
+                        if seen.insert(key.clone()) {
+                            items.push(poster_store::PrefetchItem {
+                                key,
+                                kind: poster_store::ArtKind::Poster,
+                                url: u.clone(),
+                            });
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    if let Ok(idx) = poster_store::ArtIndex::open(
+                        &poster_store::index_db_path(&dir),
+                        &poster_store::posters_root(&dir),
+                    ) {
+                        let _ = poster_store::prefetch(
+                            &idx,
+                            &items,
+                            poster_store::DEFAULT_WORKERS,
+                            poster_store::now(),
+                        );
+                    }
+                }
+                urls
+            });
+            let urls = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_posters_filled(tab, urls, cx));
+        })
+        .detach();
+    }
+
+    /// Main-thread completion of the catalog poster fill: fold the resolved URLs
+    /// back into the stored cards and repaint.
+    fn catalog_posters_filled(&mut self, tab: CatalogTab, urls: Vec<String>, cx: &mut Context<Self>) {
+        self.catalog_posters_running = false;
+        if let CatalogState::Loaded(cards) = self.catalog_state(tab).clone() {
+            let mut updated = cards;
+            for (i, u) in urls.into_iter().enumerate() {
+                if i < updated.len() && !u.is_empty() {
+                    updated[i].poster_url = u;
+                }
+            }
+            self.set_catalog_state(tab, CatalogState::Loaded(updated));
+            cx.notify();
+        }
+    }
+
+    /// Play a catalog card: resolve its NEPU page (the first stream, or the
+    /// first episode's page for a series) through the off-screen host, then load
+    /// the fresh manifest in mpv with the source headers. Non-blocking; shares
+    /// the resolve gate/pump with the movie resolver.
+    fn catalog_play(&mut self, card: catalog::CatalogCard, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.resolver_gate.begin() {
+            self.set_resolver_note(format!(
+                "Play “{}”: a resolve/browse is already running.",
+                card.title
+            ));
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.set_resolver_note(format!("Play “{}”: resolver host unavailable — {e}", card.title));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.set_resolver_note(format!(
+                    "Play “{}”: the webview hosts were not available.",
+                    card.title
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let href = card.href.clone();
+        let title = card.title.clone();
+        self.set_resolver_note(format!("Resolving “{title}” from the NEPU catalog ({href})…"));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_play_from_page(&href)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_play_finished(title, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a catalog-card play (main thread).
+    fn catalog_play_finished(
+        &mut self,
+        title: String,
+        res: Result<resolver_host::NepuPlayable, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolver_gate.finish();
+        match res {
+            Ok(p) => {
+                let label = if p.page_title.trim().is_empty() {
+                    title.clone()
+                } else {
+                    p.page_title.clone()
+                };
+                eprintln!("[catalog] PLAYABLE {title}: {} ({})", p.url, p.label);
+                self.set_resolver_note(format!(
+                    "Resolved “{title}” from the NEPU catalog ({} · page: {}) — source headers forwarded to mpv.",
+                    p.label, p.page_title
+                ));
+                self.play_path_with_headers(p.url, Some(p.headers), Some(label), cx);
+            }
+            Err(e) => {
+                eprintln!("[catalog] FAILED {title}: {e}");
+                self.set_resolver_note(format!("Resolve “{title}” from the NEPU catalog failed — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The Library / NEPU-catalog segmented toggle for a TV/Anime tab.
+    fn render_catalog_toggle(&self, tab: CatalogTab, view: CatalogView, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut row = div().flex().flex_row().items_center().gap(px(6.));
+        for (i, v) in [CatalogView::Library, CatalogView::Catalog].into_iter().enumerate() {
+            let active = view == v;
+            let label = match v {
+                CatalogView::Library => "Library",
+                CatalogView::Catalog => "NEPU catalog",
+            };
+            row = row.child(
+                div()
+                    .id(("tabview", i))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_catalog_view(tab, v);
+                        if v == CatalogView::Catalog && matches!(this.catalog_state(tab), CatalogState::Idle) {
+                            this.load_catalog(tab, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(label),
+            );
+        }
+        let note = catalog::view_note(view, tab);
+        let reload = div()
+            .id("cat-reload")
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(theme::TEXT_TAG))
+            .text_color(t.text_dim)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+            .on_click(cx.listener(move |this, _, window, cx| this.load_catalog(tab, window, cx)))
+            .child("↻ Reload catalog");
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(note))
+                    .when(view == CatalogView::Catalog, |d| d.child(reload)),
+            )
+            .into_any_element()
+    }
+
+    /// A simple honest panel for a catalog empty/loading/error state.
+    fn catalog_panel(&self, msg: &str) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(12.))
+            .text_color(t.text_dim)
+            .child(msg.to_string())
+            .into_any_element()
+    }
+
+    /// The NEPU catalog wall (or an honest empty/loading/error panel).
+    fn render_catalog_body(&mut self, tab: CatalogTab, state: &CatalogState, cx: &mut Context<Self>) -> AnyElement {
+        let mut wall = div()
+            .id("catalog-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        match state {
+            CatalogState::Idle | CatalogState::Loading => {
+                let msg = format!("Loading NEPU catalog ({})…", tab.base_url());
+                wall = wall.child(self.catalog_panel(&msg));
+            }
+            CatalogState::Error(e) => {
+                let msg = format!(
+                    "NEPU catalog failed — {e}. Check the NEPU source page (Cloudflare challenge / timeout), then press ↻ Reload catalog."
+                );
+                wall = wall.child(self.catalog_panel(&msg));
+            }
+            CatalogState::Loaded(cards) if cards.is_empty() => {
+                let msg = format!(
+                    "NEPU returned no {} rows for {} — nothing to show (an honest empty result, not an error).",
+                    tab.label().to_lowercase(),
+                    tab.base_url()
+                );
+                wall = wall.child(self.catalog_panel(&msg));
+            }
+            CatalogState::Loaded(cards) => {
+                let cols = if tab == CatalogTab::Tv { browse::TV_COLS } else { browse::ANIME_COLS };
+                for (ri, chunk) in cards.chunks(cols).enumerate() {
+                    let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
+                    for (ci, c) in chunk.iter().enumerate() {
+                        r = r.child(self.render_catalog_card(c, ri * cols + ci, cx));
+                    }
+                    wall = wall.child(r);
+                }
+            }
+        }
+        wall.into_any_element()
+    }
+
+    /// One NEPU catalog poster tile: real poster art when the on-disk store
+    /// holds it, the card's quality/rating pill, title + year, and a persistent
+    /// gold ▶ PLAY bar that resolves + plays the card through the off-screen host.
+    fn render_catalog_card(&self, card: &catalog::CatalogCard, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let title = card.title.clone();
+        let year = card.year.clone();
+        let pill = catalog::card_pill(card);
+        let poster = card.poster_url.trim().to_string();
+        let mut tile = div()
+            .relative()
+            .w(relative(1.))
+            .aspect_ratio(2. / 3.)
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.bg2, 1.),
+            ));
+        if let Some(file) = art::poster_for_url(&self.art_root, &poster) {
+            tile = tile.child(
+                img(file)
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            );
+        }
+        if !pill.is_empty() {
+            tile = tile.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .child(pill),
+            );
+        }
+        let card_for_click = card.clone();
+        tile = tile.child(
+            div()
+                .id(("cat-play", idx))
+                .absolute()
+                .left(px(8.))
+                .right(px(8.))
+                .bottom(px(8.))
+                .h(px(32.))
+                .rounded(px(10.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(t.on_accent)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.accent_hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.catalog_play(card_for_click.clone(), window, cx);
+                }))
+                .child("▶ PLAY"),
+        );
+        let sub = if year.is_empty() {
+            "NEPU".to_string()
+        } else {
+            format!("{year} · NEPU")
+        };
+        div()
+            .id(("cat-card", idx))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(tile)
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .child(div().text_size(px(10.5)).text_color(t.text_faint).child(sub)),
+            )
+            .into_any_element()
     }
 
     /// The single-line resolver query input (`Enter` resolves).
@@ -3950,9 +4484,14 @@ impl AppView {
             );
         }
 
-        // Library Spotlight hero
-        let hero: AnyElement = match &self.rec {
-            Ok(Some(r)) => {
+        // Library Spotlight hero — prefer a meaningful pick over a junk-titled
+        // library clip (home::pick_hero), falling back to the newest stored pick.
+        let hero_pick: Option<Recommendation> = match &self.recs {
+            Ok(recs) if !recs.is_empty() => home::pick_hero(recs),
+            _ => self.rec.as_ref().ok().cloned().flatten(),
+        };
+        let hero: AnyElement = match hero_pick.as_ref() {
+            Some(r) => {
                 let mut meta = div()
                     .flex()
                     .flex_row()
@@ -4061,11 +4600,13 @@ impl AppView {
                 hero_card
                     .into_any_element()
             }
-            Ok(None) => self.home_empty_card(
-                "LIBRARY SPOTLIGHT",
-                "No picks stored yet. The recommender writes to the `recommendations` table in hub.db when it runs in the Tauri app; until then there is nothing to spotlight.",
-            ),
-            Err(msg) => self.home_error_card("Could not read recommendations", msg),
+            None => match &self.rec {
+                Err(msg) => self.home_error_card("Could not read recommendations", msg),
+                _ => self.home_empty_card(
+                    "LIBRARY SPOTLIGHT",
+                    "No picks stored yet. The recommender writes to the `recommendations` table in hub.db when it runs in the Tauri app; until then there is nothing to spotlight.",
+                ),
+            },
         };
         col = col.child(hero);
 
@@ -4976,6 +5517,26 @@ impl AppView {
         let searching = !self.search.trim().is_empty();
         let search_text = self.search.trim().to_string();
 
+        let tab = if tv { CatalogTab::Tv } else { CatalogTab::Anime };
+        let view = self.catalog_view(tab);
+        let toggle = self.render_catalog_toggle(tab, view, cx);
+        if view == CatalogView::Catalog {
+            let state = self.catalog_state(tab).clone();
+            let sub = catalog::status_line(&state, tab);
+            let body = self.render_catalog_body(tab, &state, cx);
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .gap(px(10.))
+                .child(self.page_heading(tab_label, Some(sub)))
+                .child(toggle)
+                .child(body)
+                .into_any_element();
+        }
+
         let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
         let n_chips = if tv { browse::TV_CHIPS.len() } else { browse::ANIME_CHIPS.len() };
         for i in 0..n_chips {
@@ -5045,7 +5606,7 @@ impl AppView {
                     .child(sort_label),
             );
 
-        let mut col = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(10.)).child(chips);
+        let mut col = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(10.)).child(toggle).child(chips);
         if let Some(note) = &self.discover_note {
             col = col.child(
                 div()
@@ -5464,6 +6025,14 @@ impl AppView {
                         .unwrap_or_else(|| "TBA".to_string())
                 };
                 let tracked_row = w.watched;
+                // Real poster art for the release when the on-disk store holds
+                // it (the row's TMDB `poster_path` is prefetched at startup);
+                // otherwise the honest gradient tile stands in — no fake image.
+                let poster_file = w
+                    .poster_path
+                    .as_deref()
+                    .and_then(releases::release_poster_url)
+                    .and_then(|u| art::poster_for_url(&self.art_root, &u));
                 let w_row = w.clone();
                 let track = div()
                     .id(("cal-track", id as usize))
@@ -5510,16 +6079,36 @@ impl AppView {
                                 .child(block),
                         )
                         .child(
-                            div()
-                                .flex_none()
-                                .w(px(34.))
-                                .h(px(50.))
-                                .rounded(px(6.))
-                                .bg(linear_gradient(
-                                    160.,
-                                    linear_color_stop(t.bg3, 0.),
-                                    linear_color_stop(t.bg2, 1.),
-                                )),
+                            match poster_file {
+                                Some(file) => div()
+                                    .flex_none()
+                                    .w(px(34.))
+                                    .h(px(50.))
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .bg(linear_gradient(
+                                        160.,
+                                        linear_color_stop(t.bg3, 0.),
+                                        linear_color_stop(t.bg2, 1.),
+                                    ))
+                                    .child(
+                                        img(file)
+                                            .w(relative(1.))
+                                            .h(relative(1.))
+                                            .object_fit(ObjectFit::Cover)
+                                            .image_cache(&self.art_cache),
+                                    ),
+                                None => div()
+                                    .flex_none()
+                                    .w(px(34.))
+                                    .h(px(50.))
+                                    .rounded(px(6.))
+                                    .bg(linear_gradient(
+                                        160.,
+                                        linear_color_stop(t.bg3, 0.),
+                                        linear_color_stop(t.bg2, 1.),
+                                    )),
+                            },
                         )
                         .child(
                             div()
@@ -5761,6 +6350,49 @@ impl AppView {
                 view.load();
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Seed + prefetch poster art for the Calendar's `releases_watchlist` rows.
+    /// Each row carries a TMDB `poster_path`; this maps it to the on-disk art
+    /// store (by image stem — **no hub.db write**, so a read-only shell still
+    /// renders real posters). Honest: a row with no poster keeps the gradient
+    /// tile. Runs off the UI thread and repaints when done.
+    fn ensure_release_posters(&mut self, cx: &mut Context<Self>) {
+        let dir = match paths::default_db_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            Some(d) => d,
+            None => return,
+        };
+        let mut items: Vec<poster_store::PrefetchItem> = Vec::new();
+        let mut seen: std::collections::HashSet<(poster_store::ArtKind, String)> =
+            std::collections::HashSet::new();
+        if let Ok(rows) = &self.watchlist {
+            for w in rows {
+                if let Some(url) = w.poster_path.as_deref().and_then(releases::release_poster_url) {
+                    if let Some(key) = poster_store::key_from_url(&url) {
+                        let kind = poster_store::ArtKind::Poster;
+                        if seen.insert((kind, key.clone())) {
+                            items.push(poster_store::PrefetchItem { key, kind, url });
+                        }
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let idx = poster_store::ArtIndex::open(
+                    &poster_store::index_db_path(&dir),
+                    &poster_store::posters_root(&dir),
+                )?;
+                poster_store::prefetch(&idx, &items, poster_store::DEFAULT_WORKERS, poster_store::now())
+                    .map(|_| ())
+            });
+            let _ = work.await;
+            let _ = this.update(cx, |_view, cx| cx.notify());
         })
         .detach();
     }

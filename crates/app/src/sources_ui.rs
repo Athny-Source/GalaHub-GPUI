@@ -154,27 +154,28 @@ pub fn pluto_status(loaded: bool, count: usize) -> String {
     }
 }
 
-/// NEPU card status: the base domain plus an honest "not probed yet" (no cloud
-/// liveness sweep is run at render).
+/// NEPU card status: the base domain plus the verified reality — NEPU resolves
+/// through the off-screen WebView2 host and was verified live (a 1080p
+/// `Playable` result). No fabricated liveness sweep is run at render.
 pub fn nepu_status(domain: &str) -> String {
-    format!("fallback resolver · base {domain} · {NOT_PROBED}")
+    format!("resolves via the off-screen WebView2 host · verified live (1080p) · base {domain}")
 }
 
-/// Movy card status from the lane-count const. The wry resolver host now
-/// exists (the shell builds three hidden WebView2 hosts), so the stale
-/// "needs the wry resolver host (W2-D)" clause is gone — what is true is that
-/// Movy resolves through that hidden host and the resolve itself is
-/// live-unverified.
+/// Movy card status from the lane-count const. Movy is *wired* — the shell
+/// builds its off-screen WebView2 hosts and the resolve looks a numeric TMDB id
+/// up by title — but no live Movy resolve has succeeded yet, so the copy stays
+/// honest about that rather than claiming a working source.
 pub fn movy_status(lane_count: usize) -> String {
-    format!("{lane_count} lanes · resolves via the hidden WebView2 host (live-unverified)")
+    format!("{lane_count} lanes · wired (TMDB id lookup + off-screen host) — no live resolve yet")
 }
 
 /// Cinejoy card status: how many lanes actually have a measurement. The lane
-/// list itself is fetched from `api.wing.st` on demand (network), so with no
-/// `source_speed` row this is an honest "not loaded".
+/// list itself is fetched from `api.wing.st` on demand (network) and the HTTP
+/// resolve was verified live, so with no `source_speed` row this reads as an
+/// honest "verified but no lane list loaded yet".
 pub fn cinejoy_status(measured_lanes: usize) -> String {
     if measured_lanes == 0 {
-        "lane list not loaded — fetched from api.wing.st on demand".to_string()
+        "HTTP API resolve · verified live · lane list not loaded yet".to_string()
     } else {
         format!(
             "{measured_lanes} measured lane{}",
@@ -410,9 +411,14 @@ mod tests {
     fn nepu_movy_cinejoy_archive_status_are_honest() {
         let n = nepu_status("https://nepu.us");
         assert!(n.contains("https://nepu.us"), "{n}");
-        assert!(n.contains(NOT_PROBED), "{n}");
-        assert_eq!(movy_status(19), "19 lanes · resolves via the hidden WebView2 host (live-unverified)");
-        assert!(cinejoy_status(0).contains("not loaded"));
+        assert!(n.contains("verified live"), "{n}");
+        assert!(n.contains("off-screen WebView2 host"), "{n}");
+        assert_eq!(
+            movy_status(19),
+            "19 lanes · wired (TMDB id lookup + off-screen host) — no live resolve yet"
+        );
+        assert!(cinejoy_status(0).contains("verified live"));
+        assert!(cinejoy_status(0).contains("lane list not loaded"));
         assert_eq!(cinejoy_status(1), "1 measured lane");
         assert_eq!(cinejoy_status(5), "5 measured lanes");
         assert_eq!(archive_status(), "keyless search — results on submit");

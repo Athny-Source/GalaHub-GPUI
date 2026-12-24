@@ -3,7 +3,7 @@
 //! `watch_history` rows, Win32 counters) — nothing is invented; a missing value
 //! is an explicit empty/unavailable state.
 
-use galahub_core::db::HistoryEntry;
+use galahub_core::db::{HistoryEntry, Recommendation};
 use galahub_core::system::SystemSnapshot;
 
 /// Short uppercase label for a recommendation's `source` column (reference
@@ -98,6 +98,34 @@ pub fn cpu_ram_line(snap: Option<&SystemSnapshot>) -> String {
     }
 }
 
+/// Whether a stored recommendation title is a usable Spotlight hero title: a
+/// displayed title that is not empty and not one of the derived junk labels
+/// (`Untitled`, `Untitled file`, `Video stream`). A library-sourced pick whose
+/// title is a bare hash/stream name is therefore skipped for the hero.
+pub fn is_meaningful_hero_title(raw: &str) -> bool {
+    let t = crate::titles::display_title(raw);
+    let t = t.trim();
+    !t.is_empty()
+        && t != crate::titles::UNTITLED
+        && t != crate::titles::UNTITLED_FILE
+        && t != crate::titles::VIDEO_STREAM
+}
+
+/// Pick the Spotlight hero from the stored picks (already newest-run first):
+/// the first pick whose title is meaningful, so a junk-titled library clip
+/// never headlines the page while a titled pick exists. Falls back to the
+/// newest pick when *every* pick is junk (the page still shows something the
+/// recommender actually stored — nothing is fabricated), else `None`.
+pub fn pick_hero(recs: &[Recommendation]) -> Option<Recommendation> {
+    let first = recs.first()?;
+    Some(
+        recs.iter()
+            .find(|r| is_meaningful_hero_title(&r.title))
+            .cloned()
+            .unwrap_or_else(|| first.clone()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +199,46 @@ mod tests {
         assert_eq!(cpu_ram_line(None), "CPU/RAM unavailable");
         let s = SystemSnapshot { cpu_percent: 12.34, ram_used_gb: 21.44, ram_total_gb: 63.8 };
         assert_eq!(cpu_ram_line(Some(&s)), "CPU 12.3%  ·  RAM 21.4 / 63.8 GB");
+    }
+
+    fn rec(id: i64, title: &str) -> Recommendation {
+        Recommendation {
+            id,
+            title: title.into(),
+            reason: String::new(),
+            source: "library".into(),
+            poster: None,
+            created_at: 100,
+            play_url: None,
+            play_stream_id: None,
+        }
+    }
+
+    #[test]
+    fn meaningful_hero_title_skips_derived_junk_labels() {
+        assert!(is_meaningful_hero_title("Avengers: Doomsday"));
+        assert!(is_meaningful_hero_title("Big_Buck_Bunny_mp4_4.mkv"));
+        assert!(!is_meaningful_hero_title(""));
+        assert!(!is_meaningful_hero_title("   "));
+        assert!(!is_meaningful_hero_title("1e50ec986bf8a5d72a3107b664f4c313.mp4"));
+        assert!(!is_meaningful_hero_title("master.m3u8?advertisingId="));
+    }
+
+    #[test]
+    fn pick_hero_prefers_a_titled_pick_over_a_junk_first_row() {
+        // The newest pick is a junk hash clip; the hero must skip it.
+        let recs = vec![
+            rec(1, "1e50ec986bf8a5d72a3107b664f4c313.mp4"),
+            rec(2, "Avengers: Doomsday"),
+            rec(3, "Interstellar"),
+        ];
+        assert_eq!(pick_hero(&recs).unwrap().id, 2);
+        // All junk -> honest fallback to the newest stored pick (nothing invented).
+        let all_junk = vec![rec(1, "master.m3u8?x=1"), rec(2, "")];
+        assert_eq!(pick_hero(&all_junk).unwrap().id, 1);
+        // Empty list -> None.
+        assert!(pick_hero(&[]).is_none());
+        // A meaningful first pick stays.
+        assert_eq!(pick_hero(&[rec(5, "Dune")]).unwrap().id, 5);
     }
 }

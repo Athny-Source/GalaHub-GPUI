@@ -1001,6 +1001,39 @@ pub fn pick_tmdb_id(body: &str) -> Result<Option<i64>, String> {
         .and_then(|r| r.get("id").and_then(|v| v.as_i64())))
 }
 
+/// Resolve a TMDB **w342 poster URL** for a title via `/search/multi`. Used by
+/// the GPUI catalog/calendar art: it maps a title straight to the on-disk art
+/// key ([`crate::poster_store::key_from_url`]) with **no hub.db write**, so a
+/// read-only shell can still download and render real posters. A blank key or
+/// empty query yields `Ok(None)` (no request); no match or no `poster_path`
+/// yields `Ok(None)` — nothing is ever fabricated.
+pub fn tmdb_poster_url_for_title(title: &str, key: &str) -> Result<Option<String>, String> {
+    let q = clean_query(title);
+    let key = key.trim();
+    if q.is_empty() || key.is_empty() {
+        return Ok(None);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("TMDB client: {e}"))?;
+    let Some(r) = tmdb_multi(&q, None, key, &client)? else {
+        return Ok(None);
+    };
+    Ok(poster_url_from_result(&r))
+}
+
+/// Pure: the w342 poster URL inside one TMDB `/search/multi` result, or `None`
+/// when it carries no `poster_path`. Mirrors the selection
+/// [`tmdb_poster_url_for_title`] makes so it can be unit-tested offline.
+pub fn poster_url_from_result(r: &serde_json::Value) -> Option<String> {
+    let path = r.get("poster_path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("{TMDB_IMG}{path}"))
+}
+
 /// Pure: build episode metadata from a TVMaze `/singlesearch/shows` body.
 fn tvmaze_show_meta(
     body: &str,
@@ -1434,6 +1467,23 @@ mod nfo_tests {
         // Entries without a title/name are skipped.
         let body2 = r#"{"results":[{"media_type":"movie","title":""}]}"#;
         assert!(pick_tmdb_result(body2, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn poster_url_from_result_builds_w342_or_none() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"media_type":"movie","title":"The Matrix","poster_path":"/abc.jpg"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            poster_url_from_result(&v).as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/abc.jpg")
+        );
+        // An empty / absent poster_path is an honest None, never a fabricated URL.
+        let none: serde_json::Value = serde_json::from_str(r#"{"poster_path":""}"#).unwrap();
+        assert_eq!(poster_url_from_result(&none), None);
+        let absent: serde_json::Value = serde_json::from_str(r#"{"title":"X"}"#).unwrap();
+        assert_eq!(poster_url_from_result(&absent), None);
     }
 
     #[test]

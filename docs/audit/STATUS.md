@@ -76,3 +76,14 @@ Fixed the 22:05 live failures; re-verified live.
 - **Cinejoy** resolves live again (oracle intermittent); **Movy** TMDB-id wiring landed but not live-verified.
 - Gate: core 490/3 ignored, app 217, zero warnings.
 - Still open: live Movy resolve; Cinejoy `enc-dec.app` oracle flakiness; the OS capture path does not include the DXGI-composited mpv child in a per-window grab (full-screen/vision captures showed the picture, a window-handle grab did not).
+
+## TV/Anime catalog browsers + source copy + Calendar/Home art (2026-12-24, live-verified)
+
+Owner follow-up ("still needs work"); the TV/Anime tabs were library-only dead ends. This round (all live-verified with window captures):
+- **TV & Anime = live NEPU catalog browsers.** New `catalog.rs` view-model + a `Library` / `NEPU catalog` toggle per tab; the catalog browse runs off the UI thread over the shared off-screen WebView2 host + `ResolverPump` (`ResolverService::nepu_browse`), rendering a poster wall with real art and a per-card ▶ PLAY (`ResolverService::nepu_play_from_page` browses the card's page → first stream, or first episode for a series → `resolve_with`).
+  - Live: `[catalog] TV https://nepu.us/shows -> 20 row(s)`, `[catalog] Anime https://nepu.us/anime -> 20 row(s)`; both grids show 20 cards with real posters (SUB/DUB anime titles on the Anime tab); a card PLAY resolved `[catalog] PLAYABLE Twenty Twenty Six (2026): https://nepu.us/ajax/hls?… (Full HD · Full HD)`. Play test run muted; no panics.
+- **Source-status copy updated** (`sources_ui.rs`, shared by the Discover pane + Sources hub + source pages): NEPU "verified live (1080p)", Cinejoy "HTTP API resolve · verified live", Movy "wired (TMDB id lookup + off-screen host) — no live resolve yet"; Pluto/others keep "not probed yet". Live-confirmed on the Discover SOURCES pane.
+- **Calendar posters** (`releases::release_poster_url` + startup prefetch): release rows now render the real TMDB poster (was a gradient tile). Live: 4/4 rows show posters.
+- **Home Spotlight hero** (`home::pick_hero`): skips `Untitled file`/`Video stream` newest picks for a titled one. Live hero = "Avengers: Doomsday".
+- Gate: `cargo check --workspace --all-targets` 0 warnings; core **491 passed / 3 ignored**; app **229 passed**.
+- Still open: live Movy resolve; Cinejoy oracle flakiness; catalog paging ("load more") not wired.
