@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use galahub_core::arbitration;
 use galahub_core::archiveorg;
+use galahub_core::downloads;
 use galahub_core::downloads_runner::STATUS_PAUSED;
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
@@ -50,6 +51,7 @@ use crate::browse::{self, AnimeChip, TvChip};
 use crate::catalog::{self, CatalogState, CatalogTab, CatalogView};
 use crate::discover::{self, DiscoverChip, Sort};
 use crate::downloads_service::{DownloadsService, ResolvedJob, ServiceConfig};
+use crate::downloads_ui;
 use crate::downloads_ui::{
     counts_line, download_action, finished_ticks, DownloadAction, JobCard, QueueView, Section,
 };
@@ -516,6 +518,12 @@ pub struct AppView {
     downloads_tick_started: bool,
     /// Whether the yt-dlp argv disclosure is open (header button).
     downloads_args_open: bool,
+    /// The Downloads tab's manual URL entry buffer, the chosen yt-dlp quality
+    /// index (into `downloads_ui::QUALITY_OPTIONS`) and its focus handle. Start
+    /// enqueues through the same `download_item` path the ⇩ buttons use.
+    downloads_url: String,
+    downloads_quality_idx: usize,
+    downloads_url_focus: FocusHandle,
     // ── W2-D: the real source resolver (Cinejoy → Movy → NEPU) ──
     /// The lazily-built, hidden WebView2 resolver hosts + request pump (main
     /// thread only). Built on the first resolve from the GPUI window's HWND and
@@ -552,6 +560,7 @@ impl AppView {
         let iptv_add_url_focus = cx.focus_handle();
         let iptv_add_file_focus = cx.focus_handle();
         let resolver_focus = cx.focus_handle();
+        let downloads_url_focus = cx.focus_handle();
         let mut view = Self {
             theme: Theme::navy(),
             page: "home",
@@ -648,6 +657,9 @@ impl AppView {
             downloads_queue: QueueView::default(),
             downloads_tick_started: false,
             downloads_args_open: false,
+            downloads_url: String::new(),
+            downloads_quality_idx: 0,
+            downloads_url_focus,
             resolver_pump: None,
             resolver_gate: ResolveGate::new(),
             resolver_pump_tick_started: false,
@@ -5436,7 +5448,7 @@ impl AppView {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.bg4).text_color(t.accent))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.download_item(dl_path.clone(), dl_title.clone(), None, cx);
+                                    this.download_item(dl_path.clone(), dl_title.clone(), None, None, cx);
                                 }))
                                 .child("⇩"),
                         ),
@@ -7707,11 +7719,14 @@ impl AppView {
 
     /// The Discover/Library ⇩ action: enqueue a real job for a direct URL, or
     /// set an honest note when resolution still needs the wry resolver host.
+    /// `quality` is a yt-dlp quality token ([`downloads::QUALITIES`]); `None`
+    /// lets the queue default to `best`.
     fn download_item(
         &mut self,
         url: String,
         title: String,
         poster_key: Option<String>,
+        quality: Option<String>,
         cx: &mut Context<Self>,
     ) {
         match download_action(Some(url.as_str())) {
@@ -7728,6 +7743,7 @@ impl AppView {
                         let mut job = ResolvedJob::url(url);
                         job.title = Some(title.clone());
                         job.meta.poster_key = poster_key;
+                        job.quality = quality;
                         match svc.enqueue_resolved(job) {
                             Ok(_) => format!("queued · {title}"),
                             Err(e) => format!("“{title}”: {e}"),
@@ -7741,6 +7757,144 @@ impl AppView {
                 self.discover_note = Some(note);
             }
         }
+        cx.notify();
+    }
+
+    /// The manual Downloads entry: a URL text field + a quality pill + Start.
+    /// The field's focus/typing mirrors `resolver_input`; the quality pill cycles
+    /// through [`downloads_ui::QUALITY_OPTIONS`]; Start runs through
+    /// [`Self::start_url_download`], which refuses an empty/non-http(s) URL with
+    /// an honest hint and clears the field only on a real enqueue.
+    fn downloads_url_input(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let focused = self.downloads_url_focus.is_focused(window);
+        let empty = self.downloads_url.is_empty();
+        let shown = if empty {
+            "Paste a video URL (http/https)".to_string()
+        } else {
+            self.downloads_url.clone()
+        };
+        let text_color = if empty { t.text_faint } else { t.text };
+        div()
+            .id("dl-url-input")
+            .track_focus(&self.downloads_url_focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(text_color)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.downloads_url_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.start_url_download(cx);
+                    return;
+                }
+                if edit_line(&mut this.downloads_url, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .into_any_element()
+    }
+
+    fn downloads_quality_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let label = downloads_ui::quality_label(self.downloads_quality_idx);
+        div()
+            .id(("dl-quality", 0usize))
+            .flex_none()
+            .h(px(30.))
+            .px(px(12.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg3)
+            .border_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text_dim)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.accent).text_color(t.accent))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.downloads_quality_idx =
+                    downloads_ui::next_quality_index(this.downloads_quality_idx);
+                cx.notify();
+            }))
+            .child(format!("Quality: {label}"))
+            .into_any_element()
+    }
+
+    fn downloads_start_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let ok = downloads_ui::is_acceptable_download_url(&self.downloads_url);
+        div()
+            .id(("dl-start", 0usize))
+            .flex_none()
+            .h(px(30.))
+            .px(px(14.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(if ok { t.accent } else { t.bg3 })
+            .border_1()
+            .border_color(if ok { t.accent } else { t.border })
+            .flex()
+            .items_center()
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::BOLD)
+            .text_color(if ok { t.on_accent } else { t.text_faint })
+            .cursor_pointer()
+            .when(ok, |d| d.hover(|s| s.bg(t.accent_hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.start_url_download(cx)))
+            .child("⤓ Start")
+            .into_any_element()
+    }
+
+    /// The URL + quality + Start row shown at the top of the Downloads tab.
+    fn downloads_entry_row(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .w(relative(1.))
+            .child(self.downloads_url_input(window, cx))
+            .child(self.downloads_quality_pill(cx))
+            .child(self.downloads_start_button(cx))
+            .into_any_element()
+    }
+
+    /// Enqueue the URL in the Downloads entry field through the real service,
+    /// using the chosen quality token and a title derived from the URL. Honest
+    /// gating: an empty/non-http(s) value sets a hint and queues nothing. The
+    /// field clears only after a real enqueue attempt (success or a service
+    /// error — the field is consumed either way).
+    fn start_url_download(&mut self, cx: &mut Context<Self>) {
+        let raw = self.downloads_url.trim().to_string();
+        if !downloads_ui::is_acceptable_download_url(&raw) {
+            self.discover_note = Some(if raw.is_empty() {
+                "Enter a http(s) video URL first — nothing was queued.".to_string()
+            } else {
+                format!("“{raw}” is not a http(s) URL — nothing was queued.")
+            });
+            cx.notify();
+            return;
+        }
+        let quality = downloads_ui::quality_token(self.downloads_quality_idx).to_string();
+        let title = downloads::label_from_url(&raw);
+        self.download_item(raw, title, None, Some(quality), cx);
+        self.downloads_url.clear();
         cx.notify();
     }
 
@@ -8085,7 +8239,7 @@ impl AppView {
     /// The Downloads tab (concept `prompt-i4-downloads`): real header chips, the
     /// Auto pill, and the four sections built from the live queue. A service-less
     /// state shows the honest reason, never fake rows.
-    fn render_downloads(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_downloads(cx);
         self.ensure_downloads_tick(cx);
         let t = self.theme.clone();
@@ -8215,6 +8369,7 @@ impl AppView {
             .gap(px(10.))
             .child(self.page_heading("Downloads", Some(sub)))
             .child(chips);
+        col = col.child(self.downloads_entry_row(window, cx));
         if !args_line.is_empty() {
             col = col.child(
                 div()
@@ -8310,7 +8465,7 @@ impl AppView {
         } else if page == "sources" {
             self.render_sources(window, cx)
         } else if page == "downloads" {
-            self.render_downloads(cx)
+            self.render_downloads(window, cx)
         } else if let Some(sp) = sources_ui::SourcePage::from_page(page) {
             self.render_source_page(sp, window, cx)
         } else {

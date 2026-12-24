@@ -563,6 +563,33 @@ impl LaneFetcher for MovyLaneFetcher<'_> {
     }
 }
 
+/// Navigate a Movy lane host off `about:blank` to the live site
+/// ([`movy::SITE`]) and wait for the Cloudflare interstitial to clear, so the
+/// host's subsequent lane `fetch()` runs from the `movy.sc` origin instead of
+/// `about:blank`. Parity with the live-verified probe (`crates/probe`
+/// `probe_movy`), which prepares both the seed and lane hosts; the seed host is
+/// prepared inside [`movy::resolve_title`]. Pure over the [`PageHost`] seam.
+fn prepare_movy_lane_host(host: &mut dyn PageHost) -> Result<(), String> {
+    let mut sp = MovySeed::new(host);
+    movy::prepare_site(&mut sp, movy::SITE, movy::READY_TIMEOUT)
+}
+
+/// Collapse a duplicated NEPU stream label to one half. NEPU's `__nepuBrowse`
+/// builds `label` from the button's `Source:`/`Available:` text joined with the
+/// JS separator `" · "`, so when both fields read the same value the app shows
+/// the doubled text (`"Full HD · Full HD"`). When the label is exactly two
+/// halves that match after trimming, the half is returned once; otherwise the
+/// trimmed label is returned unchanged. Pure; core `nepu.rs` (the JS + parser)
+/// is out of scope.
+pub fn dedupe_stream_label(label: &str) -> String {
+    let parts: Vec<&str> = label.split('·').map(str::trim).collect();
+    if parts.len() == 2 && !parts[0].is_empty() && parts[0] == parts[1] {
+        parts[0].to_string()
+    } else {
+        label.trim().to_string()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Speed recording seam
 // ---------------------------------------------------------------------------
@@ -1064,6 +1091,12 @@ impl ResolverService {
             (Some(a), Some(b)) => (a, b),
             _ => return Err("movy: no page host configured".to_string()),
         };
+        // Navigate the lane host off `about:blank` to the live site first: a lane
+        // fetch runs from the lane host's origin, so an unprepared host would
+        // `fetch()` from `about:blank`. This mirrors the live-verified probe
+        // (`crates/probe` `probe_movy`), which prepares both hosts; the seed host
+        // is prepared inside `movy::resolve_title`.
+        prepare_movy_lane_host(lane_host.as_mut())?;
         let mut lane_seed = MovySeed::new(lane_host.as_mut());
         let mut lf = MovyLaneFetcher::new(&mut lane_seed);
         let mut sp = MovySeed::new(seed_host.as_mut());
@@ -1194,7 +1227,7 @@ impl ResolverService {
         // A detail page exposing a stream id: resolve it directly.
         if let Some(stream) = page.streams.first() {
             let sid = stream.stream_id.clone();
-            let label = stream.label.clone();
+            let label = dedupe_stream_label(&stream.label);
             let resolved = nepu::resolve_with(&mut nh, &sid, page_url, &to)?;
             return Ok(NepuPlayable {
                 url: resolved.m3u8_url,
@@ -1223,7 +1256,7 @@ impl ResolverService {
         let label = if stream.label.is_empty() {
             ep.title.clone()
         } else {
-            stream.label.clone()
+            dedupe_stream_label(&stream.label)
         };
         let resolved = nepu::resolve_with(&mut nh, &sid, &ep_url, &to)?;
         Ok(NepuPlayable {
@@ -1365,6 +1398,28 @@ mod tests {
         assert_eq!(sp.page_title().unwrap(), "Movy");
         assert_eq!(host.navigated, vec!["https://www.movy.sc"]);
         assert_eq!(host.evals, vec!["window.__movyReady()"]);
+    }
+
+    #[test]
+    fn prepare_movy_lane_host_navigates_off_about_blank() {
+        // The probe prepares the lane host; the app must too, or its lane
+        // fetch() would run from about:blank.
+        let mut host = FakeHost::new().reply(Ok(r#"{"ready":true}"#.to_string()));
+        prepare_movy_lane_host(&mut host).unwrap();
+        assert_eq!(host.navigated, vec![movy::SITE.to_string()]);
+    }
+
+    #[test]
+    fn dedupe_stream_label_collapses_identical_halves() {
+        assert_eq!(dedupe_stream_label("Full HD · Full HD"), "Full HD");
+        assert_eq!(dedupe_stream_label("Full HD·Full HD"), "Full HD");
+        // Distinct halves are preserved (trimmed only).
+        assert_eq!(dedupe_stream_label("Full HD · 720p"), "Full HD · 720p");
+        // A single label passes through, trimmed.
+        assert_eq!(dedupe_stream_label("  Full HD  "), "Full HD");
+        assert_eq!(dedupe_stream_label(""), "");
+        // Three parts are not collapsed.
+        assert_eq!(dedupe_stream_label("a · b · c"), "a · b · c");
     }
 
     // ---- orchestration / ranking ------------------------------------------

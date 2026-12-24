@@ -585,6 +585,47 @@ pub fn download_action(url: Option<&str>) -> DownloadAction {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Downloads URL entry (manual add: URL + quality + Start)
+// ---------------------------------------------------------------------------
+
+/// The yt-dlp quality tokens the Downloads URL row cycles through, paired with
+/// the human labels the Tauri reference used (`Downloads.tsx` `QUALITY_OPTIONS`).
+/// A test pins the tokens to [`galahub_core::downloads::QUALITIES`] so the two
+/// cannot drift — an unrecognised token would be rejected at enqueue.
+pub const QUALITY_OPTIONS: [(&str, &str); 5] = [
+    ("best", "Best available"),
+    ("1080p", "1080p"),
+    ("720p", "720p"),
+    ("480p", "480p"),
+    ("audio", "Audio only (m4a)"),
+];
+
+/// The quality token at `idx` (out-of-range clamps to the last option), e.g.
+/// `"best"`.
+pub fn quality_token(idx: usize) -> &'static str {
+    QUALITY_OPTIONS[idx.min(QUALITY_OPTIONS.len() - 1)].0
+}
+
+/// The human label for the quality at `idx` (out-of-range clamps), e.g.
+/// `"Best available"`.
+pub fn quality_label(idx: usize) -> &'static str {
+    QUALITY_OPTIONS[idx.min(QUALITY_OPTIONS.len() - 1)].1
+}
+
+/// The next quality index (wraps). The row's pill cycles through the options.
+pub fn next_quality_index(idx: usize) -> usize {
+    (idx + 1) % QUALITY_OPTIONS.len()
+}
+
+/// True for a direct http(s) URL after trimming whitespace. Gates the Downloads
+/// `Start` button so an empty or non-http(s) value is refused with an honest
+/// hint instead of being enqueued.
+pub fn is_acceptable_download_url(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
 /// The finished-episode tick list (`"✓1 ✓2 ✓3"`); empty when none are done.
 pub fn finished_ticks(finished: &[u32]) -> String {
     finished
@@ -1095,6 +1136,39 @@ mod tests {
     fn counts_line_lists_all_four_buckets() {
         let c = HeaderCounts { active: 2, queued: 1, completed: 14, failed: 0 };
         assert_eq!(counts_line(&c), "2 active · 1 queued · 14 completed · 0 failed");
+    }
+
+    #[test]
+    fn quality_options_pin_to_core_tokens() {
+        // The row must offer exactly the tokens `downloads::normalize_quality`
+        // accepts, or Start would enqueue an invalid quality.
+        let core: Vec<&str> = galahub_core::downloads::QUALITIES.to_vec();
+        let ours: Vec<&str> = QUALITY_OPTIONS.iter().map(|(t, _)| *t).collect();
+        assert_eq!(ours, core);
+    }
+
+    #[test]
+    fn quality_index_cycles_and_clamps() {
+        assert_eq!(next_quality_index(0), 1);
+        assert_eq!(next_quality_index(QUALITY_OPTIONS.len() - 1), 0);
+        assert_eq!(quality_token(0), "best");
+        assert_eq!(quality_token(2), "720p");
+        assert_eq!(quality_label(4), "Audio only (m4a)");
+        // Out-of-range clamps to the last option rather than panicking.
+        assert_eq!(quality_token(99), "audio");
+    }
+
+    #[test]
+    fn download_url_validation_accepts_only_http_and_trims() {
+        assert!(is_acceptable_download_url("https://cdn/x.m3u8"));
+        assert!(is_acceptable_download_url("http://example.test/a.mp4"));
+        assert!(is_acceptable_download_url("  https://x/y  "));
+        assert!(!is_acceptable_download_url(""));
+        assert!(!is_acceptable_download_url("   "));
+        assert!(!is_acceptable_download_url("ftp://x/y"));
+        assert!(!is_acceptable_download_url("file:///c:/a.mkv"));
+        assert!(!is_acceptable_download_url("example.com/x"));
+        assert!(!is_acceptable_download_url("tt0111161"));
     }
 
     #[test]
