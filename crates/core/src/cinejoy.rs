@@ -67,7 +67,31 @@ pub fn referer() -> &'static str {
 
 /// mpv `http-header-fields` value for a Cinejoy playlist.
 pub fn mpv_header_fields() -> String {
-    format!("Referer: {SITE},User-Agent: {UA}")
+    mpv_header_fields_for(SITE)
+}
+
+/// mpv `http-header-fields` value for a playlist whose playback `Referer` is
+/// `referer` (the resolved site root, which honours a prefs domain override).
+/// [`mpv_header_fields`] delegates here with the build default [`SITE`].
+pub fn mpv_header_fields_for(referer: &str) -> String {
+    format!("Referer: {referer},User-Agent: {UA}")
+}
+
+/// The site Origin/Referer to send to the gateway + oracle for a resolve: the
+/// override (trimmed, with an `https://` scheme if none, no trailing slash) when
+/// one is set, else the build default [`ORIGIN`]. Pure.
+fn normalize_origin(origin: Option<&str>) -> String {
+    match origin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let s = s.trim_end_matches('/');
+            if s.starts_with("http://") || s.starts_with("https://") {
+                s.to_string()
+            } else {
+                format!("https://{s}")
+            }
+        }
+        None => ORIGIN.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,9 +452,16 @@ fn fetch_servers_cached() -> Result<Vec<CinejoyLane>, String> {
 }
 
 /// The site's own browser headers (Origin/Referer + UA) — required by the
-/// oracle and sent to the gateway.
-fn site_headers() -> [(&'static str, &'static str); 3] {
-    [("Accept", "*/*"), ("Origin", ORIGIN), ("Referer", SITE)]
+/// oracle and sent to the gateway. `origin` is the site root (no trailing
+/// slash, e.g. `https://cinejoy.pk`); the `Referer` carries a trailing slash,
+/// matching the build default. [`ORIGIN`] for the default.
+fn site_headers(origin: &str) -> [(&'static str, String); 3] {
+    let referer = format!("{origin}/");
+    [
+        ("Accept", "*/*".to_string()),
+        ("Origin", origin.to_string()),
+        ("Referer", referer),
+    ]
 }
 
 fn http_error(what: &str, status: reqwest::StatusCode) -> String {
@@ -443,7 +474,7 @@ fn http_error(what: &str, status: reqwest::StatusCode) -> String {
 pub fn fetch_lanes() -> Result<Vec<CinejoyLane>, String> {
     let c = client()?;
     let mut rq = c.get(LANES_URL);
-    for (k, v) in site_headers() {
+    for (k, v) in site_headers(ORIGIN) {
         rq = rq.header(k, v);
     }
     let resp = rq.send().map_err(|e| format!("fetch lanes: {e}"))?;
@@ -457,6 +488,19 @@ pub fn fetch_lanes() -> Result<Vec<CinejoyLane>, String> {
 /// Resolve a whole title through the sealed gateway (steps 2-6 of the module
 /// doc). Blocking; call from `spawn_blocking` / a worker thread.
 pub fn resolve_query(q: &CinejoyQuery) -> Result<CinejoyResolved, String> {
+    resolve_query_with_origin(q, None)
+}
+
+/// Like [`resolve_query`] but overrides the site Origin/Referer with `origin`
+/// (a prefs domain override; a bare host or a full URL, else the build default
+/// [`ORIGIN`]). The API + oracle hosts (`api.wing.st`, `enc-dec.app`) are fixed;
+/// only the site Origin/Referer the gateway expects changes. Blocking.
+pub fn resolve_query_with_origin(
+    q: &CinejoyQuery,
+    origin: Option<&str>,
+) -> Result<CinejoyResolved, String> {
+    let origin = normalize_origin(origin);
+    let site = format!("{origin}/");
     // Default the lane to the first advertised one when the caller left it out.
     let server = if q.server.trim().is_empty() {
         fetch_servers_cached()?
@@ -477,7 +521,7 @@ pub fn resolve_query(q: &CinejoyQuery) -> Result<CinejoyResolved, String> {
     // Step 3: seal the title URL via the oracle.
     let enc_ep = format!("{ENC_URL}?url={}", enc(&title_url));
     let mut rq = c.get(&enc_ep);
-    for (k, v) in site_headers() {
+    for (k, v) in site_headers(&origin) {
         rq = rq.header(k, v);
     }
     let resp = rq.send().map_err(|e| format!("enc-cinejoy request: {e}"))?;
@@ -493,7 +537,7 @@ pub fn resolve_query(q: &CinejoyQuery) -> Result<CinejoyResolved, String> {
         .post(GATEWAY_URL)
         .header("Content-Type", "application/octet-stream")
         .body(sealed_body);
-    for (k, v) in site_headers() {
+    for (k, v) in site_headers(&origin) {
         rq = rq.header(k, v);
     }
     let resp = rq.send().map_err(|e| format!("gateway request: {e}"))?;
@@ -511,7 +555,7 @@ pub fn resolve_query(q: &CinejoyQuery) -> Result<CinejoyResolved, String> {
         "state": state,
     });
     let mut rq = c.post(DEC_URL).json(&dec_body);
-    for (k, v) in site_headers() {
+    for (k, v) in site_headers(&origin) {
         rq = rq.header(k, v);
     }
     let resp = rq.send().map_err(|e| format!("dec-cinejoy request: {e}"))?;
@@ -539,7 +583,7 @@ pub fn resolve_query(q: &CinejoyQuery) -> Result<CinejoyResolved, String> {
         playlist,
         streams,
         captions,
-        referer: SITE.to_string(),
+        referer: site,
     })
 }
 
@@ -730,6 +774,26 @@ mod tests {
         assert_eq!(
             mpv_header_fields(),
             format!("Referer: https://cinejoy.pk/,User-Agent: {UA}")
+        );
+    }
+
+    #[test]
+    fn origin_override_normalises_and_defaults() {
+        // None / blank -> the build default site root.
+        assert_eq!(normalize_origin(None), "https://cinejoy.pk");
+        assert_eq!(normalize_origin(Some("   ")), "https://cinejoy.pk");
+        // A bare host gains the https scheme; a trailing slash is dropped.
+        assert_eq!(normalize_origin(Some("cinejoy.xyz")), "https://cinejoy.xyz");
+        assert_eq!(normalize_origin(Some("  cinejoy.xyz/  ")), "https://cinejoy.xyz");
+        // A full URL is kept (only the trailing slash trimmed).
+        assert_eq!(
+            normalize_origin(Some("http://cinejoy.xyz/")),
+            "http://cinejoy.xyz"
+        );
+        // The header helper carries the override referer.
+        assert_eq!(
+            mpv_header_fields_for("https://cinejoy.xyz/"),
+            format!("Referer: https://cinejoy.xyz/,User-Agent: {UA}")
         );
     }
 

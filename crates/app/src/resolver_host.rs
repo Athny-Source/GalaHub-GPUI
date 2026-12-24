@@ -83,6 +83,131 @@ use galahub_core::movy::{self, LaneError, LaneFetcher, MovyRequest, MovySource, 
 use galahub_core::nepu::{self, ResolverHost, Timeouts};
 
 // ---------------------------------------------------------------------------
+// Domain-override rewrites (prefs `sources.<name>.domain`)
+// ---------------------------------------------------------------------------
+
+/// The build's default host (no scheme) for each source with a real domain.
+/// Mirrors the shell's [`crate::shell::source_default_domain`] and the core base
+/// constants ([`nepu::DEFAULT_DOMAIN`], [`movy::SITE`]). Kept here so the
+/// resolver can rewrite a just-built URL without depending on the shell.
+pub const NEPU_DEFAULT_HOST: &str = "nepu.us";
+pub const MOVY_DEFAULT_HOST: &str = "www.movy.sc";
+pub const CINEJOY_DEFAULT_HOST: &str = "cinejoy.pk";
+
+/// Rewrite a URL whose host is `default_host` (no scheme) to `override_host`,
+/// preserving the scheme, path and query. Only the *known* default host is
+/// rewritten, and only at a host boundary (`://nepu.us` is rewritten, but
+/// `://nepu.us.example.com` and any other host are left untouched). A missing,
+/// blank or whitespace-only override returns `url` unchanged, and a trailing
+/// slash (plus a redundant scheme) on the override is normalised away. Pure.
+pub fn rewrite_host(url: &str, default_host: &str, override_host: Option<&str>) -> String {
+    let host = match override_host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => {
+            let h = h.trim_end_matches('/');
+            h.strip_prefix("https://")
+                .or_else(|| h.strip_prefix("http://"))
+                .unwrap_or(h)
+        }
+        None => return url.to_string(),
+    };
+    let marker = format!("://{default_host}");
+    match url.find(&marker) {
+        Some(i) => {
+            let head = &url[..i + 3]; // through "scheme://"
+            let tail = &url[i + 3 + default_host.len()..];
+            // Only swap at a real host boundary: end of string, a path, port or
+            // query. `://nepu.us.evil` (tail ".evil") is a different host.
+            if tail.is_empty() || tail.starts_with('/') || tail.starts_with(':') || tail.starts_with('?') {
+                format!("{head}{host}{tail}")
+            } else {
+                url.to_string()
+            }
+        }
+        None => url.to_string(),
+    }
+}
+
+/// Load the prefs file once and normalise the three override values (trimmed,
+/// empty -> `None`). Pure over a [`crate::prefs::Prefs`].
+fn prefs_override(prefs: &crate::prefs::Prefs, name: &str) -> Option<String> {
+    prefs
+        .source_domain(name)
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+}
+
+/// The per-source domain overrides a resolve honours. Empty means "use the
+/// build default". Prefs (`gpui-prefs.json` `sources.<name>.domain`) win; for
+/// NEPU only, the legacy hub.db setting `nepu_domain_override` is the fallback
+/// when prefs carries none (the shell holds hub.db read-only, so this is a
+/// read).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainOverrides {
+    pub nepu: Option<String>,
+    pub movy: Option<String>,
+    pub cinejoy: Option<String>,
+}
+
+impl DomainOverrides {
+    /// No overrides — every source keeps its build default.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Build from the GPUI prefs (and the hub.db NEPU fallback). Reads the
+    /// prefs file fresh, so it always reflects the newest autofetch/manual save
+    /// — the resolver service is built per resolve, so a saved override is
+    /// picked up on the very next one.
+    pub fn load() -> Self {
+        let prefs = crate::prefs::Prefs::load();
+        let nepu = prefs_override(&prefs, "nepu").or_else(hub_db_nepu_override);
+        Self {
+            nepu,
+            movy: prefs_override(&prefs, "movy"),
+            cinejoy: prefs_override(&prefs, "cinejoy"),
+        }
+    }
+
+    /// The NEPU base URL to resolve against: rewrite the build default base when
+    /// an override is set.
+    pub fn nepu_base(&self, build_base: &str) -> String {
+        rewrite_host(build_base, NEPU_DEFAULT_HOST, self.nepu.as_deref())
+    }
+
+    /// The Movy site URL to prepare the page host at.
+    pub fn movy_site(&self) -> String {
+        rewrite_host(movy::SITE, MOVY_DEFAULT_HOST, self.movy.as_deref())
+    }
+
+    /// Rewrite any NEPU URL (a href from a browsed page, an episode link) onto
+    /// the override host when one is set.
+    pub fn nepu_url(&self, url: &str) -> String {
+        rewrite_host(url, NEPU_DEFAULT_HOST, self.nepu.as_deref())
+    }
+}
+
+/// The legacy hub.db `nepu_domain_override` setting, normalised to a bare host,
+/// or `None` when unset (or hub.db is unreadable). Read-only.
+fn hub_db_nepu_override() -> Option<String> {
+    let path = galahub_core::paths::default_db_path().ok()?;
+    let conn = galahub_core::db::open_read_only(&path).ok()?;
+    let raw = galahub_core::db::settings_get(&conn, "nepu_domain_override").ok().flatten()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // A stored value may carry a scheme; keep only the host.
+    Some(
+        raw.trim_end_matches('/')
+            .strip_prefix("https://")
+            .or_else(|| raw.trim_end_matches('/').strip_prefix("http://"))
+            .unwrap_or(raw.trim_end_matches('/'))
+            .to_string(),
+    )
+}
+
+
+// ---------------------------------------------------------------------------
 // PageHost — the small object-safe transport seam
 // ---------------------------------------------------------------------------
 
@@ -569,9 +694,9 @@ impl LaneFetcher for MovyLaneFetcher<'_> {
 /// `about:blank`. Parity with the live-verified probe (`crates/probe`
 /// `probe_movy`), which prepares both the seed and lane hosts; the seed host is
 /// prepared inside [`movy::resolve_title`]. Pure over the [`PageHost`] seam.
-fn prepare_movy_lane_host(host: &mut dyn PageHost) -> Result<(), String> {
+fn prepare_movy_lane_host(host: &mut dyn PageHost, site: &str) -> Result<(), String> {
     let mut sp = MovySeed::new(host);
-    movy::prepare_site(&mut sp, movy::SITE, movy::READY_TIMEOUT)
+    movy::prepare_site(&mut sp, site, movy::READY_TIMEOUT)
 }
 
 /// Collapse a duplicated NEPU stream label to one half. NEPU's `__nepuBrowse`
@@ -780,6 +905,11 @@ pub struct ResolverService {
     pub movy_budget: Option<Duration>,
     /// Optional measured-speed store for arbitration.
     pub speeds: Option<Box<dyn SpeedDb>>,
+    /// Per-source domain overrides (prefs `sources.<name>.domain`, plus the
+    /// hub.db NEPU fallback). Empty = build defaults. Applied at the start of
+    /// every resolve so a saved autofetch/manual override is honoured on the
+    /// next one.
+    pub overrides: DomainOverrides,
 }
 
 impl Default for ResolverService {
@@ -792,6 +922,7 @@ impl Default for ResolverService {
             timeouts: Timeouts::default(),
             movy_budget: None,
             speeds: None,
+            overrides: DomainOverrides::none(),
         }
     }
 }
@@ -1033,7 +1164,7 @@ impl ResolverService {
             imdb: if is_imdb(id) { id.unwrap_or("").trim().to_string() } else { String::new() },
             ..Default::default()
         };
-        let r = cinejoy::resolve_query(&q)?;
+        let r = cinejoy::resolve_query_with_origin(&q, self.overrides.cinejoy.as_deref())?;
         Ok(vec![cinejoy_gathered(&r)])
     }
 
@@ -1045,7 +1176,7 @@ impl ResolverService {
             episode: episode.to_string(),
             ..Default::default()
         };
-        let r = cinejoy::resolve_query(&q)?;
+        let r = cinejoy::resolve_query_with_origin(&q, self.overrides.cinejoy.as_deref())?;
         Ok(vec![cinejoy_gathered(&r)])
     }
 
@@ -1096,11 +1227,13 @@ impl ResolverService {
         // `fetch()` from `about:blank`. This mirrors the live-verified probe
         // (`crates/probe` `probe_movy`), which prepares both hosts; the seed host
         // is prepared inside `movy::resolve_title`.
-        prepare_movy_lane_host(lane_host.as_mut())?;
+        let site = self.overrides.movy_site();
+        eprintln!("[resolve] movy site host: {site}");
+        prepare_movy_lane_host(lane_host.as_mut(), &site)?;
         let mut lane_seed = MovySeed::new(lane_host.as_mut());
         let mut lf = MovyLaneFetcher::new(&mut lane_seed);
         let mut sp = MovySeed::new(seed_host.as_mut());
-        let p = movy::resolve_title(&mut sp, &mut lf, req, budget)?;
+        let p = movy::resolve_title_with_site(&mut sp, &mut lf, req, budget, &site)?;
         let quality = Quality::from_label(&p.quality).unwrap_or(Quality::Hd1080);
         Ok(vec![gathered(SourceKind::Movy, &p.resolved.lane, quality, &p.url, &p.headers)])
     }
@@ -1108,7 +1241,8 @@ impl ResolverService {
     // -- NEPU (page transport) ----------------------------------------------
 
     fn try_nepu_movie(&mut self, query: &str) -> Result<Vec<Gathered>, String> {
-        let base = self.nepu_base.clone();
+        let base = self.overrides.nepu_base(&self.nepu_base);
+        eprintln!("[resolve] nepu base host: {base}");
         let to = self.timeouts.clone();
         let host = self
             .nepu_host
@@ -1121,7 +1255,7 @@ impl ResolverService {
             .items
             .first()
             .ok_or_else(|| format!("nepu: search for '{query}' returned no items"))?;
-        let page_url = item.href.clone();
+        let page_url = self.overrides.nepu_url(&item.href);
         let detail = nepu::browse_with(&mut nh, &page_url, &to)?;
         let stream = detail
             .streams
@@ -1143,7 +1277,8 @@ impl ResolverService {
     }
 
     fn try_nepu_episode(&mut self, show: &str, season: u32, episode: u32) -> Result<Vec<Gathered>, String> {
-        let base = self.nepu_base.clone();
+        let base = self.overrides.nepu_base(&self.nepu_base);
+        eprintln!("[resolve] nepu base host: {base}");
         let to = self.timeouts.clone();
         let host = self
             .nepu_host
@@ -1156,7 +1291,7 @@ impl ResolverService {
             .items
             .first()
             .ok_or_else(|| format!("nepu: search for '{show}' returned no items"))?;
-        let series_url = item.href.clone();
+        let series_url = self.overrides.nepu_url(&item.href);
         let series = nepu::browse_with(&mut nh, &series_url, &to)?;
 
         let season_page = series
@@ -1169,7 +1304,11 @@ impl ResolverService {
             .iter()
             .find(|e| e.episode == episode)
             .ok_or_else(|| format!("nepu: season {season} has no episode {episode}"))?;
-        let ep_url = if ep.href.is_empty() { series_url.clone() } else { ep.href.clone() };
+        let ep_url = if ep.href.is_empty() {
+            series_url.clone()
+        } else {
+            self.overrides.nepu_url(&ep.href)
+        };
 
         let ep_page = nepu::browse_with(&mut nh, &ep_url, &to)?;
         let stream = ep_page
@@ -1199,13 +1338,15 @@ impl ResolverService {
     /// TV/Anime catalog tabs to load `/shows` or `/anime`. Blocking; drive it
     /// from `cx.background_spawn` over a [`PageBridge`].
     pub fn nepu_browse(&mut self, url: &str) -> Result<nepu::NepuPage, String> {
+        let url = self.overrides.nepu_url(url);
+        eprintln!("[resolve] nepu browse host: {url}");
         let to = self.timeouts.clone();
         let host = self
             .nepu_host
             .as_mut()
             .ok_or_else(|| "nepu: no page host configured".to_string())?;
         let mut nh = NepuHost::new(host.as_mut());
-        nepu::browse_with(&mut nh, url, &to)
+        nepu::browse_with(&mut nh, &url, &to)
     }
 
     /// Resolve a playable NEPU stream starting from a known page URL (a catalog
@@ -1214,6 +1355,7 @@ impl ResolverService {
     /// resolve there. Returns the fresh manifest + the mpv header string, or an
     /// honest error. Blocking; drive it from `cx.background_spawn`.
     pub fn nepu_play_from_page(&mut self, page_url: &str) -> Result<NepuPlayable, String> {
+        let page_url = self.overrides.nepu_url(page_url);
         let to = self.timeouts.clone();
         let host = self
             .nepu_host
@@ -1221,14 +1363,14 @@ impl ResolverService {
             .ok_or_else(|| "nepu: no page host configured".to_string())?;
         let mut nh = NepuHost::new(host.as_mut());
 
-        let page = nepu::browse_with(&mut nh, page_url, &to)?;
+        let page = nepu::browse_with(&mut nh, &page_url, &to)?;
         let page_title = page.title.clone();
 
         // A detail page exposing a stream id: resolve it directly.
         if let Some(stream) = page.streams.first() {
             let sid = stream.stream_id.clone();
             let label = dedupe_stream_label(&stream.label);
-            let resolved = nepu::resolve_with(&mut nh, &sid, page_url, &to)?;
+            let resolved = nepu::resolve_with(&mut nh, &sid, &page_url, &to)?;
             return Ok(NepuPlayable {
                 url: resolved.m3u8_url,
                 headers: nepu::mpv_header_fields(&resolved.referer),
@@ -1245,7 +1387,7 @@ impl ResolverService {
             .find(|e| !e.href.trim().is_empty())
             .cloned()
             .ok_or_else(|| format!("nepu: {page_url} exposed no stream and no episodes"))?;
-        let ep_url = ep.href.clone();
+        let ep_url = self.overrides.nepu_url(&ep.href);
         let ep_page = nepu::browse_with(&mut nh, &ep_url, &to)?;
         let stream = ep_page
             .streams
@@ -1292,7 +1434,7 @@ fn cinejoy_gathered(r: &cinejoy::CinejoyResolved) -> Gathered {
         &r.server,
         quality,
         &r.playlist,
-        &cinejoy::mpv_header_fields(),
+        &cinejoy::mpv_header_fields_for(&r.referer),
     )
 }
 
@@ -1405,8 +1547,96 @@ mod tests {
         // The probe prepares the lane host; the app must too, or its lane
         // fetch() would run from about:blank.
         let mut host = FakeHost::new().reply(Ok(r#"{"ready":true}"#.to_string()));
-        prepare_movy_lane_host(&mut host).unwrap();
+        prepare_movy_lane_host(&mut host, movy::SITE).unwrap();
         assert_eq!(host.navigated, vec![movy::SITE.to_string()]);
+    }
+
+    #[test]
+    fn prepare_movy_lane_host_uses_the_given_site() {
+        // An override site is navigated to verbatim.
+        let mut host = FakeHost::new().reply(Ok("{\"ready\":true}".to_string()));
+        prepare_movy_lane_host(&mut host, "https://movy.to").unwrap();
+        assert_eq!(host.navigated, vec!["https://movy.to".to_string()]);
+    }
+
+    // ---- domain-override rewrites -----------------------------------------
+
+    #[test]
+    fn rewrite_host_swaps_only_the_default_host_preserving_path_and_query() {
+        assert_eq!(
+            rewrite_host("https://nepu.us/movies?filter=[]&page=2", "nepu.us", Some("nepu.to")),
+            "https://nepu.to/movies?filter=[]&page=2"
+        );
+        // Bare host (no path) swaps too.
+        assert_eq!(
+            rewrite_host("https://nepu.us", "nepu.us", Some("nepu.to")),
+            "https://nepu.to"
+        );
+        // A different known host is left untouched.
+        assert_eq!(
+            rewrite_host("https://movy.sc/x", "nepu.us", Some("nepu.to")),
+            "https://movy.sc/x"
+        );
+    }
+
+    #[test]
+    fn rewrite_host_leaves_other_and_lookalike_hosts_untouched() {
+        // A host that merely starts with the default host is a different host.
+        assert_eq!(
+            rewrite_host("https://nepu.us.example.com/x", "nepu.us", Some("nepu.to")),
+            "https://nepu.us.example.com/x"
+        );
+        // A relative href is untouched.
+        assert_eq!(
+            rewrite_host("/movie/abc", "nepu.us", Some("nepu.to")),
+            "/movie/abc"
+        );
+        // A port still counts as a host boundary.
+        assert_eq!(
+            rewrite_host("https://nepu.us:8443/x", "nepu.us", Some("nepu.to")),
+            "https://nepu.to:8443/x"
+        );
+    }
+
+    #[test]
+    fn rewrite_host_blank_override_keeps_the_default() {
+        assert_eq!(rewrite_host("https://nepu.us/x", "nepu.us", None), "https://nepu.us/x");
+        assert_eq!(rewrite_host("https://nepu.us/x", "nepu.us", Some("")), "https://nepu.us/x");
+        assert_eq!(
+            rewrite_host("https://nepu.us/x", "nepu.us", Some("   ")),
+            "https://nepu.us/x"
+        );
+    }
+
+    #[test]
+    fn rewrite_host_normalises_the_override() {
+        // Trailing slash and a redundant scheme are trimmed.
+        assert_eq!(
+            rewrite_host("https://nepu.us/x", "nepu.us", Some("  nepu.to/  ")),
+            "https://nepu.to/x"
+        );
+        assert_eq!(
+            rewrite_host("https://nepu.us/x", "nepu.us", Some("https://nepu.to/")),
+            "https://nepu.to/x"
+        );
+    }
+
+    #[test]
+    fn domain_overrides_resolve_urls() {
+        let o = DomainOverrides {
+            nepu: Some("nepu.to".to_string()),
+            movy: Some("movy.to".to_string()),
+            cinejoy: Some("cinejoy.to".to_string()),
+        };
+        assert_eq!(o.nepu_base(nepu::DEFAULT_DOMAIN), "https://nepu.to");
+        assert_eq!(o.movy_site(), "https://movy.to");
+        assert_eq!(o.nepu_url("https://nepu.us/movie/x"), "https://nepu.to/movie/x");
+        assert_eq!(o.nepu_url("https://vr-m.net/movie/x"), "https://vr-m.net/movie/x");
+        // Empty overrides keep the build defaults.
+        let none = DomainOverrides::none();
+        assert_eq!(none.nepu_base(nepu::DEFAULT_DOMAIN), "https://nepu.us");
+        assert_eq!(none.movy_site(), movy::SITE);
+        assert_eq!(none.nepu_url("https://nepu.us/movie/x"), "https://nepu.us/movie/x");
     }
 
     #[test]

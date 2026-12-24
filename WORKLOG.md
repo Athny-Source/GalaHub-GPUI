@@ -415,3 +415,11 @@ Owner DISCOVER(1–5)/RAIL/SETTINGS/ANIME feedback. Files (this lane): `crates/a
 
 
 - 2026-12-24 wave 2b follow-up (parent): Settings page did not scroll with the wheel — the column inside the ScrollHandle had flex_1+min_h(0) so it shrank to the viewport and the scroller saw no overflow; now flex_none+w(1) and it scrolls (live: wheel moves Settings; Fastest priority click saves to gpui-prefs.json and selects; Ember theme switches the whole UI and persists; SOURCES card shows 8 sources with domain override + Autofetch).
+
+## 2026-12-24 — Domain overrides wired into the resolver (interrupted worker's code, validated + committed by parent)
+
+- `resolver_host.rs`: new `DomainOverrides::load()` (reads prefs `sources.<name>.domain` for nepu/movy/cinejoy; NEPU falls back to hub.db `nepu_domain_override`), `rewrite_host()` (host swap only on the default host, blank override = unchanged, trailing slash/scheme normalised), `nepu_base`/`nepu_url`/`movy_site`. `ResolverService` gained `overrides`; every shell.rs resolve/browse/play call site sets `svc.overrides = DomainOverrides::load()` (loaded per resolve, so an autofetch/manual save applies on the next click).
+- `core/movy.rs`: `resolve_title_with_site(..., site)` (old `resolve_title` delegates with `SITE`). `core/cinejoy.rs`: `resolve_query_with_origin`, `mpv_header_fields_for`, origin normalisation so the Referer/origin follows an override host.
+- Tests: galahub-gpui 315 → 321, galahub-core 509 → 510, cargo check 0 warnings.
+- LIVE: NOT exercised after this change — the PiP/playback live check was stopped mid-run because test audio played out loud (owner instruction: no playback tests). Autofetch live click and PiP rect remain unverified.
+- Follow-up: docs/MANUAL-TEST-CHECKLIST.md "domain-override resolver-side application" line should now read wired (unit-tested, live-untested).

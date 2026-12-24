@@ -1999,6 +1999,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
                 svc.nepu_host = Some(Box::new(nepu));
                 svc.movy_seed_host = Some(Box::new(movy_seed));
                 svc.movy_lane_host = Some(Box::new(movy_lane));
@@ -2196,6 +2197,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
                 svc.nepu_host = Some(Box::new(bridge));
                 svc.nepu_browse(&url)
             });
@@ -2416,6 +2418,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
                 svc.nepu_host = Some(Box::new(bridge));
                 svc.nepu_browse(&url)
             });
@@ -2514,6 +2517,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
                 svc.nepu_host = Some(Box::new(bridge));
                 svc.nepu_browse(&url)
             });
@@ -2807,6 +2811,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
                 svc.nepu_host = Some(Box::new(bridge));
                 svc.nepu_browse(&url)
             });
@@ -2913,6 +2918,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
                 svc.nepu_host = Some(Box::new(bridge));
                 svc.nepu_play_from_page(&href)
             });

@@ -1009,10 +1009,24 @@ pub fn resolve_title(
     req: &MovyRequest,
     budget: Option<Duration>,
 ) -> Result<MovyPlayable, String> {
+    resolve_title_with_site(sp, lf, req, budget, SITE)
+}
+
+/// Like [`resolve_title`] but prepares the seed page host at `site` instead of
+/// the build default [`SITE`], so a prefs domain override can point the Movy
+/// host at a moved domain. The default constant [`SITE`] is left intact;
+/// [`resolve_title`] delegates here with it.
+pub fn resolve_title_with_site(
+    sp: &mut dyn SeedProvider,
+    lf: &mut dyn LaneFetcher,
+    req: &MovyRequest,
+    budget: Option<Duration>,
+    site: &str,
+) -> Result<MovyPlayable, String> {
     if req.tmdb_id <= 0 {
         return Err("movy_resolve: a positive tmdb_id is required".into());
     }
-    prepare_site(sp, SITE, READY_TIMEOUT)?;
+    prepare_site(sp, site, READY_TIMEOUT)?;
     let budget = budget.unwrap_or(LANE_BUDGET);
     let start = Instant::now();
     let mut cache = SeedCache::default();

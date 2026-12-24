@@ -13,6 +13,29 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 
 ---
 
+> **Refresher note (2026-12-24 wave 2: 2a + 2b):** wave 2a (`3f9bafa`) wired the player
+> model and rebuilt Library/Calendar; wave 2b (`213891c`, docs `3608cca`) rebuilt
+> Discover/Anime and folded Sources into Settings; a follow-up (`0064bf7`) fixed the
+> Settings scroll. **The rail is now 7 items** (Home, Calendar, Library, Movies, Anime,
+> Downloads, Settings) — the standalone **Sources tab was removed in 2b** (Sources live
+> inside Settings now). Highlights: **Player** — a dedicated `page == "player"` route with
+> a `player_bar::control_strip` control bar + auto-hide, `player_ctrl::PlayerSessionGate`
+> double-play guard, a ⚙ prefs panel over a second mpv IPC client, and a "Now playing"
+> mini-pill on route change (live-verified: mute/speed/panscan/fullscreen/double-play/pill).
+> **Library** — startup poster fill for titled rows, scrolling fixed, 8 s rotating
+> showcase, the fake `RECENTLY IMPORTED` panel deleted. **Calendar** — 420 px grid,
+> wheel-flips-month, **POPULAR-only** all-releases via the new core
+> `releases::upcoming_popular_for_month` (the old `upcoming_for_month` stays), `+ Track`
+> on untracked rows. **Discover** — rebuilt as the NEPU **catalog hub** (5 tabs +
+> cycling Sort/Quality/Genre pills; the library listing + SOURCES pane removed). **Anime**
+> — new `render_anime` with a rotating feature hero + catalog grid. **Settings** —
+> scrollable, an 11-theme swatch picker, prefs-backed source priority, and a SOURCES card
+> block (8 sources + domain override + ⟳ Autofetch). Gate: `cargo check --workspace
+> --all-targets` **0 warnings**, `galahub-gpui` **315 passed**, `galahub-core` **509 passed
+> / 4 ignored**. **Bucket counts are unchanged** (P 85 · H 7 · D 2 · N 202) — wave 2 added
+> no new commands, only app-side wiring and one new core fn (`releases::upcoming_popular_for_month`)
+> behind the existing `tmdb_upcoming` row (still `N`).
+>
 > **Refresher note (2026-12-24 wave 1):** a wave-1 commit set landed Home, themes,
 > catalog/calendar/autofetch and the player model. **1) Home rebuilt (`7419ca8`):**
 > the hero is now a **340 px cinematic slideshow** (up to **5** real picks with art,
@@ -89,21 +112,21 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 ## (a) User-facing pages / routes
 
 Tauri rail (`src/components/Sidebar.tsx` `RAIL_PRIMARY`) is 8 items; the command
-palette exposes ~24 `NavId`s. GPUI rail is **8** items (`shell.rs:NAV`); the **TV tab was removed in wave 1** (2026-12-24), so the rail is Home, Calendar, Library, Movies, Anime, Sources, Downloads, Settings.
+palette exposes ~24 `NavId`s. GPUI rail is **7** items (`shell.rs:NAV`); the **TV tab was removed in wave 1** and the **standalone Sources tab in wave 2b** (2026-12-24), so the rail is Home, Calendar, Library, Movies, Anime, Downloads, Settings (Sources now live inside Settings).
 
 | Tauri page (route) | GPUI page | Status | Evidence (file:fn) |
 |---|---|---|---|
-| Home (`home`) | Home | ported (updated 2026-12-24 wave 1) | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `releases::watchlist_rows`, `system::system_snapshot`); **340 px cinematic slideshow hero** (up to 5 picks, 6 s auto-advance, chevrons + dots — live-verified advancing), opens at **scroll 0**; **SOURCE HUBS row removed**; **Picked-for-you** now **5 across in one row**; **Continue Watching** is a single **arrow-paged** row (episode pill parsed from text); new **WATCHLIST** section below Picks; **DOWNLOADS row removed**; hover **▶ / ⤓** overlay on tiles |
-| Calendar (`calendar`) | Calendar | ported (updated 2026-12-24 wave 1) | `shell.rs:render_calendar` + `releases.rs` (month math, watchlist rows); release rows are **text-only — no poster art yet**; core `releases::upcoming_for_month` (TMDB discover, live 200 rows Dec 2026) + `merge_upcoming` landed but are **not wired to the UI yet** (in progress) |
-| Library (`library`, incl. Playlists tab) | Library | partial — wall/chips/showcase ported; **Playlists tab not ported** | `shell.rs:render_library`, `library.rs`; no `core::playlists` |
-| Movies / Discover (`movies`) | Movies | partial (updated 2026-12-24 closeout) — source pane + wall + chips/hover actions ported; **Library / NEPU catalog toggle added, `/movies` catalog browse+paging live (20 rows + Load more +20 → 40, req-id guard)**, grid scroll bug fixed (`items_start` removed); resolver PLAY wired (see Sources row); SOURCES pane still shows **stale `(live-unverified)`/`not probed yet` copy** (known gap) | `shell.rs:render_discover`, `discover.rs`, `catalog.rs`; **Discover rebuild (remove library + sources panes; NEPU catalog as the main surface) pending — wave 2b** |
-| TV (`tv`) | TV | partial — **rail tab REMOVED 2026-12-24 wave 1** (TV is no longer a rail destination; its run folds into the Discover catalog); the page itself still keeps the poster wall + chips and the **Library / NEPU catalog toggle, `/shows` browse + paging (20 rows + Load more +20 → 40, req-id guard)**; Library mode filters local `library_items` (empty for this DB) | `shell.rs:render_tab_page(tv=true)`, `browse.rs`, `catalog.rs` |
-| Anime (`anime`) | Anime | partial (catalog browse **done** 2026-12-24 closeout) — same shape as TV; **Library / NEPU catalog toggle, `/anime` browse + paging live (identical code path to TV; not clicked live this round)** | `shell.rs:render_tab_page(tv=false)`, `browse.rs`, `catalog.rs` |
-| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported**: real source cards + per-source pages over hub.db/arbitration data; interactive WebView2 resolvers wired (**visible off-screen host + `INIT_JS`, non-blocking pump; live-verified 2026-12-23**); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_sources` / `render_source_page`; `resolver_host.rs`; `webview.rs:WebviewHost::build_offscreen` |
-| Downloads (`downloads`) | Downloads | **ported (updated 2026-12-24 closeout)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; **runner proven live end to end (real yt-dlp, ≥1080p, no `--limit-rate`, ~3.3–3.7 MiB/s, 2.84 MB mkv on disk)**, page shows honest empty state + real yt-dlp argv; **manual URL + quality + Start entry row added (`c19d682`; live-rendered, honest hints; valid-URL enqueue not exercised live)**; Discover direct-URL download enqueue | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
-| Settings (`settings`, incl. Plugins tab) | Settings | partial (updated 2026-12-24 wave 1) — read-only cards, gated writes, poster cache; **11 themes + JSON prefs store + ungated write path landed in core but are not wired to the UI yet**; a scrollable Settings + priority selection + theme picker is wave 2b; **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs` |
+| Home (`home`) | Home | ported (updated 2026-12-24 wave 1; unchanged in wave 2) | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `releases::watchlist_rows`, `system::system_snapshot`); **340 px cinematic slideshow hero** (up to 5 picks, 6 s auto-advance, chevrons + dots — live-verified advancing), opens at **scroll 0**; **SOURCE HUBS row removed**; **Picked-for-you** now **5 across in one row**; **Continue Watching** is a single **arrow-paged** row (episode pill parsed from text); new **WATCHLIST** section below Picks; **DOWNLOADS row removed**; hover **▶ / ⤓** overlay on tiles |
+| Calendar (`calendar`) | Calendar | ported (updated 2026-12-24 wave 2a) | `shell.rs:render_calendar` + `releases.rs` — **420 px** month panel (44 px cells), compact grouped list; release rows render the **real poster** (`releases::release_poster_url`); the list **flips month on wheel** (bottom → next, top → prev); the all-releases list is **POPULAR-only** via the new core `releases::upcoming_popular_for_month` (TMDB discover, `sort_by=popularity.desc` + `vote_count.gte`; live Dec 2026 → 13 releases · 6 on watchlist) merged with the watchlist (`merge_upcoming`; the old `upcoming_for_month`/`parse_discover` stay); untracked rows offer **+ Track**; fetched off-thread (`cx.background_spawn`), cached per month |
+| Library (`library`, incl. Playlists tab) | Library | partial (updated 2026-12-24 wave 2a) — wall/chips/showcase ported; **scrolling fixed** (bounded scroller); **8 s rotating showcase**; **startup poster fill** for titled rows (`ensure_library_posters`, no hub.db write; junk names keep "no poster yet"); the fake `RECENTLY IMPORTED` panel (`render_downloads_panel`) **removed**; **Playlists tab not ported** | `shell.rs:render_library`, `library.rs`; no `core::playlists` |
+| Movies / Discover (`movies`) | Movies | partial (updated 2026-12-24 wave 2b) — **rebuilt as the NEPU catalog hub**: library listing + SOURCES pane **removed**; 5 tabs (Movies/Series/Cartoons/4K/3D via core `nepu::catalog_tabs`) + cycling Sort/Quality/Genre pills (core `nepu::catalog_filters`) + `✕ Clear filters` + `↻ Reload catalog`; URLs via `nepu::catalog_url` + `catalog_filters::CatalogSelection` through `resolver_host::nepu_browse` (req-id guard); **Load more** paging live (20 rows +20 → 40); a "CATALOG SOURCES" row (NEPU active; Movy/Cinejoy/TMDB popular **"no catalog API"** placeholders) | `shell.rs:render_discover`, `catalog_filters.rs`, `catalog.rs`, `resolver_host.rs`; old `render_discover_pane`/`render_discover_card`/`render_catalog_toggle`/`catalog_view` kept `#[allow(dead_code)]` |
+| TV (`tv`) | TV | **rail tab removed** — no rail destination (removed wave 1, 2026-12-24); the catalog path (`/shows` browse + paging, 20 rows + Load more +20 → 40) is retained in code but reference-only (Discover/Anime are the live surfaces) | `shell.rs:render_tab_page(tv=true)`, `browse.rs`, `catalog.rs` |
+| Anime (`anime`) | Anime | partial (updated 2026-12-24 wave 2b) — new `render_anime`: NEPU `/anime` catalog loads on open (`ensure_anime_catalog`); a **~300 px rotating feature hero** (top 5 real cards, 6 s, dots, ▶ PLAY, `FEATURED ANIME` title/meta) + the shared catalog grid (**Load more** + per-card ▶ PLAY); honest source note (only NEPU has a public anime catalog) | `shell.rs:render_anime`, `catalog::feature_slides`, `catalog.rs` |
+| Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported** — but the standalone Sources **rail tab was removed in wave 2b**; the real source cards + per-source pages now live in a **SOURCES card block inside Settings** (`Open →` detail, `Back` → Settings), over hub.db/arbitration data; interactive WebView2 resolvers wired (**visible off-screen host + `INIT_JS`, non-blocking pump; live-verified 2026-12-23**); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_settings` (Sources card) / `render_source_page`; `resolver_host.rs`; `webview.rs:WebviewHost::build_offscreen` |
+| Downloads (`downloads`) | Downloads | **ported (updated 2026-12-24 closeout)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; **runner proven live end to end (real yt-dlp, ≥1080p, no `--limit-rate`, ~3.3–3.7 MiB/s, 2.84 MB mkv on disk)**, page shows honest empty state + real yt-dlp argv; **manual URL + quality + Start entry row added (`c19d682`; live-rendered, honest hints; valid-URL enqueue not exercised live)**; Library/Home hover **⤓** download enqueue (Discover is catalog-only since wave 2b) | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
+| Settings (`settings`, incl. Plugins tab) | Settings | partial (updated 2026-12-24 wave 2b) — read-only cards, gated writes, poster cache; **scrollable** (scroll fix `0064bf7`); **11-theme swatch picker** (`settings::save_theme` + `theme::set_active`, applied at startup from `Prefs`); **source priority via the GPUI prefs** (`save_source_priority` + `source_priority_pref`, no hub.db gate banner on this control); a **SOURCES card block** (8 sources, `Open →` detail page, domain override + ⟳ **Autofetch** via `domain_probe::autofetch_domains`); **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs`, `prefs.rs`, `theme.rs` |
 | Search (`search`) | — (top-strip field) | partial — library-only search via `db::list_library_page`; no dedicated page | `shell.rs:render_top_strip` |
-| Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial (updated 2026-12-24 wave 1) — play/pause, ±10 s, volume, seek, fullscreen wired; resolved-stream header forwarding (`http-header-fields`); embedded **picture** live-verified for local files and resolved streams (NEPU 1080p, Cinejoy); playing note labels the stream by title; **pure `webview::player_ctrl` player model landed (WindowMode, PlayerPrefs, PlayerSessionGate, MiniPill) — pill wiring in progress, not yet verified**; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `webview::player_ctrl`, `player.rs`, `mpv_window.rs` |
+| Video Player (overlay `Player.tsx`) | Player page + control bar + mpv child window | partial (updated 2026-12-24 wave 2a) — dedicated `page == "player"` route (`GALA HUB / NOW PLAYING`); bottom control bar (`player_bar::control_strip`, 10 buttons) + auto-hide; `player_ctrl::PlayerSessionGate` double-play guard; ⚙ prefs panel (`player_bar::prefs_rows`) over a second mpv IPC client; "Now playing" mini-pill on route change; embedded **picture** live-verified for local files and resolved streams (NEPU 1080p, Cinejoy); resolved-stream header forwarding (`http-header-fields`); **PiP wired but not screenshot-verified; 3D / Ambient / Split not** | `shell.rs:render_player_pill`/`goto_page`, `webview::player_ctrl`, `player_bar.rs`, `player.rs`, `mpv_window.rs` |
 | Stats (`hub` → WatchStats / ReleaseWatcher) | — | not ported | no GPUI page; `releases.rs` covers calendar only |
 | Torrents (`torrents`) | — | not ported (torrent engine absent, see gaps) | `torrent.rs` Tauri-only |
 | Misc / Launcher (`launcher` → Clipboard/Notes/Tasks/RSS) | — | not ported | `launcher.rs`, `rss_watch.rs` Tauri-only |
@@ -112,8 +135,9 @@ palette exposes ~24 `NavId`s. GPUI rail is **8** items (`shell.rs:NAV`); the **T
 | **Live TV / EPG (G4 concept)** | — | **dropped** — owner: no live-TV tab in the rail | `docs/design/UI-DECISIONS.md`; `shell.rs:113 NAV` has no live item |
 
 Notes: many Tauri "pages" are in-page tab strips (Discover hosts 10 source tabs;
-Launch is 4 tabs). GPUI collapses the discover sources into a single `sources`
-destination (now a real sources page with per-source sub-pages, not a placeholder).
+Launch is 4 tabs). GPUI now surfaces the sources as a **SOURCES card block inside
+Settings** (the standalone rail tab was removed in wave 2b), with real per-source
+sub-pages, not a placeholder; Discover itself is the NEPU catalog hub.
 
 ---
 
@@ -210,13 +234,13 @@ or `crates/app/src/`.
 
 ### mpv.rs (4) — P 4
 - media_prefs_get → `core::mpv_ipc::media_prefs_from_settings` · media_prefs_set → `apply_media_prefs` · sub_delay_get → `MpvIpc::sub_delay` · sub_delay_set → `MpvIpc::set_sub_delay` (P)
-- **Updated 2026-12-24 wave 1 (`e94689e`):** pure `webview::player_ctrl` (`PlayerSessionGate` double-play guard, `WindowMode` Windowed/Fit/Fill/Pip, `PlayerView::video_rect`, `PlayerPrefs` volume/mute/speed/subs, `PlayerLocationState` Hidden/OnPage/MiniPill, controls auto-hide) + `player_bar::control_strip`/`prefs_rows` landed — **pill wiring in progress, not yet verified**. Counts unchanged.
+- **Updated 2026-12-24 wave 2a (`3f9bafa`):** `webview::player_ctrl` (`PlayerSessionGate` double-play guard, `WindowMode` Windowed/Fit/Fill/Pip, `PlayerView::video_rect`, `PlayerPrefs` volume/mute/speed/subs, `PlayerLocationState` Hidden/OnPage/MiniPill, controls auto-hide) + `player_bar::control_strip`/`prefs_rows` are now **wired into the player page** (control bar, ⚙ prefs panel over a second mpv IPC client, mini-pill, fullscreen; live-verified). Counts unchanged.
 
 ### nepu.rs (11) — H 6, P 2, N 3
 - nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (host **wired** + **live-verified 2026-12-24**: off-screen visible WebView2 + `INIT_JS`, non-blocking; resolves **Playable 1080p** and the picture paints; the Cloudflare challenge still does not always clear)
 - nepu_domain_status → `core::nepu::DomainManager::build_status` · nepu_set_domain → `DomainManager::set_domain` (P)
 - **Paging (2026-12-24 closeout):** `nepu_browse` now pages live — TV `/shows`, Anime `/anime`, Discover `/movies` each load 20 rows with a `next_page`; **Load more** appends +20 → 40 under a req-id guard (`catalog.rs`). NEPU **series→episode descent** live-verified via `resolve_probe` (series "Twenty Twenty Six" → S1E1 manifest, 145448 bytes).
-- **Updated 2026-12-24 wave 1 (`1527e66`):** core `nepu::catalog_tabs` (Movies `/movies`, Series `/shows`, Cartoons cat 3, 4K cat 31, 3D cat 32 — all live-probed 20 rows) + `catalog_filters` (Sort/Quality/Genre only) + `catalog_url`/`build_filter_json`, and core `domain_probe` (`suggest_domains`/`probe_domain`/`autofetch_domains`; live: NEPU suggestion `['nepu.us']`) landed — **not wired to the UI yet**. Counts unchanged.
+- **Updated 2026-12-24:** core `nepu::catalog_tabs` (Movies `/movies`, Series `/shows`, Cartoons cat 3, 4K cat 31, 3D cat 32 — all live-probed 20 rows) + `catalog_filters` (Sort/Quality/Genre only) + `catalog_url`/`build_filter_json`, and core `domain_probe` (`suggest_domains`/`probe_domain`/`autofetch_domains`; live: NEPU suggestion `['nepu.us']`). **Now wired to the UI (wave 2b):** Discover is the NEPU catalog hub (5 tabs + cycling filters via app `catalog_filters.rs`), Anime has its own catalog + feature hero, and the Settings SOURCES card offers the ⟳ **Autofetch** button. Counts unchanged.
 - nepu_autoplay_get, nepu_autoplay_set, nepu_download → N
 
 ### organize.rs (4) — P 4
@@ -241,7 +265,7 @@ or `crates/app/src/`.
 ### releases.rs (15) — P 2, N 13
 - watchlist_list → `core::db::watchlist_rows` · watchlist_toggle → `core::writes::watchlist_toggle` (P)
 - get_game_releases, igdb_set_creds, igdb_test_creds, release_check_hearted, releases_notify_test, releases_status, tmdb_search, tmdb_set_key, tmdb_test_key, tmdb_test_saved_key, tmdb_upcoming, watchlist_check_notifications, watchlist_set_notify → N
-- **Updated 2026-12-24 wave 1 (`1527e66`):** core `releases::upcoming_for_month` (TMDB discover movie+tv; live **200 rows Dec 2026**) + app `releases::merge_upcoming` (dedupe, tracked flag, TBA tail) landed — **not wired to the Calendar UI yet**. Counts unchanged (`tmdb_upcoming` stays N).
+- **Updated 2026-12-24 wave 2a:** core `releases::upcoming_for_month` (TMDB discover movie+tv; live **200 rows Dec 2026**) + app `releases::merge_upcoming` (dedupe, tracked flag, TBA tail) landed earlier; **wave 2a added** core `releases::upcoming_popular_for_month` (POPULAR-only: `sort_by=popularity.desc` + `vote_count.gte`, capped movie 30 / tv 20) which now **backs the Calendar's all-releases list** (fetched off-thread, cached per month), merged with the watchlist via `merge_upcoming`; `releases::group`/`merge_upcoming` now sort **tracked before untracked** within a day. Counts unchanged (`tmdb_upcoming` stays N).
 
 ### rss_watch.rs (9) — N 9
 - rss_download_item, rss_feed_add, rss_feed_remove, rss_feed_set_auto_download, rss_feed_set_enabled, rss_feeds_list, rss_items_list, rss_poll_now, rss_status → N
@@ -281,7 +305,7 @@ or `crates/app/src/`.
 - subtitle_state, subtitle_toggle → N (mpv-side deferred to MP3)
 
 ### theme.rs (2) — N 2
-- theme_get, theme_set → N — **but core now carries 11 `ThemeId` palettes + a JSON prefs store + an ungated `save_theme` write path (`0875165`, 2026-12-24 wave 1); not wired to the Settings UI yet** (label stays N — **bucket count unchanged**; GPUI previously fixed navy — `settings::UNPORTED_THEMES`)
+- theme_get, theme_set → N — **but core now carries 11 `ThemeId` palettes + a JSON prefs store + an ungated `save_theme` write path**; **wired in the Settings UI (wave 2b): an 11-swatch picker** (`settings::save_theme` + `theme::set_active`, applied at startup) (label stays N — **bucket count unchanged**; GPUI previously fixed navy — `settings::UNPORTED_THEMES`)
 
 ### tmdbrec.rs (2) — N 2
 - tmdb_rec_list, tmdb_rec_seeds → N
@@ -322,30 +346,31 @@ or `crates/app/src/`.
   **paints its picture** (audio **and** video; `PlayerSession::poll` best-effort,
   `video_active` shows a `WS_VISIBLE` child on load) — the earlier "audio only" gap is
   closed.
-- **Wave-1 code landed, not wired to the UI (2026-12-24).** Four things exist in core
-  but are **not yet reachable from the UI** — do not file the current UI as a defect
-  for them:
-  - **Themes** (`0875165`): 11 `ThemeId` palettes (contrast-tested) + a JSON prefs
-    store (`%APPDATA%/media-hub/gpui-prefs.json`) + an ungated `save_source_priority` /
-    `save_theme` / `save_source_domain`; no Settings-UI picker yet (wave 2).
-  - **Catalog / Calendar / autofetch** (`1527e66`): `nepu::catalog_tabs` (Movies /
-    Series / Cartoons cat 3 / 4K cat 31 / 3D cat 32) + `catalog_filters` (Sort/Quality/
-    Genre) + `catalog_url`; `releases::upcoming_for_month` + `merge_upcoming`;
-    `domain_probe` (`suggest_domains`/`probe_domain`/`autofetch_domains`). The **Discover
-    rebuild** (drop library + sources panes; NEPU catalog main) and the **Sources→Settings**
-    move are wave 2b.
-  - **Player model** (`e94689e`): pure `webview::player_ctrl` + `player_bar::control_strip`
-    / `prefs_rows` (WindowMode, PlayerPrefs, PlayerSessionGate, MiniPill); pill wiring is
-    in progress (wave 2a) — **not yet verified**.
+- **Wave-1 code is now wired to the UI (wave 2, 2026-12-24).** The four items below
+  landed in core in wave 1 and are **now reachable** in wave 2:
+  - **Themes:** 11 `ThemeId` palettes (contrast-tested) + a JSON prefs store
+    (`%APPDATA%/media-hub/gpui-prefs.json`) + an ungated `save_source_priority` /
+    `save_theme` / `save_source_domain`; the **Settings APPEARANCE 11-swatch picker** is
+    live (wave 2b) and the choice persists across launches.
+  - **Catalog / Calendar / autofetch:** `nepu::catalog_tabs` + `catalog_filters` +
+    `catalog_url` now back the **Discover NEPU catalog hub** (5 tabs + filters) and the
+    **Anime** catalog; `releases::upcoming_popular_for_month` backs the **Calendar**
+    all-releases list; the **Sources→Settings** move + **⟳ Autofetch** button are live
+    (wave 2b). `upcoming_for_month`/`merge_upcoming` remain.
+  - **Player model:** `webview::player_ctrl` + `player_bar::control_strip`/`prefs_rows`
+    are wired into the **player page** (control bar, ⚙ prefs, mini-pill; wave 2a,
+    live-verified).
   - **Anime section + Settings rebuild** (scrollable, priority selection, theme picker)
-    are planned, not built (wave 2b).
-- **TV / Anime / Discover catalog browse — done.** `catalog.rs` now backs a real NEPU
-  catalog browser on each tab via a **Library / NEPU catalog** toggle: `/shows`,
+    are built and live (wave 2b).
+  - **Not done:** applying the domain override to the **Movy/Cinejoy resolver** (needs a
+    `resolver_host`/core change — NEPU catalog URLs are rewritten by `apply_nepu_domain`
+    only), and the **Autofetch** button was not clicked live.
+- **Discover / Anime catalog browse — done (wave 2b).** Discover is the NEPU catalog
+  hub (5 tabs + filters); Anime has its own `/anime` catalog + feature hero; `/shows`,
   `/anime`, `/movies` each load 20 rows with a live `next_page` and **Load more**
-  appends +20 → 40 under a req-id guard (TV and Discover clicked live; Anime is the
-  identical path not clicked live). The earlier "catalog browse pending" gap is
-  **closed** (2026-12-24 closeout). The Library mode still filters local
-  `library_items` (empty for a DB with no local rows) — expected, not a defect.
+  appends +20 → 40 under a req-id guard. TV is no longer a rail destination (its
+  catalog path is retained in code, reference-only). The earlier "catalog browse
+  pending" gap is **closed**.
 - **`crates/probe` (bin `resolve_probe`) is a dev tool, not a shipped feature.**
   Modes `movy | series | diag | all`; drives the real off-screen WebView2 host to
   live-exercise the Movy resolve and NEPU series→episode descent. Not run by
