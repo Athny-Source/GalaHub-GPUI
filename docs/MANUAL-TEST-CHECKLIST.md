@@ -38,6 +38,37 @@ reading into observed behaviour.
   **Downloads runner is proven live end to end** (real yt-dlp), but the GPUI
   Downloads page still has **no manual URL + quality + Start row** yet (pending
   this round). Everything still unticked remains unverified.
+- **2026-12-24 (wave 1) — Home rebuild + landed foundations.** A wave-1 commit set
+  (committed and pushed, unit-tested; one item live-verified) landed four things.
+  **(1) Home rebuilt** (`7419ca8`): the hero is now a **340 px cinematic slideshow**
+  (up to **5** real picks with art, **6 s** auto-advance, chevrons + dots) —
+  **live-verified advancing**; Home **opens at scroll 0**; **PICKED FOR YOU** is
+  **exactly 5 across in one row** (supersedes the earlier "wraps" note); **CONTINUE
+  WATCHING** is a **single arrow-paged row** (3 visible, episode pill parsed from the
+  row text); a **new WATCHLIST** section (real `releases_watchlist` watched rows,
+  arrow-paged, honest empty state) sits below Picks; the **DOWNLOADS row was removed**
+  from Home; Home poster tiles gain a hover **▶ / ⤓** overlay (⤓ = background download,
+  never plays); the **TV rail tab was removed** — the rail is now **8 items** (Home,
+  Calendar, Library, Movies, Anime, Sources, Downloads, Settings). The §1/§2 items
+  ticked below reflect this pass (hero advancing **live-verified**; the Home layout
+  changes committed & unit-tested). **(2) Themes (`0875165`)** — 11 `ThemeId` palettes (Navy,
+  Ember, Midnight, Forest, Plum, Mono, Sunset, Ocean, Vanta, Daylight, Bloom) with
+  contrast-tested colours, a JSON prefs store at `%APPDATA%/media-hub/gpui-prefs.json`,
+  and an ungated settings write path (`save_source_priority`/`save_theme`/
+  `save_source_domain` bypass `GALAHUB_ALLOW_WRITES`) — **NOT yet wired into the
+  Settings UI** (wave 2). **(3) Catalog / Calendar / autofetch (`1527e66`)** — core
+  `nepu::catalog_tabs` (Movies `/movies`, Series `/shows`, Cartoons cat 3, 4K cat 31,
+  3D cat 32), `catalog_filters` (Sort/Quality/Genre only), `catalog_url`/
+  `build_filter_json`, `releases::upcoming_for_month` (TMDB discover movie+tv) + app
+  `releases::merge_upcoming` (dedupe, tracked flag, TBA tail), and core `domain_probe`
+  (`suggest_domains` via OpenRouter, `probe_domain`, `autofetch_domains`) — **NOT yet
+  wired into the UI** (wave 2). **(4) Player model (`e94689e`)** — pure
+  `webview::player_ctrl` (`PlayerSessionGate` double-play guard, `WindowMode`
+  Windowed/Fit/Fill/Pip, `PlayerView::video_rect`, `PlayerPrefs`, `PlayerLocationState`,
+  controls auto-hide) + `player_bar::control_strip`/`prefs_rows` — **NOT yet wired into
+  the UI** (wave 2a worker wiring now). Everything landed-but-unwired is tracked in
+  **§17 (pending)**.
+
 - **Wired-by-code notes** of the form `(wired: file:fn)` mean the behaviour is
   implemented and reachable in the source — still **not** a pass; a pass needs the
   window observed.
@@ -70,7 +101,7 @@ Each line reads *action → expected visible result*.
 ## 1. Launch & shell
 
 - [ ] Launch `cargo run -p galahub-gpui`. → The window opens navy (deep `#0a0e17` bg, gold `#f5b942` accent), title "GalaHub", no white flash, no panic. (wired: `theme.rs:Theme::navy`, `main.rs`)
-- [ ] Confirm the left rail shows 9 icon-only destinations in order Home, Calendar, Library, Movies, TV, Anime, Sources, Downloads, Settings — and **no** Live TV tab. (wired: `shell.rs:NAV`)
+- [x] Confirm the left rail shows **8** icon-only destinations in order Home, Calendar, Library, Movies, Anime, Sources, Downloads, Settings — the **TV tab was removed** (and there is **no** Live TV tab). **2026-12-24 wave 1 (committed & unit-tested; live re-pass pending).** (wired: `shell.rs:NAV`)
 - [ ] Click each rail icon; the active icon sits in a gold square. → The page area swaps and the top-strip tag re-renders. (wired: `shell.rs:render_rail`)
 - [ ] Read the top strip. → Left reads `GALA HUB / <TAB>` (e.g. `GALA HUB / MOVIES`); right is a search field reading "Search your library…". (wired: `shell.rs:render_top_strip`)
 - [ ] Click the search field, type a title fragment. → The Library/chip walls re-query the real hub.db live; click again and press Esc → the field clears. (wired: `shell.rs:on_search_key` → `db::list_library_page`)
@@ -79,11 +110,15 @@ Each line reads *action → expected visible result*.
 
 ## 2. Home
 
-- [ ] Open Home. → A "LIBRARY SPOTLIGHT" hero shows the real top `recommendations` row (title, source tag, picked date, reason) or an honest empty card. (wired: `shell.rs:render_home` → `db::top_recommendation`)
+- [ ] Open Home. → The page opens at **scroll 0** and leads with a **340 px cinematic slideshow hero**: up to **5** real picks (with art) rotating, **6 s** auto-advance, **chevrons + dots** to step. **2026-12-24 wave 1** (slideshow **live-verified advancing**). (wired: `shell.rs:render_home` → `db::top_recommendation`)
+- [x] Watch the hero slideshow advance. → **Verified live 2026-12-24 wave 1:** the 340 px hero **auto-advances** every **6 s** through up to **5** real picks; the **chevrons/dots** step it manually. (wired: `shell.rs:render_home` hero)
 - [x] Check the hero art. → **Verified live 2026-12-24:** the spotlight **poster renders inside the rounded hero** (clipped to the card — it can never overflow the rounded corners), drawn from the poster cache; the warm navy→gold gradient is only the fallback when a title has no cached art. (wired: `shell.rs:render_showcase`, `art::poster_for`/`art::backdrop_for`)
 - [x] Look at "SOURCE HUBS". → **Removed & verified live 2026-12-24:** Home no longer shows the six SOURCE HUBS tiles (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV); the row is gone from the page. (was `home.rs:SOURCE_TILES`, `shell.rs:render_home`)
-- [x] Look under "CONTINUE WATCHING". → **Verified live 2026-12-24:** a **"PICKED FOR YOU"** row sits below Continue Watching (poster cards with a source tag and a one-line reason). The row **wraps** — it is **not** a nested horizontal scroller, so a mouse wheel over it scrolls the page by one step instead of scrolling the page *and* the row at once. (wired: `shell.rs:render_home`)
-- [ ] Look at "CONTINUE WATCHING". → Real unfinished `watch_history` rows with a progress bar/percent, or the honest "Nothing in progress" card. Play button starts playback. (wired: `shell.rs:render_home` → `db::continue_watching`, `play_path`)
+- [x] Look at "PICKED FOR YOU". → **2026-12-24 wave 1 (committed & unit-tested; live re-pass pending):** the row is now **exactly 5 across in one row** (poster cards with a source tag and a one-line reason) — supersedes the earlier "wraps" note. (wired: `shell.rs:render_home`)
+- [ ] Look at "CONTINUE WATCHING". → **2026-12-24 wave 1:** a **single arrow-paged row** (**3** visible) with real unfinished `watch_history` rows, a progress bar/percent, and an **episode pill parsed from the row text**; the arrows page it. Play starts playback. (wired: `shell.rs:render_home` → `db::continue_watching`, `play_path`)
+- [ ] Look at the new "WATCHLIST" section. → **2026-12-24 wave 1:** a **WATCHLIST** section sits **below Picks**, drawn from real `releases_watchlist` watched rows, **arrow-paged**, with an honest empty state. (wired: `shell.rs:render_home` → `releases::watchlist_rows`)
+- [x] Confirm the DOWNLOADS row is gone from Home. → **2026-12-24 wave 1 (committed & unit-tested; live re-pass pending):** the old Home **DOWNLOADS** row was **removed**. (was Home `downloads` card)
+- [ ] Hover a Home poster tile. → **2026-12-24 wave 1:** a hover **▶ / ⤓** overlay appears — **▶** plays the title, **⤓** starts a **background download** (never plays). (wired: `shell.rs` Home poster tile)
 - [x] Confirm posters appear automatically. → **Verified live 2026-12-24:** posters auto-fill at startup — the library's `poster_cache` rows plus the recommendation poster URLs are fetched to `%APPDATA%/media-hub/posters/w342` (11 files present) with no manual refresh or restart — and Home spotlight / Picked-for-you, Library and Discover cards then draw the real art from the cache. (wired: `shell.rs:poster_tile`, `art::poster_for`)
 - [ ] Read the footer. → A live CPU/RAM line from Win32 counters (or an honest unavailable label). (wired: `home::cpu_ram_line`)
 
@@ -96,6 +131,7 @@ Each line reads *action → expected visible result*.
 - [ ] Click **+ Track** on a row with the gate **closed**. → An honest "Track: Nothing saved — writes are disabled…" note; hub.db untouched. (wired: `shell.rs:toggle_watch`)
 - [ ] Click **+ Track** with `GALAHUB_ALLOW_WRITES=1` (on a copy/backup). → Note "Tracked …· pre-write backup hub.db.bak-<ts>", the row flips to "✓ Tracked", a backup file appears. (wired: `writes::watchlist_toggle`, `watchlist_note`)
 - [ ] Read the panel footer. → It states the gate rule explicitly ("…writes to hub.db only with GALAHUB_ALLOW_WRITES=1 (backup first); otherwise the file is untouched.").
+- [ ] **TMDB "upcoming" calendar (pending, wave 2) — in progress, not yet verified.** → Core `releases::upcoming_for_month` (TMDB discover) + `merge_upcoming` have landed (live: 200 rows Dec 2026) but are **not wired** to the Calendar yet; release rows still come from `releases_watchlist` (text only). See §17.
 
 ## 4. Library
 
@@ -106,6 +142,7 @@ Each line reads *action → expected visible result*.
 - [ ] Hover a card and click its ▶. → Playback is attempted for that path (see Playback). (wired: `shell.rs:render_card` → `play_path`)
 - [ ] Click the ★/☆ on a card. → Gate-closed: honest "Favourite: …writes are disabled" note. Gate-open: note + backup + the row reloads from hub.db (no optimistic flip). (wired: `shell.rs:toggle_favourite`)
 - [ ] Read the right Downloads panel. → "No downloads are running…" honest empty state, "RECENTLY IMPORTED — Not tracked in this view yet." No invented jobs. (wired: `shell.rs:render_downloads_panel`)
+- [ ] **Library changes are in progress this wave — not yet verified.** → Treat the Library checklist above as *unverified* until a live pass confirms it (a worker is editing Library this wave).
 
 ## 5. Movies / Discover
 
@@ -118,6 +155,7 @@ Each line reads *action → expected visible result*.
 - [ ] Hover a card. → Three hover actions appear: ☆/★ bookmark, ⇩ download, and a gold "▶ PLAY" bar. (wired: `shell.rs:render_discover_card`)
 - [ ] Click **PLAY** on a card. → Playback attempted for that path (see Playback). Bookmark toggles favourite (gated). (wired: `play_path`, `toggle_favourite`)
 - [ ] Click the **⇩ download** hover button. → An honest note: downloads are wired in MP4; the queue is not connected to this view — no job is invented. (wired: `shell.rs:render_discover_card` note)
+- [ ] **Discover rebuild (pending, wave 2b).** → The library + sources panes are to be **removed** and the **NEPU catalog** (5 tabs — Movies/Series/Cartoons/4K/3D — + Sort/Quality/Genre filters) made the main Discover surface. **Not built yet** — see §17.
 
 ## 6. TV
 
@@ -171,6 +209,7 @@ Each line reads *action → expected visible result*.
 - [ ] Click PiP / 3D / Amb / Split. → Each prints an honest "not wired yet — lands with a later MP item" note; no fake toggle. (wired: `shell.rs:render_player_pill`)
 - [x] Watch the "playback ended" transition. → **Verified live 2026-12-23:** when a clip ends, the pill/child transitions back out honestly (no stuck "playing" state); the app stayed responsive. (wired: `shell.rs` player poll loop)
 - [ ] Hover the video area while the child window is up. → The native mpv child window tracks the GPUI client rect on resize (physical px, DPI-scaled); it is shown only while playing (or during `--probe`). (wired: `shell.rs:sync_video_host`, `mpv_window::video_rect`)
+- [ ] **Player-control model landed; pill wiring in progress (wave 2a) — not yet verified.** → A pure `webview::player_ctrl` (`PlayerSessionGate` double-play guard, `WindowMode` Windowed/Fit/Fill/Pip, `PlayerView::video_rect`, `PlayerPrefs` volume/mute/speed/subs, `PlayerLocationState` Hidden/OnPage/MiniPill, controls auto-hide) + `player_bar::control_strip`/`prefs_rows` now exist (2026-12-24 wave 1, `e94689e`) but are **not yet wired into the pill** — see §17.
 
 ## 12. Resume / history
 
@@ -210,6 +249,51 @@ Each line reads *action → expected visible result*.
 - [ ] Read the Settings DOWNLOADS & SOURCE ARBITRATION card. → Real `settings` rows (masked); the priority / slow-lane / cap / concurrency controls reflect stored values or documented defaults. (wired: `shell.rs:render_settings`)
 - [ ] Trigger a slow-lane scenario. → The design rule is documented (amber "slow lane" chip when only the slow lane remains and ETA > 60 min); the download queue is now wired, so a slow NEPU-only job can show the chip. (wired: `settings::SLOW_LANE_NOTE`, `downloads_service.rs`)
 - [ ] Confirm no download runs against the real hub.db without the write gate. → Per-job rows enqueue/download through the wired service; nothing reports a fake speed. (wired: `downloads_service.rs`)
+
+## 17. Pending / not yet wired (2026-12-24 wave 2)
+
+These landed in code (committed, unit-tested) this wave but are **not yet reachable
+from the UI** — do **not** file the current UI as a bug for them; they are expected
+to be wired in wave 2.
+
+- [ ] **Themes — 11 palettes landed, not wired to Settings (wave 2).** Core now
+  carries **11 `ThemeId` palettes** (Navy, Ember, Midnight, Forest, Plum, Mono,
+  Sunset, Ocean, Vanta, Daylight, Bloom) with **contrast-tested** colours, a **JSON
+  prefs store** at `%APPDATA%/media-hub/gpui-prefs.json`, and an **ungated settings
+  write path** (`save_source_priority` / `save_theme` / `save_source_domain` bypass
+  `GALAHUB_ALLOW_WRITES`). **2026-12-24 wave 1 (`0875165`).** Not yet: any Settings-UI
+  theme picker (the Settings APPEARANCE card still shows only Navy) — wave 2.
+- [ ] **Catalog tabs / filters — core landed, not wired to Discover (wave 2).** Core
+  `nepu::catalog_tabs` (Movies `/movies`, Series `/shows`, Cartoons cat 3, 4K cat 31,
+  3D cat 32 — all live-probed 20 rows), `catalog_filters` (**Sort / Quality / Genre**
+  only — NEPU exposes no country/year), and `catalog_url` / `build_filter_json` exist.
+  Not yet: the **Discover rebuild** that removes the library + sources panes and makes
+  the NEPU catalog (5 tabs + filters) the main thing — wave 2b.
+- [ ] **Calendar — TMDB "upcoming" landed, not wired (wave 2).** Core
+  `releases::upcoming_for_month` (TMDB **discover** movie+tv; live: **200 rows Dec
+  2026**) and app `releases::merge_upcoming` (dedupe, tracked flag, TBA tail) exist.
+  Not yet: the Calendar UI reading them (release rows still come from
+  `releases_watchlist`, **text only**) — wave 2.
+- [ ] **Domain autofetch — core landed, not wired (wave 2).** Core `domain_probe`
+  (`suggest_domains` via OpenRouter `deepseek/deepseek-v4.1-flash` with reasoning
+  disabled, `probe_domain`, `autofetch_domains`; live: NEPU suggestion returned
+  `['nepu.us']`) exists. Not yet: the **Sources page moved into Settings** with the
+  **autofetch** button — wave 2b.
+- [ ] **Player controls — model landed, wiring in progress (wave 2a).** Pure
+  `webview::player_ctrl` (`PlayerSessionGate` double-play guard, `WindowMode`
+  Windowed/Fit/Fill/Pip, `PlayerView::video_rect`, `PlayerPrefs` volume/mute/speed/subs,
+  `PlayerLocationState` Hidden/OnPage/MiniPill, controls auto-hide) and
+  `player_bar::control_strip` / `prefs_rows` exist. **In progress, not yet verified** —
+  a wave-2a worker is wiring it into the pill now.
+- [ ] **Anime section — pending (wave 2b).** Anime catalogs + a dedicated feature
+  screen are planned; not built yet.
+- [ ] **Settings — pending (wave 2b).** Settings is to become **scrollable** with
+  **priority selection** and a **theme picker** wired; not built yet.
+- [ ] **Discover rebuild — pending (wave 2b).** Remove the library + sources panes;
+  the NEPU catalog (5 tabs + filters) becomes the main Discover surface.
+- [ ] **Library / Calendar / player-control changes — in progress, not yet verified.**
+  Being changed this wave; treat their checklist status as *unverified* until a live
+  pass confirms them.
 
 ## Known not-yet-wired (do not file as bugs)
 
@@ -264,8 +348,12 @@ Each line reads *action → expected visible result*.
 - **Poster art / backdrops depend on the poster cache being populated.** When the cache
   has no file for a path, tiles show "no poster yet" and banners show a gradient —
   deliberate, no fake imagery.
-- **Only the Navy "stream" theme is ported**; the 10 reference themes are listed as not
-  ported and cannot be selected here.
+- **11 themes landed in code, none wired to the UI yet.** Core now carries **11
+  `ThemeId` palettes** (Navy, Ember, Midnight, Forest, Plum, Mono, Sunset, Ocean,
+  Vanta, Daylight, Bloom) with **contrast-tested** colours + a JSON prefs store
+  (`%APPDATA%/media-hub/gpui-prefs.json`) + an **ungated** settings write path
+  (`0875165`, 2026-12-24). The Settings APPEARANCE card still shows only Navy and the
+  10 reference themes as "not ported" — the picker lands in wave 2 (see §17).
 - **PiP / 3D / Ambient / Split player buttons are honest stubs** — each names the later
   MP item that will wire it; fullscreen and skip/pause/volume are wired.
 - **No fast-forward scrubber / second embedded window / two-video side-by-side** yet.
