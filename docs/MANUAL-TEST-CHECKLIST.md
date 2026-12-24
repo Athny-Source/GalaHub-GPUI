@@ -286,11 +286,14 @@ Wave 2a/2b made most of the wave-1 "landed but unwired" list reachable. What is
 **still open** after the wave-2 pass:
 
 - [ ] **Resolver-side application of the Settings domain override — partially wired.**
-  The override is **persisted** (`prefs.set_source_domain`) and, for **NEPU**, applied
-  to the shell-built catalog URLs by `apply_nepu_domain` (**host rewritten on `://nepu.us`
-  only**). Applying an override to the **Movy / Cinejoy resolver** (and to NEPU *play*
-  hrefs the resolver follows) needs a `resolver_host`/core change — **persisted;
-  resolver-side application: see WORKLOG for current state** (do **not** treat it as done).
+  The override is **persisted** (`prefs.set_source_domain`) and **now honoured by the
+  resolver** (`6a02cb8`): `resolver_host::DomainOverrides::load()` reads the prefs
+  `sources.<name>.domain` values per resolve (NEPU also falls back to the legacy hub.db
+  `nepu_domain_override`), `rewrite_host` swaps only the default host, `nepu_base`/
+  `nepu_url` apply it to NEPU browse + play hrefs, `movy::resolve_title_with_site` to the
+  Movy lane host and `cinejoy::resolve_query_with_origin` to the Cinejoy origin/Referer.
+  **Unit-tested only — not exercised live** (playback tests stopped on the owner's
+  instruction); verify on the next manual pass.
 - [ ] **Anime-hero / PiP / showcase — unit-only where marked.** The Anime feature-hero
   pick and its 6 s tick (`catalog::feature_slides`), the Library showcase 8 s tick, and
   PiP corner mode (`player_ctrl::pip_is_a_fixed_corner_rect`) are unit-tested; the
