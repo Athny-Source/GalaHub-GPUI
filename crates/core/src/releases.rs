@@ -233,6 +233,141 @@ pub fn upcoming_for_month(
     Ok(all)
 }
 
+/// Default tuning for the POPULAR all-releases feed (owner steering: no full
+/// discover dump — well-known titles only).
+pub const POPULAR_MIN_VOTES_MOVIE: u32 = 100;
+pub const POPULAR_MIN_VOTES_TV: u32 = 50;
+pub const POPULAR_MOVIE_LIMIT: u32 = 30;
+pub const POPULAR_TV_LIMIT: u32 = 20;
+
+/// Pure: parse a TMDB `/discover` body, rank rows by `popularity` (descending;
+/// a missing value sorts last), and keep the top `limit`. Rows with no id/title
+/// are dropped. Mirrors [`parse_discover`]'s defensive field handling but adds
+/// the popularity ranking the popular feed needs.
+pub fn parse_popular(json: &str, kind: &str, limit: u32) -> Result<Vec<UpcomingItem>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("parse tmdb json: {e}"))?;
+    let results = v
+        .get("results")
+        .and_then(|r| r.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut rows: Vec<(f64, UpcomingItem)> = Vec::new();
+    for r in results {
+        let id = r.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
+        let title = r
+            .get("title")
+            .or_else(|| r.get("name"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id == 0 || title.is_empty() {
+            continue;
+        }
+        let release_date = r
+            .get("release_date")
+            .or_else(|| r.get("first_air_date"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let poster_path = r
+            .get("poster_path")
+            .and_then(|p| p.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let overview = r.get("overview").and_then(|o| o.as_str()).unwrap_or("").to_string();
+        let popularity = r.get("popularity").and_then(|p| p.as_f64()).unwrap_or(0.0);
+        rows.push((
+            popularity,
+            UpcomingItem {
+                tmdb_id: id,
+                kind: kind.to_string(),
+                title,
+                release_date,
+                poster_path,
+                overview,
+            },
+        ));
+    }
+    rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(rows.into_iter().take(limit as usize).map(|(_, it)| it).collect())
+}
+
+/// Fetch one media type's POPULAR releases for the month window: `discover`
+/// sorted by `popularity.desc`, restricted to the month's `{date}.gte/lte` and
+/// `vote_count.gte = min_votes`. The top `limit` by popularity are returned.
+fn fetch_popular_kind(
+    client: &reqwest::blocking::Client,
+    api_key: &str,
+    kind: &str,
+    gte: &str,
+    lte: &str,
+    min_votes: u32,
+    limit: u32,
+) -> Result<Vec<UpcomingItem>, String> {
+    let (path, date_field) = match kind {
+        "tv" => ("/discover/tv", "first_air_date"),
+        _ => ("/discover/movie", "primary_release_date"),
+    };
+    // One page is plenty for the top-N (20 per page), so no pagination walk.
+    let url = format!(
+        "{TMDB_BASE}{path}?api_key={}&language=en-US&sort_by=popularity.desc&{field}.gte={gte}&{field}.lte={lte}&vote_count.gte={mv}&page=1",
+        urlencode(api_key),
+        field = date_field,
+        gte = urlencode(gte),
+        lte = urlencode(lte),
+        mv = min_votes,
+    );
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("TMDB {kind} request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| format!("TMDB {kind} read body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("TMDB {kind} HTTP {}: {}", status.as_u16(), short(&body)));
+    }
+    parse_popular(&body, kind, limit)
+}
+
+/// The POPULAR all-releases feed for `year`-`month`: the top `movie_limit`
+/// movies + `tv_limit` series by TMDB popularity, each with at least
+/// `min_votes` votes, both dated inside the month. This is the owner's
+/// "recognizable titles only, not a 200-row discover dump" feed. Deduped by
+/// `(kind, id)`; sorted by date then title. A blank key is an honest error.
+pub fn upcoming_popular_for_month(
+    api_key: &str,
+    year: i32,
+    month: u32,
+    min_votes: u32,
+    movie_limit: u32,
+    tv_limit: u32,
+) -> Result<Vec<UpcomingItem>, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("tmdb api key is empty".to_string());
+    }
+    let (gte, lte) = month_bounds(year, month)?;
+    let c = client()?;
+    let mut all = fetch_popular_kind(&c, key, "movie", &gte, &lte, min_votes, movie_limit)?;
+    all.extend(fetch_popular_kind(&c, key, "tv", &gte, &lte, min_votes, tv_limit)?);
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|it| seen.insert((it.kind.clone(), it.tmdb_id)));
+    all.sort_by(|a, b| {
+        let (da, db) = (a.release_date.trim(), b.release_date.trim());
+        match (da.is_empty(), db.is_empty()) {
+            (true, true) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => da
+                .cmp(db)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        }
+    });
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +436,30 @@ mod tests {
         // A row missing a title is dropped.
         let j = r#"{"results":[{"id":5,"release_date":"2026-01-01"}]}"#;
         assert!(parse_discover(j, "movie").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_popular_ranks_by_popularity_and_caps_the_limit() {
+        let body = r#"{"results":[
+            {"id":1,"title":"Low","release_date":"2026-12-01","popularity":3.0},
+            {"id":2,"title":"High","release_date":"2026-12-02","popularity":90.0},
+            {"id":3,"title":"Mid","release_date":"2026-12-03","popularity":40.0},
+            {"id":0,"title":"NoId","release_date":"2026-12-04","popularity":99.0}
+        ]}"#;
+        let items = parse_popular(body, "movie", 2).unwrap();
+        assert_eq!(items.len(), 2, "capped to the limit");
+        assert_eq!(items[0].title, "High", "highest popularity first");
+        assert_eq!(items[1].title, "Mid");
+        // No-id row is dropped even though its popularity is highest.
+        assert!(!items.iter().any(|i| i.title == "NoId"));
+        // A missing popularity sorts last.
+        let body2 = r#"{"results":[
+            {"id":1,"title":"None","release_date":"2026-12-01"},
+            {"id":2,"title":"Some","release_date":"2026-12-02","popularity":1.0}
+        ]}"#;
+        let ranked = parse_popular(body2, "movie", 5).unwrap();
+        assert_eq!(ranked[0].title, "Some");
+        assert_eq!(ranked[1].title, "None");
+        assert!(parse_popular("not json", "movie", 5).is_err());
     }
 }

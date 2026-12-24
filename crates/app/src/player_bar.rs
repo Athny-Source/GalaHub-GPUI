@@ -13,6 +13,62 @@ use std::path::PathBuf;
 
 use crate::theme;
 
+use galahub_core::mpv_ipc::MpvIpc;
+
+/// A second mpv IPC client used by the player control bar for the properties
+/// `PlayerSession` does not expose (`speed`, `mute`, `sub-visibility`,
+/// `panscan`, and the read-only `video-params/aspect`). mpv's Windows named
+/// pipe accepts multiple concurrent clients (verified live: two clients read
+/// and write the same properties), so this is a clean way to drive controls
+/// without touching the core session's private client.
+pub struct MpvCtl {
+    ipc: MpvIpc,
+}
+
+impl MpvCtl {
+    /// Connect to the session's pipe (the full `\\.\pipe\<name>` path from
+    /// `PlayerSession::pipe()`).
+    pub fn connect(pipe: &str) -> Result<MpvCtl, String> {
+        MpvIpc::connect(pipe).map(|ipc| MpvCtl { ipc })
+    }
+
+    /// `set_property volume <v>`.
+    pub fn set_volume(&mut self, v: f64) -> Result<(), String> {
+        self.ipc.set_property("volume", serde_json::json!(v))
+    }
+
+    /// `set_property mute <bool>`.
+    pub fn set_mute(&mut self, muted: bool) -> Result<(), String> {
+        self.ipc.set_property("mute", serde_json::json!(muted))
+    }
+
+    /// `set_property speed <factor>`.
+    pub fn set_speed(&mut self, speed: f64) -> Result<(), String> {
+        self.ipc.set_property("speed", serde_json::json!(speed))
+    }
+
+    /// `set_property sub-visibility <bool>`.
+    pub fn set_sub_visibility(&mut self, on: bool) -> Result<(), String> {
+        self.ipc.set_property("sub-visibility", serde_json::json!(on))
+    }
+
+    /// `set_property panscan` — 1.0 for the Fill (cover) mode, 0.0 for Fit/Windowed.
+    pub fn set_panscan(&mut self, on: bool) -> Result<(), String> {
+        self.ipc.set_property("panscan", serde_json::json!(if on { 1.0 } else { 0.0 }))
+    }
+
+    /// The current source video aspect (`video-params/aspect`), or `None` while
+    /// mpv has not reported one (a fit/fill rect then falls back to 16:9).
+    pub fn get_aspect(&mut self) -> Option<f32> {
+        self.ipc
+            .get_property("video-params/aspect")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite() && *f > 0.0)
+    }
+}
+
 /// Second step for the bar skip buttons (`±10 s`) — mirrors
 /// `galahub_core::player::SKIP_SECS`.
 pub const SKIP_SECS: f64 = 10.0;

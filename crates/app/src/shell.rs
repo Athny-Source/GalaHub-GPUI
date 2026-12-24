@@ -41,8 +41,9 @@ use galahub_core::twitch;
 use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Render, StatefulInteractiveElement as _,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Render,
+    ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement as _,
     Styled, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, relative,
 };
 
@@ -64,7 +65,13 @@ use crate::webview::{self, WebviewHost, WebviewOpts};
 use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::player_bar;
+use crate::player_bar::{ControlAction, MpvCtl};
 use crate::theme::{self, Theme};
+use crate::webview::player_ctrl::{
+    self, Decision, PlayerLayout, PlayerLocation, PlayerLocationState, PlayerPrefs,
+    PlayerSessionGate, PlayerView, WindowMode,
+};
+use galahub_core::releases::UpcomingItem;
 
 pub const TITLE: &str = "GalaHub";
 /// Tag shown at the left of every page top strip.
@@ -285,6 +292,14 @@ fn is_direct_target(path: &str, file_exists: bool) -> bool {
     sources_ui::is_direct_url(Some(path)) || (file_exists && !path.trim().is_empty())
 }
 
+/// Whether a library row's title is worth a TMDB poster lookup: a real title,
+/// not junk like "Untitled file" / "Video stream" (those keep the honest
+/// "no poster yet" placeholder tile).
+fn library_poster_searchable(title: &str) -> bool {
+    let q = titles::search_query(title);
+    !q.is_empty() && q != titles::UNTITLED_FILE && q != titles::VIDEO_STREAM
+}
+
 /// Whether a `YYYY-MM-DD` release date falls in `(y, m)` (L5). A blank or
 /// malformed date (a TBA row that belongs to no month) is kept visible, so the
 /// calendar's month filter never silently drops undated rows.
@@ -317,6 +332,18 @@ pub const RESOLVER_LIVE_NOTE: &str =
 // first frame. The old 40 ticks (10 s) expired first, so `player_playing` never
 // flipped true and the video child stayed hidden even though mpv did play.
 const PLAYER_LOOP_IDLE_GRACE_TICKS: u32 = 600; // 600 × 250 ms = 150 s
+
+/// Height (logical px) of the player control bar at the bottom of the player
+/// view — the strip `PlayerLayout` reserves for the video child window.
+const PLAYER_BAR_H: f32 = 72.0;
+/// The Library showcase ("FROM YOUR LIBRARY") auto-rotate interval.
+const SHOWCASE_INTERVAL_SECS: u64 = 8;
+/// Cap on the one-shot library poster fill (bounded network lookups).
+const LIBRARY_POSTER_FILL_MAX: usize = 60;
+/// Vertical space (logical px) the player's ⚙ settings panel needs above the
+/// control bar; the mpv child window is shrunk by this while it is open so the
+/// panel (GPUI, below the child) is not covered by the video.
+const PLAYER_SETTINGS_RESERVE_H: f32 = 286.0;
 
 /// MP2: the win32 child window that hosts mpv's video output. `Pending` until
 /// the first render reads the GPUI window's HWND; `Failed` carries the honest
@@ -572,6 +599,44 @@ pub struct AppView {
     /// What an in-flight resolve is for: play the winner, or enqueue it as a
     /// background download (the poster ⤓ overlay). One resolve at a time.
     resolve_mode: ResolveMode,
+    // ── Wave 2a: player controls (feedback 7/8/9) ──
+    /// Item 7 — collapses a duplicate same-target load (the double-click guard).
+    player_gate: PlayerSessionGate,
+    /// Item 8 — the player window mode + fullscreen flag driving the video rect.
+    player_view: PlayerView,
+    /// Item 8 — the live player preferences (volume/mute/speed/subtitles/tracks).
+    player_prefs: PlayerPrefs,
+    /// Item 9 — the route-change location machine (OnPage / MiniPill / Hidden).
+    player_location: PlayerLocationState,
+    /// Item 8 — whether the ⚙ settings panel is open.
+    player_settings_open: bool,
+    /// Item 8 — seconds since the last pointer move over the player view (auto-hide).
+    player_mouse_idle: f32,
+    /// The page to return to when the player view's ◀ Back is pressed.
+    player_return_page: &'static str,
+    /// The last mpv-reported video aspect (fit/fill rects); `None` until known.
+    video_aspect: Option<f32>,
+    /// A second mpv IPC client for the properties `PlayerSession` cannot set
+    /// (speed/mute/sub-visibility/panscan/aspect). Rebuilt per session.
+    player_ctl: Option<MpvCtl>,
+    // ── Wave 2a: Library ──
+    /// Resolved TMDB poster URLs per library path (no hub.db write) so a titled
+    /// local row without a `poster_cache` row still shows real art.
+    library_poster_urls: HashMap<String, String>,
+    /// Whether the one-shot library poster fill has been started.
+    library_posters_started: bool,
+    /// Library showcase auto-rotate generation guard + started flag (8 s loop).
+    showcase_gen: u64,
+    showcase_timer_started: bool,
+    // ── Wave 2a: Calendar all-releases ──
+    /// TMDB upcoming-for-month cache, keyed by `(year, month)`.
+    cal_upcoming: HashMap<(i32, u32), Result<Vec<UpcomingItem>, String>>,
+    /// The month currently being fetched (guards a duplicate fetch).
+    cal_upcoming_loading: Option<(i32, u32)>,
+    /// Honest loading/error note for the all-releases fetch.
+    cal_upcoming_note: Option<String>,
+    /// Scroll handle for the release list (drives the month flip at the bounds).
+    cal_scroll: ScrollHandle,
 }
 
 /// Why the shared resolver is running — decides what `resolve_finished` does
@@ -717,10 +782,28 @@ impl AppView {
             home_hover: None,
             home_epoch: 0,
             resolve_mode: ResolveMode::Play,
+            player_gate: PlayerSessionGate::new(),
+            player_view: PlayerView::windowed(),
+            player_prefs: PlayerPrefs::default(),
+            player_location: PlayerLocationState::new(),
+            player_settings_open: false,
+            player_mouse_idle: 0.0,
+            player_return_page: "home",
+            video_aspect: None,
+            player_ctl: None,
+            library_poster_urls: HashMap::new(),
+            library_posters_started: false,
+            showcase_gen: 0,
+            showcase_timer_started: false,
+            cal_upcoming: HashMap::new(),
+            cal_upcoming_loading: None,
+            cal_upcoming_note: None,
+            cal_scroll: ScrollHandle::new(),
         };
         view.load();
         view.ensure_posters(cx);
         view.ensure_release_posters(cx);
+        view.ensure_library_posters(cx);
         view
     }
 
@@ -778,14 +861,30 @@ impl AppView {
         };
         let size = window.viewport_size();
         let scale = window.scale_factor();
-        // `viewport_size()` is LOGICAL px; `video_rect` (like `webview::content_rect`)
-        // lays out in PHYSICAL px and multiplies the rail/top/bar by `scale`.
-        // Passing the logical width made the child window 1/scale of its intended
-        // size at >100% DPI (measured: 1089x321 on a 300% display instead of
-        // 3652x1611) — the tiny corner video seen live.
-        let phys_w = size.width.as_f32() * scale;
-        let phys_h = size.height.as_f32() * scale;
-        let rect = mpv_window::video_rect(phys_w, phys_h, scale);
+        // Item 8: the child geometry comes from the pure `PlayerView::video_rect`
+        // (Windowed/Fit/Fill/Pip/fullscreen) instead of the old fixed rect.
+        // `viewport_size()` is LOGICAL px; `video_rect` lays out in PHYSICAL px
+        // (it multiplies the rail/top/bar by `scale` internally).
+        let layout = PlayerLayout::default();
+        let vr = self.player_view.video_rect(
+            size.width.as_f32(),
+            size.height.as_f32(),
+            scale,
+            self.video_aspect,
+            layout,
+        );
+        let mut rect = mpv_window::Rect { x: vr.x, y: vr.y, w: vr.w, h: vr.h };
+        // In fullscreen the child covers the whole window, hiding the control
+        // bar (native child draws above GPUI). Reserve the bar strip while the
+        // controls are visible so they stay reachable.
+        if self.player_view.fullscreen && self.player_controls_visible() {
+            rect.h = (rect.h - layout.bar_h * scale).max(1.0);
+        }
+        // The ⚙ settings panel is GPUI painted just above the bar; shrink the
+        // child by its height while it is open so the panel is not covered.
+        if self.player_settings_open {
+            rect.h = (rect.h - PLAYER_SETTINGS_RESERVE_H * scale).max(1.0);
+        }
         let pixels = rect.to_pixels();
         if self.video_placed != Some(pixels) {
             if let Err(e) = host.set_rect(rect) {
@@ -795,8 +894,12 @@ impl AppView {
             }
             self.video_placed = Some(pixels);
         }
-        // Visible while a load is active, actually playing, or during the probe.
-        let want = self.video_active || self.player_playing || self.video_probe_secs.is_some();
+        // Visible only while a load is active AND the player route is showing
+        // (on any other route the video collapses to the mini pill), or during
+        // the probe.
+        let on_player_route = self.page == "player";
+        let want = ((self.video_active || self.player_playing) && on_player_route)
+            || self.video_probe_secs.is_some();
         let visible = match &self.video_host {
             VideoHost::Ready(h) => h.is_visible(),
             _ => false,
@@ -932,10 +1035,174 @@ impl AppView {
     }
 
     fn showcase_count(&self) -> usize {
-        match &self.library {
-            Ok(items) => library::showcase_candidates(items).len(),
-            Err(_) => 0,
+        self.showcase_items().len()
+    }
+
+    /// Whether a library path already has real art on disk (poster/backdrop from
+    /// the hub.db cache, local extracted art, or a resolved TMDB URL).
+    fn item_has_art(&self, path: &str) -> bool {
+        art::poster_for(&self.art_keys, &self.art_root, path).is_some()
+            || art::backdrop_for(&self.art_keys, &self.art_root, path).is_some()
+            || art::local_art_file(&self.art_root, path).is_some()
+            || self
+                .library_poster_urls
+                .get(path)
+                .and_then(|u| art::poster_for_url(&self.art_root, u))
+                .is_some()
+    }
+
+    /// The Library showcase candidates: the library's movies that already have
+    /// art (the owner: rotate through items that HAVE art); if none have art yet
+    /// the full movie list is used so the banner still shows a real item.
+    fn showcase_items(&self) -> Vec<LibraryItem> {
+        let items = match &self.library {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        let cands = library::showcase_candidates(items);
+        let with_art: Vec<LibraryItem> = cands
+            .iter()
+            .filter(|i| self.item_has_art(&i.path))
+            .map(|i| (**i).clone())
+            .collect();
+        // Prefer items with art; but if fewer than two have art the banner would
+        // never rotate (the owner asked for a rotating showcase), so fall back to
+        // the full real movie list.
+        if with_art.len() >= 2 {
+            with_art
+        } else {
+            cands.iter().map(|i| (**i).clone()).collect()
         }
+    }
+
+    /// One-shot startup poster fill for LIBRARY items: a titled local/stream row
+    /// with no art is looked up on TMDB by title and its w342 poster downloaded
+    /// into the on-disk store (no hub.db write). The resolved path -> URL map
+    /// lets the Library tiles render it via `art::poster_for_url`. Junk names
+    /// ("Untitled file" / "Video stream") keep the honest "no poster yet" tile.
+    fn ensure_library_posters(&mut self, cx: &mut Context<Self>) {
+        if self.library_posters_started {
+            return;
+        }
+        self.library_posters_started = true;
+        if !self.tmdb_key_set() {
+            return;
+        }
+        let key = self
+            .settings_map
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get("tmdb_api_key"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
+        let dir = match paths::default_db_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            Some(d) => d,
+            None => return,
+        };
+        let items: Vec<(String, String)> = match &self.library {
+            Ok(v) => v
+                .iter()
+                .filter(|i| !self.item_has_art(&i.path) && library_poster_searchable(&i.title))
+                .take(LIBRARY_POSTER_FILL_MAX)
+                .map(|i| (i.path.clone(), i.title.clone()))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if items.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let fetched = cx.background_spawn(async move {
+                let mut out: Vec<(String, String)> = Vec::new();
+                let mut pf: Vec<poster_store::PrefetchItem> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for (path, title) in items {
+                    let u = posters::tmdb_poster_url_for_title(&title, &key)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    if u.is_empty() {
+                        continue;
+                    }
+                    if let Some(k) = poster_store::key_from_url(&u) {
+                        if seen.insert(k.clone()) {
+                            pf.push(poster_store::PrefetchItem {
+                                key: k,
+                                kind: poster_store::ArtKind::Poster,
+                                url: u.clone(),
+                            });
+                        }
+                    }
+                    out.push((path, u));
+                }
+                if !pf.is_empty() {
+                    if let Ok(idx) = poster_store::ArtIndex::open(
+                        &poster_store::index_db_path(&dir),
+                        &poster_store::posters_root(&dir),
+                    ) {
+                        let _ = poster_store::prefetch(
+                            &idx,
+                            &pf,
+                            poster_store::DEFAULT_WORKERS,
+                            poster_store::now(),
+                        );
+                    }
+                }
+                out
+            });
+            let pairs = fetched.await;
+            let _ = this.update(cx, |view, cx| {
+                for (p, u) in pairs {
+                    if !u.is_empty() {
+                        view.library_poster_urls.insert(p, u);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Item 3: start the 8 s Library showcase auto-rotate (generation-guarded so
+    /// leaving Library stops the loop). Called on entering the Library route.
+    fn ensure_showcase_timer(&mut self, cx: &mut Context<Self>) {
+        if self.showcase_timer_started {
+            return;
+        }
+        self.showcase_timer_started = true;
+        self.showcase_gen = self.showcase_gen.wrapping_add(1);
+        let gen_id = self.showcase_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(SHOWCASE_INTERVAL_SECS))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.showcase_tick(gen_id, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One auto-rotate tick: advance the showcase, stop if the route changed.
+    fn showcase_tick(&mut self, gen_id: u64, cx: &mut Context<Self>) -> bool {
+        if gen_id != self.showcase_gen {
+            return false;
+        }
+        if self.page != "library" {
+            self.showcase_timer_started = false;
+            return false;
+        }
+        self.showcase.next();
+        cx.notify();
+        true
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -1039,7 +1306,7 @@ impl AppView {
                         d.text_color(t.text_dim).hover(|s| s.bg(t.hover_bg).text_color(t.text))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = id;
+                        this.goto_page(id, cx);
                         this.discover_hover = None;
                         this.discover_note = None;
                         this.settings_note = None;
@@ -1077,12 +1344,16 @@ impl AppView {
     /// `db::list_library_page`, Esc clears).
     fn render_top_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let active_label = NAV
-            .iter()
-            .find(|n| n.id == self.page)
-            .map(|n| n.label)
-            .or_else(|| sources_ui::source_tag(self.page))
-            .unwrap_or("");
+        let active_label = if self.page == "player" {
+            "Now Playing"
+        } else {
+            NAV
+                .iter()
+                .find(|n| n.id == self.page)
+                .map(|n| n.label)
+                .or_else(|| sources_ui::source_tag(self.page))
+                .unwrap_or("")
+        };
         let focused = self.search_focus.is_focused(window);
         let empty = self.search.is_empty();
         let shown = if empty { "Search your library…".to_string() } else { self.search.clone() };
@@ -1138,18 +1409,15 @@ impl AppView {
             .into_any_element()
     }
 
-    /// The floating navy/gold now-playing pill (MP3b). Paints only while
-    /// something actually plays and the pointer has not been idle over it for
-    /// `theme::PLAYER_IDLE_HIDE_SECS`; with no live player it is `None`.
-    ///
-    /// Every control is honest: the ±10 s / play-pause / volume buttons drive
-    /// the real `PlayerSession`, the progress line and `mm:ss` labels come from
-    /// the last poll, and the extra buttons (PiP / 3D / Ambient / Split) say
-    /// which item will wire them instead of faking a toggle. Fullscreen is wired
-    /// to the real window.
+    /// The floating "Now playing" mini pill (items 8/9). On any route OTHER than
+    /// the player view, an active playback collapses to this pill (the full
+    /// video child is hidden). Clicking it returns to the player view. With no
+    /// active playback, or while on the player route, it renders `None`.
     fn render_player_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme.clone();
-        if !self.player_idle.visible(self.player_playing) {
+        // Item 9: the full video (with its control bar) is the player route; the
+        // pill only appears on every other route while something is playing.
+        if self.player_location.location() != PlayerLocation::MiniPill {
             return None;
         }
         let st = self.player_state.clone();
@@ -1160,13 +1428,10 @@ impl AppView {
         let pos = st.as_ref().map(|s| s.position).unwrap_or(f64::NAN);
         let dur = st.as_ref().map(|s| s.duration).unwrap_or(f64::NAN);
         let paused = st.as_ref().map(|s| s.paused).unwrap_or(false);
-        let vol = st.as_ref().map(|s| s.volume).unwrap_or(f64::NAN);
-        let prog = st.as_ref().map(|s| s.progress()).unwrap_or(0.0) as f32;
 
         let sk = player_bar::SKIP_SECS;
-        let vs = player_bar::VOLUME_STEP;
 
-        // A round icon button in the pill (honest: each has a real handler).
+        // A round icon button in the pill (each has a real handler).
         let icon_btn = |id: (&'static str, usize), glyph: &'static str| {
             div()
                 .id(id)
@@ -1201,13 +1466,18 @@ impl AppView {
             .border_color(t.border_strong)
             .text_size(px(theme::TEXT_UI))
             .text_color(t.text)
-            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, _window, _cx| {
-                this.player_idle.pointer_over_bar();
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.accent))
+            // Clicking the pill returns to the player view with the full video.
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.goto_page("player", cx);
+                this.player_mouse_idle = 0.0;
+                cx.notify();
             }))
             .child(div().text_color(t.accent).child("▶"))
             .child(
                 div()
-                    .max_w(px(180.))
+                    .max_w(px(200.))
                     .overflow_hidden()
                     .text_color(t.text)
                     .child(title),
@@ -1227,77 +1497,35 @@ impl AppView {
                 icon_btn(("pb-fwd", 2), "⏭")
                     .on_click(cx.listener(move |this, _, _, cx| this.player_seek(sk, cx))),
             )
-            // Progress line + mm:ss labels
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(140.))
-                            .h(px(4.))
-                            .rounded(px(theme::RADIUS_PILL))
-                            .bg(t.bg4)
-                            .child(
-                                div()
-                                    .w(relative(prog))
-                                    .h(px(4.))
-                                    .rounded(px(theme::RADIUS_PILL))
-                                    .bg(t.accent),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_TAG))
-                            .text_color(t.text_dim)
-                            .child(format!(
-                                "{} / {}",
-                                player_bar::elapsed_label(pos),
-                                player_bar::fmt_time(dur)
-                            )),
-                    ),
-            )
-            // Volume down / up
-            .child(
-                icon_btn(("pb-voldn", 3), "−")
-                    .on_click(cx.listener(move |this, _, _, cx| this.player_volume(-vs, cx))),
-            )
-            .child(
-                div()
-                    .w(px(40.))
                     .text_size(px(theme::TEXT_TAG))
                     .text_color(t.text_dim)
-                    .child(if vol.is_finite() { format!("vol {}", vol.round() as i64) } else { "vol --".into() }),
+                    .child(format!(
+                        "{} / {}",
+                        player_bar::elapsed_label(pos),
+                        player_bar::fmt_time(dur)
+                    )),
             )
-            .child(
-                icon_btn(("pb-volup", 4), "+")
-                    .on_click(cx.listener(move |this, _, _, cx| this.player_volume(vs, cx))),
-            )
-            // Wired fullscreen.
-            .child(icon_btn(("pb-full", 5), "⛶").on_click(cx.listener(|_this, _, window, _cx| {
+            // Fullscreen (wired to the real window) + return-to-player hint.
+            .child(icon_btn(("pb-full", 5), "⛶").on_click(cx.listener(|this, _, window, cx| {
+                this.player_view.toggle_fullscreen();
+                this.goto_page("player", cx);
                 window.toggle_fullscreen();
-            })))
-            // Honest not-yet-wired buttons (each names the item that lands it).
-            // A1-06: 1–2 glyph labels only — the button is a fixed 30px circle,
-            // so multi-char words like "Split" overflowed/clipped.
-            .child(icon_btn(("pb-pip", 6), "◱").on_click(cx.listener(|this, _, _, cx| {
-                this.player_note = Some("Picture-in-Picture needs a dedicated child-window mode (later MP item) — not wired yet.".into());
                 cx.notify();
             })))
-            .child(icon_btn(("pb-3d", 7), "3D").on_click(cx.listener(|this, _, _, cx| {
-                this.player_note = Some("3D output lands with the mpv display filters (later MP item) — not wired yet.".into());
-                cx.notify();
-            })))
-            .child(icon_btn(("pb-amb", 8), "◐").on_click(cx.listener(|this, _, _, cx| {
-                this.player_note = Some("Ambient lighting lands with the native backdrop effect (later MP item) — not wired yet.".into());
-                cx.notify();
-            })))
-            .child(icon_btn(("pb-split", 9), "◫").on_click(cx.listener(|this, _, _, cx| {
-                this.player_note = Some("Split view needs a second embedded child window (later MP item) — not wired yet.".into());
-                cx.notify();
-            })));
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.accent)
+                    .child("⤢ Player"),
+            );
 
         Some(pill.into_any_element())
     }
@@ -1321,15 +1549,22 @@ impl AppView {
         label: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // Item 7: collapse a duplicate load of the SAME target (a double-click
+        // that would otherwise start a second playback on top of the first).
+        if self.player_gate.request(&path) == Decision::IgnoreDuplicate {
+            return;
+        }
         self.player_label = label;
         let exe = player_bar::mpv_exe_path();
         if !exe.is_file() {
             if let Some(mut s) = self.player.take() {
                 s.quit();
             }
+            self.player_ctl = None;
             self.player_state = None;
             self.player_playing = false;
             self.video_active = false;
+            self.player_gate.on_stopped();
             if let VideoHost::Ready(h) = &self.video_host {
                 h.hide();
             }
@@ -1344,19 +1579,28 @@ impl AppView {
         };
         let prefs = MediaPrefs::default();
         let mut session = match self.player.take() {
-            Some(s) => s,
+            Some(s) => {
+                self.player_ctl = None;
+                s
+            }
             None => match PlayerSession::spawn(&exe, &wid, &prefs) {
                 Ok(s) => s,
                 Err(e) => {
+                    self.player_ctl = None;
                     self.player_state = None;
                     self.player_playing = false;
                     self.video_active = false;
+                    self.player_gate.on_stopped();
                     self.player_note = Some(format!("mpv: {e}"));
                     cx.notify();
                     return;
                 }
             },
         };
+        // A second IPC client drives the properties the session's own private
+        // client cannot (speed/mute/sub-visibility/panscan/aspect). mpv's
+        // Windows named pipe accepts multiple concurrent clients (verified).
+        self.player_ctl = MpvCtl::connect(session.pipe()).ok();
         let hdr = headers.as_deref().filter(|h| !h.trim().is_empty());
         if let Some(l) = self.player_label.clone() {
             let _ = session.set_media_title(&l);
@@ -1364,6 +1608,7 @@ impl AppView {
         if let Err(e) = session.load_with_headers(&path, hdr) {
             self.player_note = Some(format!("load failed: {e}"));
             self.player = Some(session);
+            self.player_gate.on_stopped();
             cx.notify();
             return;
         }
@@ -1378,7 +1623,17 @@ impl AppView {
         self.player_history_written = false;
         self.player_idle_ticks = 0;
         self.player_idle.pointer_over_bar();
+        self.player_mouse_idle = 0.0;
         self.player_note = None;
+        // Item 9: a playback opens the player view; remember where to return.
+        if self.page != "player" {
+            self.player_return_page = self.page;
+        }
+        self.page = "player";
+        self.player_location.set_playing(true);
+        self.player_location.on_route_change(true);
+        // Apply the current prefs to the fresh session (mpv starts at defaults).
+        self.player_apply_prefs();
         self.ensure_player_tick(cx);
         cx.notify();
     }
@@ -2568,6 +2823,9 @@ impl AppView {
     /// property values.
     fn player_tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.player_idle.tick(0.25);
+        // Item 8: advance the control auto-hide clock (reset by a pointer move
+        // over the player view).
+        self.player_mouse_idle += 0.25;
         if self.player.is_none() {
             self.player_tick_started = false;
             return false;
@@ -2586,6 +2844,22 @@ impl AppView {
                     self.player_idle_ticks = 0;
                 } else {
                     self.player_idle_ticks = self.player_idle_ticks.saturating_add(1);
+                }
+                // Item 7: playback actually began — release the duplicate guard.
+                if now && !was {
+                    self.player_gate.on_loaded();
+                    // Keep the prefs in sync with what mpv really reports.
+                    if st.volume.is_finite() {
+                        self.player_prefs.volume = st.volume as f32;
+                    }
+                }
+                // Item 8: read the source aspect for the fit/fill rects.
+                if now {
+                    if let Some(ctl) = self.player_ctl.as_mut() {
+                        if let Some(a) = ctl.get_aspect() {
+                            self.video_aspect = Some(a);
+                        }
+                    }
                 }
                 if now && !self.player_history_written {
                     self.player_history_written = true;
@@ -2615,6 +2889,8 @@ impl AppView {
                         h.hide();
                     }
                     self.player_idle.hide_now(); // hide the pill at once
+                    self.player_gate.on_stopped();
+                    self.player_ctl = None;
                     self.player_note = Some(ended);
                     cx.notify();
                     self.player_tick_started = false;
@@ -2634,6 +2910,8 @@ impl AppView {
                     if let VideoHost::Ready(h) = &self.video_host {
                         h.hide();
                     }
+                    self.player_gate.on_stopped();
+                    self.player_ctl = None;
                     self.player_note =
                         Some("Playback did not start (mpv stayed idle) — the source may be offline.".into());
                     cx.notify();
@@ -2742,15 +3020,487 @@ impl AppView {
     }
 
     fn player_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        // A volume-up also unmutes (matches the settings "Vol +").
+        if delta > 0.0 && self.player_prefs.muted {
+            self.player_prefs.muted = false;
+            if let Some(ctl) = self.player_ctl.as_mut() {
+                let _ = ctl.set_mute(false);
+            }
+        }
         if let Some(s) = self.player.as_mut() {
             match s.nudge_volume(delta) {
                 Ok(v) => {
                     if let Some(st) = self.player_state.as_mut() {
                         st.volume = player_bar::clamp_volume(v);
                     }
+                    if v.is_finite() {
+                        self.player_prefs.volume = v as f32;
+                    }
                 }
                 Err(e) => self.player_note = Some(format!("volume: {e}")),
             }
+        }
+        cx.notify();
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Wave 2a: the player view (feedback 7/8/9)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Push the current [`PlayerPrefs`]/mode onto the live mpv session: speed,
+    /// mute, sub-visibility and panscan go through the second IPC client
+    /// ([`MpvCtl`]); volume/mute fall back to the session's own client when the
+    /// control client could not connect. Every call is best-effort (a dead pipe
+    /// never panics) — the state is honest regardless.
+    fn player_apply_prefs(&mut self) {
+        let vol = self.player_prefs.volume as f64;
+        let muted = self.player_prefs.muted;
+        let speed = self.player_prefs.speed as f64;
+        let subs = self.player_prefs.subtitles;
+        let fill = matches!(self.player_view.mode, WindowMode::Fill);
+        if let Some(ctl) = self.player_ctl.as_mut() {
+            let _ = ctl.set_volume(vol);
+            let _ = ctl.set_mute(muted);
+            let _ = ctl.set_speed(speed);
+            let _ = ctl.set_sub_visibility(subs);
+            let _ = ctl.set_panscan(fill);
+        } else if let Some(s) = self.player.as_mut() {
+            let _ = s.set_volume(if muted { 0.0 } else { vol });
+        }
+    }
+
+    /// Push a volume/mute change (prefs already updated) onto mpv and the cached
+    /// state.
+    fn player_apply_volume(&mut self, cx: &mut Context<Self>) {
+        let vol = self.player_prefs.volume as f64;
+        let muted = self.player_prefs.muted;
+        if let Some(ctl) = self.player_ctl.as_mut() {
+            let _ = ctl.set_volume(vol);
+            let _ = ctl.set_mute(muted);
+        } else if let Some(s) = self.player.as_mut() {
+            let _ = s.set_volume(if muted { 0.0 } else { vol });
+        }
+        if let Some(st) = self.player_state.as_mut() {
+            st.volume = if muted { 0.0 } else { vol };
+        }
+        cx.notify();
+    }
+
+    /// Push the current window mode's panscan (Fill = cover) onto mpv.
+    fn player_apply_panscan(&mut self) {
+        let fill = matches!(self.player_view.mode, WindowMode::Fill);
+        if let Some(ctl) = self.player_ctl.as_mut() {
+            let _ = ctl.set_panscan(fill);
+        }
+    }
+
+    /// Item 8: whether the control bar should be visible right now — the pure
+    /// [`player_ctrl::controls_visible`] rule (auto-hide after
+    /// `CONTROLS_HIDE_AFTER` of pointer idle while playing; always up while
+    /// paused or while the settings panel is open).
+    fn player_controls_visible(&self) -> bool {
+        if self.player_settings_open {
+            return true;
+        }
+        let paused = self.player_state.as_ref().map(|s| s.paused).unwrap_or(false);
+        let active = self.player_playing || self.player.is_some();
+        if !active {
+            return false;
+        }
+        if paused {
+            return true;
+        }
+        // Auto-hide once the pointer has been idle over the player: the shared
+        // theme rule (`IdleHide`) AND the pure player_ctrl rule (same threshold,
+        // driven by the same clock) must both say "show".
+        self.player_idle.visible(true)
+            && player_ctrl::controls_visible(active, paused, Duration::from_secs_f32(self.player_mouse_idle))
+    }
+
+    /// Fully stop playback: quit the mpv session, drop the control client, clear
+    /// every playback flag and release the duplicate gate. Safe to call with no
+    /// session.
+    fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut s) = self.player.take() {
+            s.quit();
+        }
+        self.player_ctl = None;
+        self.player_state = None;
+        self.player_playing = false;
+        self.video_active = false;
+        self.player_history_written = false;
+        self.player_tick_started = false;
+        self.player_gate.on_stopped();
+        self.player_location.set_playing(false);
+        if let VideoHost::Ready(h) = &self.video_host {
+            h.hide();
+        }
+        self.player_idle.hide_now();
+        cx.notify();
+    }
+
+    /// Item 8: the control bar's ◀ Back — stop playback, leave the player view
+    /// and return to the page playback started from.
+    fn player_back(&mut self, cx: &mut Context<Self>) {
+        let target = self.player_return_page;
+        self.stop_playback(cx);
+        self.player_settings_open = false;
+        self.page = target;
+        self.player_location.on_route_change(false);
+        cx.notify();
+    }
+
+    /// Item 8: dispatch one control-strip button.
+    fn player_control(&mut self, action: ControlAction, window: &mut Window, cx: &mut Context<Self>) {
+        // Any explicit control interaction keeps the bar awake.
+        self.player_mouse_idle = 0.0;
+        match action {
+            ControlAction::Back => self.player_back(cx),
+            ControlAction::TogglePlay => self.player_toggle_pause(cx),
+            ControlAction::SkipBack => self.player_seek(-player_bar::SKIP_SECS, cx),
+            ControlAction::SkipForward => self.player_seek(player_bar::SKIP_SECS, cx),
+            ControlAction::VolumeDown => self.player_volume(-player_bar::VOLUME_STEP, cx),
+            ControlAction::VolumeUp => self.player_volume(player_bar::VOLUME_STEP, cx),
+            ControlAction::OpenSettings => {
+                self.player_settings_open = !self.player_settings_open;
+                cx.notify();
+            }
+            ControlAction::ToggleFitFill => {
+                self.player_view.toggle_fit_fill();
+                self.player_apply_panscan();
+                cx.notify();
+            }
+            ControlAction::ToggleFullscreen => {
+                self.player_view.toggle_fullscreen();
+                window.toggle_fullscreen();
+                cx.notify();
+            }
+            ControlAction::TogglePip => {
+                if self.player_view.mode == WindowMode::Pip {
+                    self.player_view.set_mode(WindowMode::Windowed);
+                } else {
+                    self.player_view.set_mode(WindowMode::Pip);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Item 9: change the page and tell the location machine. Leaving the player
+    /// route while playing collapses the video to the mini pill; returning shows
+    /// the full video again. Also manages the Library showcase timer.
+    fn goto_page(&mut self, page: &'static str, cx: &mut Context<Self>) {
+        self.page = page;
+        let loc = self.player_location.on_route_change(page == "player");
+        if loc == PlayerLocation::MiniPill {
+            if let VideoHost::Ready(h) = &self.video_host {
+                h.hide();
+            }
+        }
+        if page == "library" {
+            self.ensure_showcase_timer(cx);
+        } else {
+            self.showcase_gen = self.showcase_gen.wrapping_add(1);
+            self.showcase_timer_started = false;
+        }
+        cx.notify();
+    }
+
+    /// The player view (item 8): an (empty) video area the native mpv child
+    /// covers, plus the control bar / settings panel / note toast that live in
+    /// the reserved bottom strip (never over the picture) and the top strip.
+    fn render_player_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let loading = !self.player_playing && self.video_active;
+        let failing = self.player.is_none();
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .h(relative(1.))
+            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, _w, cx| {
+                if this.player_mouse_idle != 0.0 {
+                    this.player_mouse_idle = 0.0;
+                    cx.notify();
+                }
+                this.player_idle.pointer_over_bar();
+            }));
+        // A small honest status when no frame is up yet (the video child covers
+        // everything below the top strip once it is playing).
+        if loading && !self.player_settings_open {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_dim)
+                            .child("Opening stream… (waiting for the first frame)"),
+                    ),
+            );
+        }
+        if failing && !loading {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_dim)
+                            .child("Nothing is playing — press ▶ on a card, or ◀ to leave."),
+                    ),
+            );
+        }
+        if self.player_settings_open {
+            root = root.child(self.render_player_settings(cx));
+        }
+        if self.player_controls_visible() {
+            root = root.child(self.render_player_controls(cx));
+        }
+        root.into_any_element()
+    }
+
+    /// Item 8: the bottom control bar — the pure
+    /// [`player_bar::control_strip`] rendered as real GPUI buttons, plus the now
+    /// playing title and the real `mm:ss / mm:ss` time from the last poll.
+    fn render_player_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let paused = self.player_state.as_ref().map(|s| s.paused).unwrap_or(false);
+        let strip = player_bar::control_strip(
+            &self.player_view,
+            &self.player_prefs,
+            paused,
+            self.player_settings_open,
+        );
+        let title = match &self.player_label {
+            Some(l) if !l.trim().is_empty() => titles::display_title(l),
+            _ => self
+                .player_state
+                .as_ref()
+                .map(|s| titles::display_title(&player_bar::media_title(&s.path)))
+                .unwrap_or_default(),
+        };
+        let pos = self.player_state.as_ref().map(|s| s.position).unwrap_or(f64::NAN);
+        let dur = self.player_state.as_ref().map(|s| s.duration).unwrap_or(f64::NAN);
+
+        let mut bar = div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .h(px(PLAYER_BAR_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(14.))
+            .bg(t.bg2)
+            .border_t_1()
+            .border_color(t.border)
+            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, _w, _cx| {
+                this.player_mouse_idle = 0.0;
+                this.player_idle.pointer_over_bar();
+            }));
+        for (i, b) in strip.iter().enumerate() {
+            let action = b.action;
+            let bg = if b.active { t.accent } else { t.bg3 };
+            let fg = if b.active { t.on_accent } else { t.text };
+            let mut btn = div()
+                .id(("pctl", i))
+                .flex_none()
+                .min_w(px(38.))
+                .h(px(34.))
+                .px(px(8.))
+                .rounded(px(9.))
+                .bg(bg)
+                .border_1()
+                .border_color(if b.active { t.accent } else { t.border_strong })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .text_size(px(13.))
+                .text_color(fg);
+            if b.enabled {
+                btn = btn.cursor_pointer().hover(|s| s.border_color(t.accent).text_color(t.accent));
+                btn = btn.on_click(cx.listener(move |this, _, window, cx| {
+                    this.player_control(action, window, cx);
+                }));
+            } else {
+                btn = btn.text_color(t.text_faint);
+            }
+            btn = btn.child(b.glyph);
+            bar = bar.child(btn);
+        }
+        // Right: now-playing title + the real time (mpv's own values).
+        bar = bar.child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .max_w(px(320.))
+                        .overflow_hidden()
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(t.text_dim)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::TEXT_TAG))
+                        .text_color(t.text_faint)
+                        .child(format!(
+                            "{} / {}",
+                            player_bar::elapsed_label(pos),
+                            player_bar::fmt_time(dur)
+                        )),
+                ),
+        );
+        bar.into_any_element()
+    }
+
+    /// Item 8: the ⚙ settings panel — real rows from [`player_bar::prefs_rows`]
+    /// plus working controls. Every button actually applies to mpv (volume /
+    /// mute / speed / sub-visibility via IPC).
+    fn render_player_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let rows = player_bar::prefs_rows(&self.player_prefs);
+        let mut panel = div()
+            .absolute()
+            .bottom(px(PLAYER_BAR_H + 10.))
+            .left(px(14.))
+            .w(px(300.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border_strong)
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_faint)
+                    .child("PLAYER SETTINGS"),
+            );
+        for r in rows {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI))
+                            .text_color(t.text_dim)
+                            .child(r.label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI))
+                            .text_color(t.text)
+                            .child(r.value),
+                    ),
+            );
+        }
+        let btn = |id: (&'static str, usize), label: &'static str, active: bool| {
+            let bg = if active { t.accent } else { t.bg3 };
+            let fg = if active { t.on_accent } else { t.text };
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(theme::RADIUS_PILL))
+                .bg(bg)
+                .border_1()
+                .border_color(if active { t.accent } else { t.border_strong })
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                .child(label)
+        };
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(btn(("ps-vol-dn", 0), "Vol −", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.player_volume(-player_bar::VOLUME_STEP, cx);
+                })))
+                .child(btn(("ps-vol-up", 1), "Vol +", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.player_volume(player_bar::VOLUME_STEP, cx);
+                })))
+                .child(
+                    btn(("ps-mute", 2), "Mute", self.player_prefs.muted).on_click(cx.listener(|this, _, _, cx| {
+                        this.player_prefs.toggle_mute();
+                        this.player_apply_volume(cx);
+                    })),
+                )
+                .child(btn(("ps-sp-dn", 3), "Speed −", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.player_prefs.cycle_speed(-1);
+                    this.player_apply_speed(cx);
+                })))
+                .child(btn(("ps-sp-up", 4), "Speed +", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.player_prefs.cycle_speed(1);
+                    this.player_apply_speed(cx);
+                })))
+                .child(
+                    btn(("ps-subs", 5), "Subtitles", self.player_prefs.subtitles).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.player_prefs.toggle_subtitles();
+                            if let Some(ctl) = this.player_ctl.as_mut() {
+                                let _ = ctl.set_sub_visibility(this.player_prefs.subtitles);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+        panel.into_any_element()
+    }
+
+    /// Push the current playback speed onto mpv.
+    fn player_apply_speed(&mut self, cx: &mut Context<Self>) {
+        if let Some(ctl) = self.player_ctl.as_mut() {
+            let _ = ctl.set_speed(self.player_prefs.speed as f64);
         }
         cx.notify();
     }
@@ -4417,7 +5167,7 @@ impl AppView {
     /// real on-disk art (`img()` through the bounded texture LRU) when the U8a
     /// store holds the file for this path, else the honest gradient +
     /// "no poster yet" placeholder.
-    fn poster_tile(&self, path: &str) -> gpui_kit::Div {
+    fn poster_tile(&self, path: &str, url: Option<&str>) -> gpui_kit::Div {
         let t = self.theme.clone();
         let base = div()
             .relative()
@@ -4430,6 +5180,7 @@ impl AppView {
             ));
         match art::poster_for(&self.art_keys, &self.art_root, path)
             .or_else(|| art::local_art_file(&self.art_root, path))
+            .or_else(|| url.and_then(|u| art::poster_for_url(&self.art_root, u)))
         {
             Some(file) => base.child(
                 img(file)
@@ -4499,53 +5250,6 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Right Downloads panel on the Library page. The live queue now lives on
-    /// the Downloads tab; this panel stays an honest pointer (never mock rows).
-    fn render_downloads_panel(&self) -> AnyElement {
-        let t = self.theme.clone();
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(300.))
-            .gap(px(8.))
-            .p(px(16.))
-            .rounded(px(theme::RADIUS_PANEL))
-            .bg(t.bg2)
-            .border_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_TAG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_dim)
-                    .child("DOWNLOADS"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_faint)
-                    .child("The live queue is on the Downloads tab. Start a download from a Discover card's ⇩ button; nothing is invented here."),
-            )
-            .child(
-                div()
-                    .pt(px(6.))
-                    .border_t_1()
-                    .border_color(t.border)
-                    .text_size(px(theme::TEXT_TAG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_dim)
-                    .child("RECENTLY IMPORTED"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_faint)
-                    .child("Not tracked in this view yet."),
-            )
-            .into_any_element()
-    }
-
     /// One poster-wall tile: 2:3 placeholder (U8 adds real art), corner badge,
     /// gold progress bar when `watch_history` has progress, gold outline +
     /// check when selected.
@@ -4573,7 +5277,10 @@ impl AppView {
             "NEPU" => t.accent,
             _ => t.text_dim,
         };
-        let poster = self.poster_tile(&item.path)
+        let poster = self.poster_tile(
+            &item.path,
+            self.library_poster_urls.get(&item.path).map(|s| s.as_str()),
+        )
             .child(
                 div()
                     .absolute()
@@ -4741,8 +5448,9 @@ impl AppView {
             }
         };
 
-        // Showcase banner: current slide of the shuffled movie candidates.
-        let candidates = library::showcase_candidates(&items);
+        // Showcase banner: current slide of the shuffled movie candidates that
+        // have art (auto-rotated every 8 s while on this page).
+        let candidates = self.showcase_items();
         let banner: Option<(LibraryItem, usize)> = if candidates.is_empty() {
             None
         } else {
@@ -4760,7 +5468,6 @@ impl AppView {
         let searching = !self.search.trim().is_empty();
         let search_text = self.search.trim().to_string();
         let chips = self.render_chips(shown.len(), total, cx);
-        let panel = self.render_downloads_panel();
 
         let mut wall = div()
             .id("library-scroll")
@@ -4817,18 +5524,11 @@ impl AppView {
                     .child(note.clone()),
             );
         }
-        col.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(14.))
-                .flex_1()
-                .min_h(px(0.))
-                .child(wall)
-                .child(panel),
-        )
-        .into_any_element()
+        // Item 2: the poster wall is a direct flex child of the page column so
+        // its `overflow_y_scroll` gets a BOUNDED height (the old wrapper used
+        // `items_start`, which left the wall at its content height and made the
+        // wheel do nothing; only the first rows were reachable).
+        col.child(wall).into_any_element()
     }
 
     /// Home (H1): a cinematic LIBRARY SPOTLIGHT hero slideshow (real
@@ -5979,7 +6679,10 @@ impl AppView {
         } else {
             format!("{badge} · Added {added}")
         };
-        let mut poster = self.poster_tile(&item.path);
+        let mut poster = self.poster_tile(
+            &item.path,
+            self.library_poster_urls.get(&item.path).map(|s| s.as_str()),
+        );
         if hovered {
             let bm_path = item.path.clone();
             let bm_title = item.title.clone();
@@ -6578,15 +7281,25 @@ impl AppView {
             .unwrap_or(0);
         let today = releases::ymd_from_unix(now_secs);
         let (my, mm) = releases::shift_month(today.0, today.1, self.cal_month_offset);
-        let total = rows.len();
-        let tracked = rows.iter().filter(|w| w.watched).count();
+        // Item C3: include ALL releases for the shown month — the user's tracked
+        // watchlist PLUS every TMDB release (movie/TV) for that month, the
+        // latter fetched off the UI thread and cached per month. `tracked` rows
+        // carry the ✓ badge; untracked rows offer a real "+ Track".
+        self.ensure_upcoming(my, mm, cx);
+        let upcoming: Vec<UpcomingItem> = match self.cal_upcoming.get(&(my, mm)) {
+            Some(Ok(v)) => v.clone(),
+            _ => Vec::new(),
+        };
+        let merged = releases::merge_upcoming(&rows, &upcoming);
+        let merged_items: Vec<WatchItem> = merged.iter().map(|r| r.as_watch_item()).collect();
+        let total = merged_items.len();
+        let tracked = merged_items.iter().filter(|w| w.watched).count();
         // L5: the list must match the header's selected month. A search spans the
-        // whole watchlist; otherwise filter the chip result to `(my, mm)` and
-        // keep the rest as an honest count (so the panel never implies
-        // out-of-month rows are in scope).
+        // whole merged list; otherwise filter the chip result to `(my, mm)` and
+        // keep the rest as an honest count.
         let searching = !self.search.trim().is_empty();
         let search_text = self.search.trim().to_string();
-        let all_shown = releases::filter(&rows, self.cal_chip, &self.search);
+        let all_shown = releases::filter(&merged_items, self.cal_chip, &self.search);
         let shown: Vec<WatchItem> = if searching {
             all_shown.clone()
         } else {
@@ -6597,7 +7310,7 @@ impl AppView {
                 .collect()
         };
         let outside = if searching { 0 } else { all_shown.len() - shown.len() };
-        let cells = releases::month_cells(my, mm, &rows, today);
+        let cells = releases::month_cells(my, mm, &merged_items, today);
 
         // Chips row: All, Movies, TV, Anime, Tracked + month pill on the right.
         let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
@@ -6662,7 +7375,7 @@ impl AppView {
                     .child(month_pill.clone()),
             );
 
-        // Left: month panel (280px).
+        // Left: the (now larger) month panel.
         let mut grid = div().flex().flex_col().gap(px(4.));
         let mut wk = div().flex().flex_row().gap(px(2.));
         for d in ["M", "T", "W", "T", "F", "S", "S"] {
@@ -6671,7 +7384,7 @@ impl AppView {
                     .flex_1()
                     .flex()
                     .justify_center()
-                    .text_size(px(10.))
+                    .text_size(px(12.))
                     .text_color(t.text_faint)
                     .child(d),
             );
@@ -6687,13 +7400,13 @@ impl AppView {
                     .justify_center()
                     .gap(px(2.))
                     .flex_1()
-                    .h(px(30.))
+                    .h(px(44.))
                     .rounded(px(8.));
                 if let Some(d) = c.day {
                     cell = cell
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(13.))
                                 .text_color(if c.is_today { t.accent } else { t.text })
                                 .font_weight(if c.is_today { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .child(d.to_string()),
@@ -6719,16 +7432,16 @@ impl AppView {
             .child(
                 div()
                     .id("cal-prev")
-                    .w(px(26.))
-                    .h(px(26.))
-                    .rounded(px(13.))
+                    .w(px(32.))
+                    .h(px(32.))
+                    .rounded(px(16.))
                     .bg(t.bg)
                     .border_1()
                     .border_color(t.border)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.))
+                    .text_size(px(15.))
                     .text_color(t.text_dim)
                     .cursor_pointer()
                     .hover(|s| s.border_color(t.border_strong).text_color(t.text))
@@ -6740,7 +7453,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
                     .child(month_pill.clone()),
@@ -6748,16 +7461,16 @@ impl AppView {
             .child(
                 div()
                     .id("cal-next")
-                    .w(px(26.))
-                    .h(px(26.))
-                    .rounded(px(13.))
+                    .w(px(32.))
+                    .h(px(32.))
+                    .rounded(px(16.))
                     .bg(t.bg)
                     .border_1()
                     .border_color(t.border)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.))
+                    .text_size(px(15.))
                     .text_color(t.text_dim)
                     .cursor_pointer()
                     .hover(|s| s.border_color(t.border_strong).text_color(t.text))
@@ -6771,9 +7484,9 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(280.))
-            .gap(px(10.))
-            .p(px(14.))
+            .w(px(420.))
+            .gap(px(12.))
+            .p(px(18.))
             .rounded(px(theme::RADIUS_PANEL))
             .bg(t.bg2)
             .border_1()
@@ -6790,15 +7503,15 @@ impl AppView {
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .text_color(t.text_dim)
-                            .child(format!("{total} tracked rows · {tracked} on the watchlist")),
+                            .child(format!("{total} releases · {tracked} on the watchlist")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .text_color(t.text_faint)
-                            .child("Gold dot = a watchlist release on that day · gold ring = today (UTC). Track/untrack writes to hub.db only with GALAHUB_ALLOW_WRITES=1 (backup first); otherwise the file is untouched."),
+                            .child("Gold dot = a release on that day · gold ring = today (UTC). Track/untrack writes to hub.db only with GALAHUB_ALLOW_WRITES=1 (backup first); otherwise the file is untouched."),
                     ),
             );
 
@@ -6822,6 +7535,21 @@ impl AppView {
                     .border_color(t.accent)
                     .text_size(px(11.5))
                     .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+        // Item C3: honest status for the all-releases fetch (loading / error).
+        if let Some(note) = &self.cal_upcoming_note {
+            right_col = right_col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
                     .child(note.clone()),
             );
         }
@@ -6850,13 +7578,39 @@ impl AppView {
             .gap(px(12.))
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.cal_scroll)
+            // Item C2: the release list drives the month — scrolling past the
+            // bottom advances to the next month, back past the top to the
+            // previous (stopping when nothing more is left, i.e. just clamps).
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Pixels(p) => p.y.as_f32(),
+                    ScrollDelta::Lines(p) => p.y,
+                };
+                let off = this.cal_scroll.offset().y.as_f32();
+                let max = this.cal_scroll.max_offset().y.as_f32();
+                // GPUI reports a wheel-down as a NEGATIVE delta and uses a
+                // negative scroll offset as you move down (0 at the top,
+                // -max_offset at the bottom).
+                let at_bottom = max <= 1.0 || off <= -(max) + 2.0;
+                let at_top = off >= -2.0;
+                // Wheel-down at the bottom advances to the next month; wheel-up
+                // at the top steps back.
+                if dy < 0.0 && at_bottom {
+                    this.cal_month_offset += 1;
+                    cx.notify();
+                } else if dy > 0.0 && at_top {
+                    this.cal_month_offset -= 1;
+                    cx.notify();
+                }
+            }));
         let groups = releases::group(&shown);
         if groups.is_empty() {
             let msg = if searching {
                 format!("No releases match “{search_text}”.")
             } else if total == 0 {
-                "No rows in releases_watchlist yet — the Tauri app adds rows when you Track a release; this build can only flip the flag on rows that already exist.".to_string()
+                "No releases yet — this month's TMDB releases need a key in Settings, and Track adds a row to your watchlist.".to_string()
             } else if outside > 0 {
                 format!(
                     "No {} rows in {month_pill} — {outside} more outside this month.",
@@ -6877,9 +7631,9 @@ impl AppView {
             );
         }
         for g in groups {
-            let mut gcol = div().flex().flex_col().gap(px(6.)).child(
+            let mut gcol = div().flex().flex_col().gap(px(5.)).child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.accent)
                     .child(g.header.clone()),
@@ -6907,8 +7661,8 @@ impl AppView {
                 let w_row = w.clone();
                 let track = div()
                     .id(("cal-track", id as usize))
-                    .px(px(10.))
-                    .py(px(4.))
+                    .px(px(8.))
+                    .py(px(3.))
                     .rounded(px(theme::RADIUS_PILL))
                     .when(tracked_row, |d| {
                         d.bg(t.accent_soft).border_1().border_color(t.accent).text_color(t.accent)
@@ -6920,7 +7674,7 @@ impl AppView {
                             .text_color(t.text_dim)
                             .hover(|s| s.border_color(t.accent).text_color(t.accent))
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(10.))
                     .cursor_pointer()
                     .child(if tracked_row { "✓ Tracked" } else { "+ Track" })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6931,8 +7685,8 @@ impl AppView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(10.))
-                        .p(px(10.))
+                        .gap(px(8.))
+                        .p(px(7.))
                         .rounded(px(theme::RADIUS_CARD))
                         .bg(t.bg2)
                         .border_1()
@@ -6943,8 +7697,8 @@ impl AppView {
                                 .flex_col()
                                 .items_center()
                                 .flex_none()
-                                .w(px(40.))
-                                .text_size(px(10.5))
+                                .w(px(32.))
+                                .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.accent)
                                 .child(block),
@@ -6953,9 +7707,9 @@ impl AppView {
                             match poster_file {
                                 Some(file) => div()
                                     .flex_none()
-                                    .w(px(34.))
-                                    .h(px(50.))
-                                    .rounded(px(6.))
+                                    .w(px(26.))
+                                    .h(px(40.))
+                                    .rounded(px(5.))
                                     .overflow_hidden()
                                     .bg(linear_gradient(
                                         160.,
@@ -6971,9 +7725,9 @@ impl AppView {
                                     ),
                                 None => div()
                                     .flex_none()
-                                    .w(px(34.))
-                                    .h(px(50.))
-                                    .rounded(px(6.))
+                                    .w(px(26.))
+                                    .h(px(40.))
+                                    .rounded(px(5.))
                                     .bg(linear_gradient(
                                         160.,
                                         linear_color_stop(t.bg3, 0.),
@@ -6985,12 +7739,12 @@ impl AppView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(5.))
+                                .gap(px(4.))
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text)
                                         .overflow_hidden()
@@ -7003,13 +7757,13 @@ impl AppView {
                                         .gap(px(6.))
                                         .child(
                                             div()
-                                                .px(px(7.))
-                                                .py(px(2.))
+                                                .px(px(6.))
+                                                .py(px(1.))
                                                 .rounded(px(theme::RADIUS_PILL))
                                                 .bg(t.bg)
                                                 .border_1()
                                                 .border_color(t.border)
-                                                .text_size(px(10.))
+                                                .text_size(px(9.5))
                                                 .text_color(t.text_dim)
                                                 .child(kind),
                                         ),
@@ -7021,11 +7775,10 @@ impl AppView {
             list = list.child(gcol);
         }
         right_col = right_col.child(list);
-        let sub = format!("{total} watchlist rows · {} shown · {} filter", shown.len(), self.cal_chip.label());
+        let sub = format!("{total} releases · {} shown · {} filter", shown.len(), self.cal_chip.label());
         div()
             .flex()
             .flex_row()
-            .items_start()
             .gap(px(14.))
             .flex_1()
             .min_h(px(0.))
@@ -7264,6 +8017,65 @@ impl AppView {
             });
             let _ = work.await;
             let _ = this.update(cx, |_view, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Item C3: fetch the month's TMDB releases (movies + TV) off the UI thread,
+    /// cached per `(year, month)`. Reads the `tmdb_api_key` from hub.db
+    /// (read-only). Honest states: no key -> a note saying so; a fetch error ->
+    /// the real error; success -> `cal_upcoming_note` cleared.
+    fn ensure_upcoming(&mut self, year: i32, month: u32, cx: &mut Context<Self>) {
+        let key = (year, month);
+        if self.cal_upcoming.contains_key(&key) || self.cal_upcoming_loading == Some(key) {
+            return;
+        }
+        let tmdb = self
+            .settings_map
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get("tmdb_api_key"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if tmdb.is_empty() {
+            self.cal_upcoming.insert(
+                key,
+                Err("no TMDB API key in hub.db settings ('tmdb_api_key')".to_string()),
+            );
+            self.cal_upcoming_note = Some(
+                "All-releases list needs a TMDB API key (hub.db settings 'tmdb_api_key').".into(),
+            );
+            return;
+        }
+        self.cal_upcoming_loading = Some(key);
+        self.cal_upcoming_note = Some("Loading releases…".into());
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                // Owner steering: the POPULAR feed only (top titles by TMDB
+                // popularity, minimum votes), never the full discover dump.
+                galahub_core::releases::upcoming_popular_for_month(
+                    &tmdb,
+                    year,
+                    month,
+                    galahub_core::releases::POPULAR_MIN_VOTES_MOVIE,
+                    galahub_core::releases::POPULAR_MOVIE_LIMIT,
+                    galahub_core::releases::POPULAR_TV_LIMIT,
+                )
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.cal_upcoming_loading == Some(key) {
+                    view.cal_upcoming_loading = None;
+                }
+                view.cal_upcoming_note = match &res {
+                    Ok(_) => None,
+                    Err(e) => Some(format!(
+                        "Could not load releases for {year}-{month:02} — {e}"
+                    )),
+                };
+                view.cal_upcoming.insert(key, res);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -9040,6 +9852,8 @@ impl AppView {
             self.render_library(cx)
         } else if page == "home" {
             self.render_home(cx)
+        } else if page == "player" {
+            self.render_player_page(cx)
         } else if page == "movies" {
             self.render_discover(cx)
         } else if page == "anime" {
@@ -9081,7 +9895,15 @@ impl AppView {
             .min_w(px(0.))
             .h(relative(1.))
             .child(self.render_top_strip(window, cx))
-            .child(div().flex().flex_col().flex_1().min_h(px(0.)).p(px(22.)).child(content))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p(px(if page == "player" { 0. } else { 22. }))
+                    .child(content),
+            )
             .into_any_element()
     }
 }
@@ -9102,9 +9924,10 @@ impl Render for AppView {
         let rail = self.render_rail(cx);
         let main = self.render_main(window, cx);
         let pill = self.render_player_pill(cx);
-        // The honest player note shows in the floating slot whenever the pill
-        // is not up (missing mpv, a save receipt, or a control error).
-        let note = if pill.is_none() { self.player_note.clone() } else { None };
+        // Item 8: the honest player note is a TOP-CENTRE toast (over the top
+        // strip) so it never covers the picture (the native mpv child draws
+        // above GPUI in the content area).
+        let note = self.player_note.clone();
         div()
             .relative()
             .flex()
@@ -9123,22 +9946,24 @@ impl Render for AppView {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(18.))
+                        .top(px(8.))
                         .left(px(0.))
                         .right(px(0.))
                         .flex()
                         .justify_center()
                         .child(
                             div()
-                                .max_w(px(720.))
+                                .max_w(px(560.))
                                 .px(px(14.))
-                                .py(px(8.))
+                                .py(px(6.))
                                 .rounded(px(theme::RADIUS_PILL))
                                 .bg(t.bg2)
                                 .border_1()
                                 .border_color(t.border_strong)
                                 .text_size(px(theme::TEXT_TAG))
                                 .text_color(t.text_dim)
+                                .line_clamp(2)
+                                .text_ellipsis()
                                 .child(n),
                         ),
                 )
@@ -9217,6 +10042,24 @@ mod tests {
         assert_eq!(Chip::All.label(), "All");
         assert_eq!(CHIPS[0], Chip::All);
         assert_eq!(POSTER_COLS, 5);
+    }
+
+    #[test]
+    fn library_poster_searchable_keeps_titles_and_drops_junk() {
+        // A real title is worth a TMDB lookup; junk filenames/URLs are not (they
+        // keep the honest "no poster yet" tile).
+        assert!(library_poster_searchable("Solaris Drift (2023)"));
+        assert!(library_poster_searchable("The Matrix"));
+        assert!(!library_poster_searchable(""));
+        assert!(!library_poster_searchable("   "));
+        assert!(!library_poster_searchable("Master"));
+        assert!(!library_poster_searchable(
+            "https://cdn.example/x/master.m3u8"
+        ));
+        // A 32-hex stem resolves to "Untitled file" -> not searchable.
+        assert!(!library_poster_searchable(
+            "0123456789abcdef0123456789abcdef"
+        ));
     }
 
     #[test]
