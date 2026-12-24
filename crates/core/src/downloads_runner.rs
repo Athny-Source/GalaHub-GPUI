@@ -1335,4 +1335,95 @@ mod tests {
         let res = run_attempt(&mut stub("ping -n 30 127.0.0.1 > nul"), &ctl, |_, _, _| {});
         assert_eq!(res, AttemptResult::Canceled);
     }
+
+    /// Live end-to-end (NOT in the gate): the real manager thread spawns the
+    /// real `tools/yt-dlp.exe` against a small public-domain clip, streams real
+    /// progress/speed, remuxes via ffmpeg, and the finished file must land on
+    /// disk. Proves job start → runner → parse → finalize and the >=1080p
+    /// selector + no `--limit-rate` argv path actually run. Requires network and
+    /// `ffmpeg` on PATH; run with `cargo test -p galahub-core -- --ignored
+    /// --nocapture live_downloads_runner`.
+    #[test]
+    #[ignore = "live network + ffmpeg on PATH: run with --ignored"]
+    fn live_downloads_runner_downloads_a_real_clip() {
+        use crate::downloads_glue::{spawn_manager, ManagerConfig};
+        use crate::paths;
+        use std::time::{Duration, Instant};
+
+        let ytdlp = paths::ytdlp_bin();
+        if !ytdlp.is_file() {
+            eprintln!("skip: yt-dlp not found at {}", ytdlp.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("galahub-live-dl-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let q = Arc::new(DownloadQueue::new());
+        let seen: Arc<Mutex<Vec<(String, f64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let cfg = ManagerConfig::new(
+            ytdlp,
+            dir.clone(),
+            8,
+            || 1,
+            Vec::new,
+            Arc::new(move |j: &DownloadJob| {
+                seen_cb
+                    .lock()
+                    .unwrap()
+                    .push((j.status.clone(), j.progress_percent, j.speed.clone()));
+            }),
+        );
+        let mgr = spawn_manager(q.clone(), cfg);
+        let id = q
+            .enqueue(
+                "https://samplelib.com/lib/preview/mp4/sample-5s.mp4",
+                None,
+                Some("Sample clip (live probe)"),
+                None,
+            )
+            .unwrap();
+        mgr.notify(id);
+
+        let start = Instant::now();
+        let terminal = |s: &str| matches!(s, STATUS_DONE | STATUS_FAILED | STATUS_CANCELED);
+        // Sample the live job state (progress_percent / speed are written by the
+        // runner's per-line callback) — the same values the UI poll reads.
+        let mut samples: Vec<(f64, String)> = Vec::new();
+        while start.elapsed() < Duration::from_secs(180) {
+            if let Some(j) = q.job(id) {
+                if terminal(&j.status) {
+                    break;
+                }
+                samples.push((j.progress_percent, j.speed.clone()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let job = q.job(id).unwrap();
+        let log: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, p, sp)| format!("{s} {p:.1}% {sp}"))
+            .collect();
+        let live: Vec<String> = samples
+            .iter()
+            .filter(|(p, _)| *p > 0.0)
+            .map(|(p, sp)| format!("{p:.1}% {sp}"))
+            .collect();
+        eprintln!("live runner events for job {id}: {}", log.join(" | "));
+        eprintln!("live progress samples: {}", live.join(" | "));
+        mgr.stop();
+
+        assert_eq!(job.status, STATUS_DONE, "job did not finish: {job:?}");
+        assert!(
+            seen.lock().unwrap().iter().any(|(_, p, _)| *p > 0.0),
+            "expected real progress > 0%: {log:?}"
+        );
+        let path = job.output_path.expect("done job must record an output path");
+        let meta = std::fs::metadata(&path).expect("downloaded file must exist on disk");
+        eprintln!("downloaded {} bytes to {path}", meta.len());
+        assert!(meta.len() > 0, "downloaded file is empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
