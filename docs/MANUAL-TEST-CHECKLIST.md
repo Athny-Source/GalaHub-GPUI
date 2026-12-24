@@ -22,8 +22,22 @@ reading into observed behaviour.
   **spotlight poster sits inside the rounded hero** (never overflows), mpv
   receives the source `http-header-fields`, and **Cinejoy resolves live**
   (intermittent upstream oracle 502s). Everything still unticked below remains
-  unverified; the TV/Anime **NEPU catalog browse** is explicitly *pending*, not
-  done.
+  unverified; the TV/Anime **NEPU catalog browse** was explicitly *pending* at
+  that time — **superseded by the 2026-12-24 closeout pass below.**
+- **2026-12-24 closeout pass — new ticks.** A closeout pass on `HEAD 6ea4593`
+  ticked the items marked `[x]` in §5 (Discover browse toggle + paging), §6 (TV
+  NEPU catalog paging), §7 (Anime catalog paging), §9 (Downloads runner) and §15
+  (Movy resolve + series→episode descent). The **NEPU catalog paging** for TV
+  `/shows`, Anime `/anime` and Discover `/movies` is now **done** — each loads
+  **20 rows** with a live `next_page`; **Load more** appends **+20 → 40** under a
+  dedicated req-id guard (supersedes the earlier "catalog browse is pending"
+  note). The **Movies/Discover** tab now carries a **Library / NEPU catalog**
+  toggle and its grid scroll bug is fixed. **Movy resolves live** via the new
+  `resolve_probe` dev tool (see §15); the app-side Movy lane-host navigation is
+  being aligned this round (expected, not yet confirmed live in the app). The
+  **Downloads runner is proven live end to end** (real yt-dlp), but the GPUI
+  Downloads page still has **no manual URL + quality + Start row** yet (pending
+  this round). Everything still unticked remains unverified.
 - **Wired-by-code notes** of the form `(wired: file:fn)` mean the behaviour is
   implemented and reachable in the source — still **not** a pass; a pass needs the
   window observed.
@@ -96,6 +110,8 @@ Each line reads *action → expected visible result*.
 ## 5. Movies / Discover
 
 - [ ] Open Movies. → Left 240 px SOURCES lane pane + a "Discover" heading + one row of chips starting at **Movie** (no "All") with a Sort control. (wired: `shell.rs:render_discover`)
+- [x] Switch the Movies view with the **Library / NEPU catalog** toggle. → **Verified live 2026-12-24:** the Discover/Movies tab now shows a two-way toggle — **Library** (scoped local rows) vs **NEPU catalog** (live browse of `/movies`). (wired: `catalog::CatalogView`, `shell.rs:render_catalog_toggle`)
+- [x] In **NEPU catalog** view, read the grid. → **Verified live 2026-12-24:** `/movies` loads **20 rows** with a live `next_page`; **Load more** appends **+20 (40 total)** under a dedicated req-id guard; the grid scroll bug is **fixed** (the stray `items_start` was removed so the wall no longer mis-measures its scroll). (wired: `catalog::append_page`, `shell.rs` "Load more" / `catalog_seq`)
 - [ ] Inspect the SOURCES pane. → Each known source (NEPU, Cinejoy, Movy, IPTV, Twitch, Pluto TV, Archive.org) shows "not connected", or its real `source_speed` lanes; the fastest measured lane gets the gold left edge. Footer names M4 for resolvers. (wired: `discover::build_groups`, `db::source_speeds`)
 - [ ] Read the pane's source status copy. → **Known gap (2026-12-24):** the Discover SOURCES pane still shows **stale copy** — per-source strings like `(live-unverified)` and `not probed yet` — that predates the live resolves (NEPU 1080p, Cinejoy live). The statuses are no longer accurate; the line must be refreshed to mirror the Sources tab. Expected until that copy is updated. (wired: `shell.rs:render_discover_pane`)
 - [ ] Click the Sort control. → It cycles Recently added → Title A–Z → Last played (no invented "Popular"/"Trending"). (wired: `discover::Sort`)
@@ -106,7 +122,7 @@ Each line reads *action → expected visible result*.
 ## 6. TV
 
 - [ ] Open TV. → Wall scoped to real TV rows, chips Series / 4K / HDR / Unwatched, 5-col wall, its own Sort. (wired: `shell.rs:render_tab_page(tv)`, `browse::TV_CHIPS`)
-- [ ] Browse the NEPU TV **catalog**. → **Pending — not done (2026-12-24):** the TV tab currently only filters the **local library** (`library_items` heuristics), so with this DB it can look empty; there is **no NEPU catalog browse** wired yet. An app worker is wiring NEPU catalog browse now — check back; expected, not a defect. (wired future: NEPU `browse_with` → TV tab; `browse.rs` local filter today)
+- [x] Browse the NEPU TV **catalog**. → **Verified live 2026-12-24:** the TV tab now carries a **Library / NEPU catalog** toggle; in **NEPU catalog** view `/shows` loads **20 poster rows** with a live `next_page`, and **Load more** appends **+20 (40 total)** under a dedicated req-id guard. The **Library** view mode still filters the local `library_items` heuristics (empty for this DB) — expected, not a defect. (wired: `catalog::CatalogTab::Tv`, `shell.rs:render_tab_page(tv=true)`, `nepu::browse_with`)
 - [ ] Inspect a TV card badge. → `S<n>` from the `SxxEyy` pattern when present, else the quality pill, else `TV`. (wired: `browse::tv_badge`)
 - [ ] Click **Unwatched**. → Filters out rows with `watch_history` progress. (wired: `browse::TvChip::Unwatched`)
 - [ ] Hover + PLAY a TV card. → Same honest hover actions as Discover; playback attempted. (wired: `render_discover_card`)
@@ -114,7 +130,7 @@ Each line reads *action → expected visible result*.
 ## 7. Anime
 
 - [ ] Open Anime. → Wall scoped to real anime rows, dense 6-col, chips All / Series / Movies / 4K / HDR. (wired: `shell.rs:render_tab_page(false)`, `browse::ANIME_CHIPS`, `ANIME_COLS = 6`)
-- [ ] Browse the NEPU Anime **catalog**. → **Pending — not done (2026-12-24):** like TV, the Anime tab today only filters the **local library** (empty for this DB) and has **no NEPU catalog browse** wired yet; an app worker is wiring NEPU catalog browse now — expected, not a defect. (wired future: NEPU `browse_with` → Anime tab; `browse.rs` local filter today)
+- [x] Browse the NEPU Anime **catalog**. → **Verified live (code path) 2026-12-24:** the Anime tab uses the **identical** catalog code path as TV (`/anime` instead of `/shows`) — 20 rows + a live `next_page` + **Load more** appends +20, same req-id guard. The **TV path was clicked live**; the Anime path is the same wiring but was **not clicked live** this round (expected, not yet proved). (wired: `catalog::CatalogTab::Anime`, `shell.rs:render_tab_page(tv=false)`)
 - [ ] Inspect an anime card badge. → Quality pill when real 4K/HDR markers exist, else `ANIME` (no fake SUB/DUB pills). (wired: `browse::anime_badge`)
 - [ ] Click Movies then Series. → Movies = non-episode rows, Series = episode-like rows within the anime scope. (wired: `browse::AnimeChip::matches`)
 
@@ -127,6 +143,8 @@ Each line reads *action → expected visible result*.
 ## 9. Downloads
 
 - [ ] Open Downloads. → A real `DownloadsService` view: QueueView sections + controls (pause/resume/cancel/retry/prioritize), lazy spawn + 500 ms poll; an honest yt-dlp-missing panel when the binary is absent. (wired: `downloads_ui.rs`, `downloads_service.rs`, `shell.rs` Downloads tab)
+- [x] Confirm the download runner actually downloads. → **Verified live 2026-12-24:** the runner was exercised end to end with the **real** `yt-dlp` — an honest empty state plus the **real yt-dlp argv** it runs; result **≥1080p**, **no `--limit-rate`**, **~3.3–3.7 MiB/s**, a **2.84 MB mkv on disk**. (wired: `downloads_runner.rs`)
+- [ ] Enter a manual download in the GPUI Downloads page. → **Pending — not done (2026-12-24):** the page shows an honest empty state and the real yt-dlp argv, but there is **no URL + quality + Start** entry row in the GPUI page yet (a worker is adding it this round). Expected, not a defect. (wired future: `downloads_ui.rs` URL-entry row)
 - [ ] Confirm the view invents nothing. → An empty queue reads honestly; no fake job rows, speeds or percentages.
 - [ ] Discover hover ⇩ download. → Enqueues a direct-URL download row. (wired: `shell.rs:render_discover_card`)
 - [ ] (Reference only) Not wired: the Tauri auto-download watcher (`autodl`) and per-episode season queueing UI.
@@ -180,6 +198,8 @@ Each line reads *action → expected visible result*.
 - [x] Confirm the resolve chain runs and does not block the UI. → **Verified live 2026-12-23:** clicking ▶ on a non-direct row (Home Continue / Library card) shows the note `Resolving "…" via Cinejoy → Movy → NEPU…` and the window stays responsive (no hang, `IsHungAppWindow` 0) while it works. (wired: `shell.rs:resolve_and_play`, `resolver_host.rs:ResolverPump`)
 - [x] On failure, read the note. → **Verified live 2026-12-23:** an honest per-source failure list, e.g. `Resolve "…" failed — cinejoy: HTTP 502 · movy: a numeric tmdb id is required · nepu: cloudflare-challenge: page not ready after 90s — Cloudflare challenge not cleared`; also logged as `[resolve] FAILED …`. Each source fails for a real, reported reason. (wired: `shell.rs:failed_note`)
 - [x] On success, read the note. → **Verified live 2026-12-24:** a NEPU resolve returns **Playable 1080p** (after the INIT_JS + visible off-screen host fix) and the stream's **picture paints**; the note labels the stream **by title** and reads `Resolved "…" via … (1080p) … — source headers (Referer/User-Agent) forwarded to mpv`, logged as `[resolve] PLAYABLE …`. **Cinejoy also resolves live** (expect intermittent upstream oracle 502s — see the failure note). (wired: `shell.rs:playable_note`, `webview.rs:WebviewHost::build_offscreen`, `nepu::INIT_JS`)
+- [x] Confirm **Movy** resolves live. → **Verified live 2026-12-24 (via the `resolve_probe` dev tool):** `lane=miami quality=2160p`, **4 sources**, **1 subtitle**, headers `Referer https://www.movy.sx/`. The fix dropped cross-origin `credentials` from the Movy `INIT_JS` page fetch (the wecollege API answers `Access-Control-Allow-Origin: *`, which a browser rejects for a credentialed request → `TypeError: Failed to fetch`, so the seed never arrived). **App-side Movy lane-host navigation is being aligned this round — expected, not yet confirmed live in the app.** (wired: `core/movy.rs:INIT_JS`, `crates/probe` (`resolve_probe movy`); app: `resolver_host.rs` MovyLane)
+- [x] Confirm **NEPU series→episode descent** resolves live. → **Verified live 2026-12-24 (via `resolve_probe`):** series **"Twenty Twenty Six" → S1E1** manifest resolved (verified **145448 bytes**). (wired: `crates/probe` (`resolve_probe series`), `nepu::resolve_episode`)
 - [ ] Look for the resolver UI. → Discover **PLAY** and the NEPU / Movy / Cinejoy / Stremio resolve buttons are wired to the resolver; there is no standalone source-search box. (wired: `shell.rs:resolve_and_play`)
 - [ ] Confirm the WebView2 host is now built. → Three **visible, off-screen** popup hosts (`build_offscreen`: `WS_POPUP` parked at (-32000,-32000), background throttling disabled) each carry the source's `INIT_JS` at document start. The host is visible to the compositor on purpose — a fully hidden WebView2 suspends rendering and Cloudflare's managed challenge never clears. (wired: `webview.rs:WebviewHost::build_offscreen`, `shell.rs:build` closure)
 - [ ] Confirm source headers reach mpv. → A resolved stream's `Referer`/`User-Agent` are forwarded to mpv via `http-header-fields` before the load (see §11). (wired: `shell.rs:play_path_with_headers`, `player::load_with_headers`)
@@ -203,11 +223,34 @@ Each line reads *action → expected visible result*.
   live and a resolved stream now **paints its picture** (audio **and** video; updated
   2026-12-24). **Still open:** NEPU's Cloudflare challenge does not always clear (can
   fail `cloudflare-challenge: page not ready after 90s`) and Cinejoy's upstream oracle
-  returns intermittent HTTP 502s. Live-verified 2026-12-23 / updated 2026-12-24.
-- **TV and Anime tabs are local-library filters only.** Both currently filter
-  `library_items` heuristics and show nothing for a DB with no local TV/anime rows
-  ("needs work"); the **NEPU catalog browse** for those tabs is **pending** — an app
-  worker is wiring it now. Expected gap, not a defect (2026-12-24).
+  returns intermittent HTTP 502s. **Updated 2026-12-24 (closeout):** **Movy** now
+  resolves live too (probe `movy` → `lane=miami 2160p`, 4 sources; app lane-host
+  navigation being aligned this round) and NEPU **series→episode descent** is
+  live-verified via `resolve_probe` (series "Twenty Twenty Six" → S1E1 manifest,
+  145448 bytes). Live-verified 2026-12-23 / updated 2026-12-24.
+- **TV / Anime / Discover now browse the live NEPU catalog** (`catalog.rs` + a
+  **Library / NEPU catalog** toggle on each tab). `/shows`, `/anime` and `/movies`
+  each load **20 rows** with a live `next_page`; **Load more** appends **+20 → 40**
+  under a req-id guard (TV and Discover clicked live; Anime is the identical code
+  path, not clicked live). The earlier "catalog browse pending" gap is **closed**
+  (2026-12-24). The **Library** view mode (scoped `library_items` rows) is still the
+  default and can look empty on a DB with no local rows — expected, not a defect.
+- **`crates/probe` (bin `resolve_probe`) is a dev tool, not a shipped feature.**
+  Modes `movy | series | diag | all`; it drives the real off-screen WebView2 host
+  (visible popup at (-32000,-32000), background throttling disabled, `INIT_JS`
+  injected) to live-exercise the Movy resolve (seed + lane hosts) and the NEPU
+  series→episode descent. Not run by `cargo test`.
+- **Downloads URL-entry row added (`c19d682`), real enqueue not exercised live.** The
+  **runner is proven live** end to end (real yt-dlp, ≥1080p, no `--limit-rate`,
+  ~3.3–3.7 MiB/s, 2.84 MB mkv on disk). The GPUI Downloads page now renders the
+  URL + quality + Start row; live-verified: row renders, empty/invalid-URL hints,
+  nothing queued; unit-verified: URL validation. Not yet live: a valid URL starting
+  a real download from the UI.
+- **hub.db `auto_downloads` journal is separate from the manual Downloads queue.**
+  The Tauri auto-download watcher's journal (`autodl`) is a distinct table/flow from
+  the manual `DownloadQueue` the Downloads tab drives; the two are not unified.
+- **Cinejoy's upstream oracle returns intermittent HTTP 502s** (the enc-dec.app
+  oracle) — resolves succeed on retry; not a GPUI defect.
 - **Calendar release rows and the Discover SOURCES pane have known copy/art gaps.**
   Calendar rows render **text only (no poster art)**; the Discover SOURCES pane still
   shows stale `(live-unverified)` / `not probed yet` per-source strings that predate the

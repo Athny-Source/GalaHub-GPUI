@@ -13,6 +13,25 @@ Status legend for pages: **ported** · **partial** (works, says what's missing) 
 
 ---
 
+> **Refresher note (2026-12-24 closeout):** a closeout pass on `HEAD 6ea4593` moved
+> three areas forward and flagged one pending. 1) **Catalog paging — done:** TV
+> `/shows`, Anime `/anime` and Discover `/movies` are now real NEPU catalog
+> browsers with **live paging** — each loads **20 rows** with a `next_page` and
+> **Load more** appends **+20 → 40** under a req-id guard (`catalog.rs`; TV and
+> Discover clicked live, Anime is the identical path not clicked live). The
+> Movies/Discover tab added a **Library / NEPU catalog** toggle and its grid scroll
+> bug is fixed (`items_start` removed). This **closes** the earlier "TV/Anime
+> catalog browse pending" gap. 2) **movy.rs: `H` → verified live.** `movy_resolve`
+> now resolves live via the new `resolve_probe` dev tool (`lane=miami 2160p`, 4
+> sources, 1 subtitle, `Referer https://www.movy.sx/`); the fix dropped cross-origin
+> `credentials` from `movy::INIT_JS` (wildcard ACAO rejects a credentialed fetch →
+> `TypeError: Failed to fetch`). The app-side lane-host navigation was aligned to the probe
+> (`prepare_movy_lane_host`, commit `c19d682`) — not yet exercised live in the app. The label stays `H` (host-wired) — **bucket counts are unchanged**
+> (P 85 · H 7 · D 2 · N 202). 3) **Downloads:** the runner is **proven live end to
+> end** (real yt-dlp, ≥1080p, no `--limit-rate`, ~3.3–3.7 MiB/s, 2.84 MB mkv on
+> disk) and the GPUI page gained the **manual URL + quality + Start row**
+> (`c19d682`; live: row renders, empty/invalid-URL honest hints) — a real valid-URL enqueue was not exercised live. Cinejoy's upstream oracle returns intermittent 502s.
+>
 > **Refresher note (2026-12-24 00:04):** a follow-up live pass on `HEAD 46caf53`
 > moved two areas from "live-unverified" to **live-observed** and flagged one
 > pending. 1) **Playback:** a **resolved stream now paints its picture** for NEPU
@@ -56,11 +75,11 @@ palette exposes ~24 `NavId`s. GPUI rail is 9 items (`shell.rs:113 NAV`).
 | Home (`home`) | Home | ported (updated 2026-12-24) | `shell.rs:render_home` (reads `db::top_recommendation`, `db::continue_watching`, `system::system_snapshot`); **SOURCE HUBS row removed**, **Picked-for-you** row added (wraps, no nested horizontal scroll); spotlight **poster clipped inside the rounded hero**; posters auto-render from the cache at startup |
 | Calendar (`calendar`) | Calendar | ported | `shell.rs:render_calendar` + `releases.rs` (month math, watchlist rows); release rows are **text-only — no poster art yet** (known gap 2026-12-24) |
 | Library (`library`, incl. Playlists tab) | Library | partial — wall/chips/showcase ported; **Playlists tab not ported** | `shell.rs:render_library`, `library.rs`; no `core::playlists` |
-| Movies / Discover (`movies`) | Movies | partial — source pane + wall + chips/hover actions ported; resolver PLAY wired (see Sources row); SOURCES pane still shows **stale `(live-unverified)`/`not probed yet` copy** (known gap 2026-12-24) | `shell.rs:render_discover`, `discover.rs` |
-| TV (`tv`) | TV | partial — poster wall + chips from local `library_items` heuristics; **NEPU catalog browse pending** (an app worker is wiring it now), so it shows only local rows (empty for this DB) | `shell.rs:render_tab_page(tv=true)`, `browse.rs` |
-| Anime (`anime`) | Anime | partial — same shape as TV; **NEPU catalog browse pending** | `shell.rs:render_tab_page(tv=false)`, `browse.rs` |
+| Movies / Discover (`movies`) | Movies | partial (updated 2026-12-24 closeout) — source pane + wall + chips/hover actions ported; **Library / NEPU catalog toggle added, `/movies` catalog browse+paging live (20 rows + Load more +20 → 40, req-id guard)**, grid scroll bug fixed (`items_start` removed); resolver PLAY wired (see Sources row); SOURCES pane still shows **stale `(live-unverified)`/`not probed yet` copy** (known gap) | `shell.rs:render_discover`, `discover.rs`, `catalog.rs` |
+| TV (`tv`) | TV | partial (catalog browse **done** 2026-12-24 closeout) — poster wall + chips; **Library / NEPU catalog toggle, `/shows` browse + paging live (20 rows + Load more +20 → 40, req-id guard, clicked live)**; the Library mode still filters local `library_items` (empty for this DB) | `shell.rs:render_tab_page(tv=true)`, `browse.rs`, `catalog.rs` |
+| Anime (`anime`) | Anime | partial (catalog browse **done** 2026-12-24 closeout) — same shape as TV; **Library / NEPU catalog toggle, `/anime` browse + paging live (identical code path to TV; not clicked live this round)** | `shell.rs:render_tab_page(tv=false)`, `browse.rs`, `catalog.rs` |
 | Sources / Discover tab strip (`sources`, plus `nepu`,`cinejoy`,`movy`,`twitch`,`iptv`,`pluto`,`archive`,`catalog`,`meta`,`hub`) | Sources + 8 source pages (`source-stremio`, `source-iptv`, `source-twitch`, `source-pluto`, `source-archive`, `source-nepu`, `source-movy`, `source-cinejoy`) | **ported**: real source cards + per-source pages over hub.db/arbitration data; interactive WebView2 resolvers wired (**visible off-screen host + `INIT_JS`, non-blocking pump; live-verified 2026-12-23**); catalog/meta/sub pages not ported | `sources_ui.rs`; `shell.rs:render_sources` / `render_source_page`; `resolver_host.rs`; `webview.rs:WebviewHost::build_offscreen` |
-| Downloads (`downloads`) | Downloads | **ported (updated 17:05)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; Discover direct-URL download enqueue | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
+| Downloads (`downloads`) | Downloads | **ported (updated 2026-12-24 closeout)**: DownloadsService (lazy spawn, 500 ms poll) + QueueView sections and real controls; honest yt-dlp-missing panel; **runner proven live end to end (real yt-dlp, ≥1080p, no `--limit-rate`, ~3.3–3.7 MiB/s, 2.84 MB mkv on disk)**, page shows honest empty state + real yt-dlp argv; **manual URL + quality + Start entry row added (`c19d682`; live-rendered, honest hints; valid-URL enqueue not exercised live)**; Discover direct-URL download enqueue | `downloads_service.rs`; `downloads_ui.rs`; `shell.rs` Downloads tab |
 | Settings (`settings`, incl. Plugins tab) | Settings | partial — read-only cards, gated writes, poster cache; **Plugins tab not ported** | `shell.rs:render_settings`, `settings.rs` |
 | Search (`search`) | — (top-strip field) | partial — library-only search via `db::list_library_page`; no dedicated page | `shell.rs:render_top_strip` |
 | Video Player (overlay `Player.tsx`) | Player pill + mpv child window | partial — play/pause, ±10 s, volume, seek, fullscreen wired; resolved-stream header forwarding (`http-header-fields`); embedded **picture** live-verified for local files **and now for resolved streams** (NEPU 1080p, Cinejoy — 2026-12-24); playing note labels the stream by title; **PiP / 3D / Ambient / Split not** | `shell.rs:render_player_pill`, `play_path_with_headers`, `player.rs`, `mpv_window.rs` |
@@ -88,9 +107,11 @@ Legend: `P` = ported (a `galahub-core`/app fn with equivalent behaviour exists),
 built into the shell — visible off-screen popup + `INIT_JS`, non-blocking pump — but the
 live resolution is not yet confirmed for every source), `D` = dropped intentionally,
 `N` = not-yet (no core fn yet).
-As of 2026-12-24 **NEPU and Cinejoy** among the `H` rows are now **live-verified**
-(resolve + picture paint); the rest remain host-wired but live-unverified. The `H`
-bucket is still counted as 7 (bucket counts unchanged).
+As of 2026-12-24 **NEPU (6) and Movy (1)** among the `H` rows are now **live-verified**
+(NEPU: resolve + picture paint; Movy: `resolve_probe` → `lane=miami 2160p`);
+**Cinejoy** is live-verified too but is a `P` row, not `H`. The `H` bucket is still
+counted as 7 — **bucket counts unchanged** (the `H` → verified move changes no count,
+only the confidence note).
 All `P` mappings are to functions verified present in `crates/core/src/<mod>.rs`
 or `crates/app/src/`.
 
@@ -163,7 +184,7 @@ or `crates/app/src/`.
 - mediakeys_get, mediakeys_set → N
 
 ### movy.rs (3) — H 1, N 2
-- movy_resolve → H (`core::movy::resolve_title`/`resolve_episode` ported; host **wired** — off-screen visible WebView2 + `movy::INIT_JS`; needs a numeric TMDB id, now looked up via `tmdb_api_key` — SRC3)
+- movy_resolve → **H — verified live 2026-12-24** (`core::movy::resolve_title`/`resolve_episode` ported; host **wired** — off-screen visible WebView2 + `movy::INIT_JS`; needs a numeric TMDB id, now looked up via `tmdb_api_key` — SRC3). **Live-verified via the `resolve_probe` dev tool:** `lane=miami quality=2160p`, 4 sources, 1 subtitle, `Referer https://www.movy.sx/`. Fix: the Movy `INIT_JS` page fetch dropped cross-origin `credentials` (wildcard `Access-Control-Allow-Origin: *` rejects a credentialed request → `TypeError: Failed to fetch`). App-side lane-host navigation aligned to the probe in `c19d682` (not yet confirmed live in the app). Label stays `H` — **bucket count unchanged**.
 - movy_play, movy_download → N (host + player/downloads wiring; W2-D/W2-C)
 
 ### mpv.rs (4) — P 4
@@ -172,6 +193,7 @@ or `crates/app/src/`.
 ### nepu.rs (11) — H 6, P 2, N 3
 - nepu_browse → H (`core::nepu::browse_with`) · nepu_search → H (`search_with`) · nepu_filter → H (`filter_with`) · nepu_resolve → H (`resolve_with`) · nepu_play → H · nepu_play_episode → H (host **wired** + **live-verified 2026-12-24**: off-screen visible WebView2 + `INIT_JS`, non-blocking; resolves **Playable 1080p** and the picture paints; the Cloudflare challenge still does not always clear)
 - nepu_domain_status → `core::nepu::DomainManager::build_status` · nepu_set_domain → `DomainManager::set_domain` (P)
+- **Paging (2026-12-24 closeout):** `nepu_browse` now pages live — TV `/shows`, Anime `/anime`, Discover `/movies` each load 20 rows with a `next_page`; **Load more** appends +20 → 40 under a req-id guard (`catalog.rs`). NEPU **series→episode descent** live-verified via `resolve_probe` (series "Twenty Twenty Six" → S1E1 manifest, 145448 bytes).
 - nepu_autoplay_get, nepu_autoplay_set, nepu_download → N
 
 ### organize.rs (4) — P 4
@@ -276,9 +298,17 @@ or `crates/app/src/`.
   **paints its picture** (audio **and** video; `PlayerSession::poll` best-effort,
   `video_active` shows a `WS_VISIBLE` child on load) — the earlier "audio only" gap is
   closed.
-- **TV / Anime catalog browse — pending.** The TV and Anime tabs today filter the local
-  `library_items` only (empty for a DB with no local rows) and have **no NEPU catalog
-  browse** wired; an app worker is wiring it now. Expected gap (2026-12-24).
+- **TV / Anime / Discover catalog browse — done.** `catalog.rs` now backs a real NEPU
+  catalog browser on each tab via a **Library / NEPU catalog** toggle: `/shows`,
+  `/anime`, `/movies` each load 20 rows with a live `next_page` and **Load more**
+  appends +20 → 40 under a req-id guard (TV and Discover clicked live; Anime is the
+  identical path not clicked live). The earlier "catalog browse pending" gap is
+  **closed** (2026-12-24 closeout). The Library mode still filters local
+  `library_items` (empty for a DB with no local rows) — expected, not a defect.
+- **`crates/probe` (bin `resolve_probe`) is a dev tool, not a shipped feature.**
+  Modes `movy | series | diag | all`; drives the real off-screen WebView2 host to
+  live-exercise the Movy resolve and NEPU series→episode descent. Not run by
+  `cargo test`.
 - **Torrent engine.** `torrent.rs` and `stremio_torrent.rs` are Tauri-only; no core
   port. Stremio's torrent streams carry the honest note "needs a debrid service (not
   integrated)". 9 commands not ported.
@@ -294,8 +324,12 @@ or `crates/app/src/`.
   `downloads_service.rs` (DownloadsService facade) + the Downloads tab in `shell.rs`
   (lazy spawn, 500 ms poll, real pause/resume/cancel/retry/prioritize, honest
   yt-dlp-missing panel); Discover hover download enqueues direct-URL rows. Home's
-  DOWNLOADS card reads the real queue snapshot. Still not ported: the Tauri auto-download
-  watcher (`autodl`) and per-episode season queueing UI.
+  DOWNLOADS card reads the real queue snapshot. **Updated 2026-12-24 closeout:** the
+  runner is **proven live end to end** (real yt-dlp, ≥1080p, no `--limit-rate`,
+  ~3.3–3.7 MiB/s, 2.84 MB mkv on disk), but the GPUI page has **no manual URL +
+  quality + Start row** yet (a worker is adding it this round). Still not ported: the
+  Tauri auto-download watcher (`autodl`) — its hub.db `auto_downloads` journal is
+  **separate** from the manual Downloads queue — and per-episode season queueing UI.
 - **Stremio catalog/meta/player/subs.** 9 commands not ported (only addon list +
   streams are).
 - **Clip recorder + screenshot.** 11 commands not ported.
