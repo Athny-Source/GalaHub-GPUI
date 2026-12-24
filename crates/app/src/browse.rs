@@ -16,6 +16,8 @@ use crate::library;
 pub const TV_COLS: usize = 5;
 /// Anime page wall columns (I2 concept: dense 6-col).
 pub const ANIME_COLS: usize = 6;
+/// Movies (Discover) catalog wall columns — same density as the Discover wall.
+pub const MOVIE_COLS: usize = 5;
 
 /// TV tab chips (I1 concept: Series first). Unwatched comes from real
 /// `watch_history` progress.

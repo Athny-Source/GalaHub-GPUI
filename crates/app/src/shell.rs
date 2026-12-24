@@ -384,6 +384,17 @@ pub struct AppView {
     anime_view: CatalogView,
     tv_catalog: CatalogState,
     anime_catalog: CatalogState,
+    /// Discover (Movies) view mode + its live NEPU `/movies` catalog state.
+    discover_view: CatalogView,
+    discover_catalog: CatalogState,
+    /// Per-tab honest note for the last catalog action (e.g. a failed
+    /// "Load more"). Discover's broader `discover_note` is separate.
+    tv_catalog_note: Option<String>,
+    anime_catalog_note: Option<String>,
+    discover_catalog_note: Option<String>,
+    /// Monotonic request id for catalog browses. Each browse/append captures the
+    /// id it started with so a stale response cannot clobber a newer tab state.
+    catalog_seq: u64,
     /// Whether a background catalog poster-fill task is running (guards a
     /// duplicate fill per tab while one is in flight).
     catalog_posters_running: bool,
@@ -568,6 +579,12 @@ impl AppView {
             anime_view: CatalogView::Library,
             tv_catalog: CatalogState::Idle,
             anime_catalog: CatalogState::Idle,
+            discover_view: CatalogView::Library,
+            discover_catalog: CatalogState::Idle,
+            tv_catalog_note: None,
+            anime_catalog_note: None,
+            discover_catalog_note: None,
+            catalog_seq: 0,
             catalog_posters_running: false,
             cal_chip: CalendarChip::All,
             watchlist: Ok(Vec::new()),
@@ -1551,6 +1568,7 @@ impl AppView {
         match tab {
             CatalogTab::Tv => &self.tv_catalog,
             CatalogTab::Anime => &self.anime_catalog,
+            CatalogTab::Movie => &self.discover_catalog,
         }
     }
 
@@ -1559,6 +1577,7 @@ impl AppView {
         match tab {
             CatalogTab::Tv => self.tv_view,
             CatalogTab::Anime => self.anime_view,
+            CatalogTab::Movie => self.discover_view,
         }
     }
 
@@ -1566,6 +1585,7 @@ impl AppView {
         match tab {
             CatalogTab::Tv => self.tv_catalog = state,
             CatalogTab::Anime => self.anime_catalog = state,
+            CatalogTab::Movie => self.discover_catalog = state,
         }
     }
 
@@ -1573,7 +1593,31 @@ impl AppView {
         match tab {
             CatalogTab::Tv => self.tv_view = view,
             CatalogTab::Anime => self.anime_view = view,
+            CatalogTab::Movie => self.discover_view = view,
         }
+    }
+
+    /// The honest per-tab catalog note (a failed "Load more", …).
+    fn catalog_note(&self, tab: CatalogTab) -> Option<String> {
+        match tab {
+            CatalogTab::Tv => self.tv_catalog_note.clone(),
+            CatalogTab::Anime => self.anime_catalog_note.clone(),
+            CatalogTab::Movie => self.discover_catalog_note.clone(),
+        }
+    }
+
+    fn set_catalog_note(&mut self, tab: CatalogTab, note: Option<String>) {
+        match tab {
+            CatalogTab::Tv => self.tv_catalog_note = note,
+            CatalogTab::Anime => self.anime_catalog_note = note,
+            CatalogTab::Movie => self.discover_catalog_note = note,
+        }
+    }
+
+    /// Allocate the next catalog request id (stale-response guard).
+    fn next_catalog_req(&mut self) -> u64 {
+        self.catalog_seq = self.catalog_seq.wrapping_add(1);
+        self.catalog_seq
     }
 
     /// Load the live NEPU catalog for a TV/Anime tab through the off-screen
@@ -1608,7 +1652,9 @@ impl AppView {
             }
         };
         let url = tab.base_url().to_string();
-        self.set_catalog_state(tab, CatalogState::Loading);
+        let req = self.next_catalog_req();
+        self.set_catalog_note(tab, None);
+        self.set_catalog_state(tab, CatalogState::Loading { req });
         self.set_resolver_note(format!("Loading NEPU catalog ({url})…"));
         cx.notify();
         self.ensure_resolver_pump_tick(cx);
@@ -1619,29 +1665,44 @@ impl AppView {
                 svc.nepu_browse(&url)
             });
             let res = work.await;
-            let _ = this.update(cx, |view, cx| view.catalog_finished(tab, res, cx));
+            let _ = this.update(cx, |view, cx| view.catalog_finished(tab, req, res, cx));
         })
         .detach();
     }
 
     /// Completion of a background catalog browse (main thread): store the real
-    /// cards, then start the poster fill. A browse error is surfaced verbatim.
-    fn catalog_finished(&mut self, tab: CatalogTab, res: Result<nepu::NepuPage, String>, cx: &mut Context<Self>) {
+    /// cards (+ the `next_page` link), then start the poster fill. A browse
+    /// error is surfaced verbatim. A response whose `req` no longer matches the
+    /// tab's live state is stale (a newer browse superseded it) and is dropped.
+    fn catalog_finished(
+        &mut self,
+        tab: CatalogTab,
+        req: u64,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.resolver_gate.finish();
+        if self.catalog_state(tab).req() != req {
+            eprintln!("[catalog] {} stale response (req {req}) dropped", tab.label());
+            cx.notify();
+            return;
+        }
         match res {
             Ok(page) => {
-                let cards = catalog::cards(&page);
+                let p = catalog::page_from(&page, req);
+                let next = if p.next_page.is_empty() { "none".to_string() } else { p.next_page.clone() };
                 eprintln!(
-                    "[catalog] {} {} -> {} row(s) from {}",
+                    "[catalog] {} {} -> {} row(s) from {} (next: {})",
                     tab.label(),
                     tab.base_url(),
-                    cards.len(),
-                    page.url
+                    p.cards.len(),
+                    page.url,
+                    next
                 );
-                self.set_catalog_state(tab, CatalogState::Loaded(cards));
+                self.set_catalog_state(tab, CatalogState::Loaded(p.clone()));
                 let status = catalog::status_line(self.catalog_state(tab), tab);
                 self.set_resolver_note(status);
-                self.ensure_catalog_posters(tab, cx);
+                self.spawn_catalog_posters(tab, req, p.cards, cx);
             }
             Err(e) => {
                 eprintln!("[catalog] {} FAILED: {e}", tab.label());
@@ -1653,19 +1714,23 @@ impl AppView {
         cx.notify();
     }
 
-    /// Resolve + download poster art for a loaded catalog off the UI thread.
-    /// Each card uses its explicit TMDB poster URL when the site published one,
-    /// else the title is looked up on TMDB (`tmdb_api_key` in hub.db, read-only).
-    /// The images are then prefetched into the on-disk store. Nothing is
-    /// fabricated: a card with no resolved URL keeps the honest gradient tile.
-    fn ensure_catalog_posters(&mut self, tab: CatalogTab, cx: &mut Context<Self>) {
-        if self.catalog_posters_running {
+    /// Resolve + download poster art for a set of catalog cards off the UI
+    /// thread. Each card uses its explicit TMDB poster URL when the site
+    /// published one, else the title is looked up on TMDB (`tmdb_api_key` in
+    /// hub.db, read-only). The images are then prefetched into the on-disk
+    /// store. Nothing is fabricated: a card with no resolved URL keeps the
+    /// honest gradient tile. Results come back as (href, poster_url) pairs so a
+    /// reload/append between start and finish cannot mis-map them.
+    fn spawn_catalog_posters(
+        &mut self,
+        tab: CatalogTab,
+        req: u64,
+        cards: Vec<catalog::CatalogCard>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog_posters_running || cards.is_empty() {
             return;
         }
-        let cards = match self.catalog_state(tab) {
-            CatalogState::Loaded(c) if !c.is_empty() => c.clone(),
-            _ => return,
-        };
         let dir = match paths::default_db_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
             Some(d) => d,
             None => return,
@@ -1677,25 +1742,21 @@ impl AppView {
         self.catalog_posters_running = true;
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
-                let mut urls: Vec<String> = vec![String::new(); cards.len()];
-                let mut need: Vec<usize> = Vec::new();
-                for (i, c) in cards.iter().enumerate() {
-                    let u = c.poster_url.trim();
-                    if !u.is_empty() && poster_store::key_from_url(u).is_some() {
-                        urls[i] = u.to_string();
-                    } else {
-                        need.push(i);
-                    }
-                }
-                for &i in &need {
-                    if let Ok(Some(u)) = posters::tmdb_poster_url_for_title(&cards[i].title, &tmdb_key) {
-                        urls[i] = u;
-                    }
-                }
+                let mut out: Vec<(String, String)> = Vec::new();
                 let mut items: Vec<poster_store::PrefetchItem> = Vec::new();
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for u in &urls {
-                    if let Some(key) = poster_store::key_from_url(u) {
+                for c in &cards {
+                    let mut u = c.poster_url.trim().to_string();
+                    if u.is_empty() || poster_store::key_from_url(&u).is_none() {
+                        u = posters::tmdb_poster_url_for_title(&c.title, &tmdb_key)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                    }
+                    if u.is_empty() {
+                        continue;
+                    }
+                    if let Some(key) = poster_store::key_from_url(&u) {
                         if seen.insert(key.clone()) {
                             items.push(poster_store::PrefetchItem {
                                 key,
@@ -1704,6 +1765,7 @@ impl AppView {
                             });
                         }
                     }
+                    out.push((c.href.clone(), u));
                 }
                 if !items.is_empty() {
                     if let Ok(idx) = poster_store::ArtIndex::open(
@@ -1718,28 +1780,150 @@ impl AppView {
                         );
                     }
                 }
-                urls
+                out
             });
-            let urls = work.await;
-            let _ = this.update(cx, |view, cx| view.catalog_posters_filled(tab, urls, cx));
+            let pairs = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_posters_filled(tab, req, pairs, cx));
         })
         .detach();
     }
 
-    /// Main-thread completion of the catalog poster fill: fold the resolved URLs
-    /// back into the stored cards and repaint.
-    fn catalog_posters_filled(&mut self, tab: CatalogTab, urls: Vec<String>, cx: &mut Context<Self>) {
+    /// Main-thread completion of the catalog poster fill: fold the resolved
+    /// (href -> url) pairs back into the stored cards and repaint. Dropped when
+    /// the tab's browse request id has moved on (a reload/append superseded it).
+    fn catalog_posters_filled(
+        &mut self,
+        tab: CatalogTab,
+        req: u64,
+        pairs: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         self.catalog_posters_running = false;
-        if let CatalogState::Loaded(cards) = self.catalog_state(tab).clone() {
-            let mut updated = cards;
-            for (i, u) in urls.into_iter().enumerate() {
-                if i < updated.len() && !u.is_empty() {
-                    updated[i].poster_url = u;
+        if self.catalog_state(tab).req() != req {
+            return;
+        }
+        if let CatalogState::Loaded(mut page) = self.catalog_state(tab).clone() {
+            for (href, u) in pairs {
+                if u.is_empty() {
+                    continue;
+                }
+                if let Some(c) = page.cards.iter_mut().find(|c| c.href == href) {
+                    c.poster_url = u;
                 }
             }
-            self.set_catalog_state(tab, CatalogState::Loaded(updated));
+            self.set_catalog_state(tab, CatalogState::Loaded(page));
             cx.notify();
         }
+    }
+
+    /// Fetch the next NEPU catalog page for a tab's "Load more" affordance:
+    /// browse the stored `next_page` URL, then append its rows (deduped by
+    /// href). Keeps the existing cards visible (the state carries `appending`),
+    /// disables the button while in flight, and carries the request id so a
+    /// stale response cannot clobber a newer tab state.
+    fn load_more(&mut self, tab: CatalogTab, window: &mut Window, cx: &mut Context<Self>) {
+        let page = match self.catalog_state(tab).clone() {
+            CatalogState::Loaded(p) if catalog::has_more(&p) && !p.appending => p,
+            _ => return,
+        };
+        if !self.resolver_gate.begin() {
+            self.set_catalog_note(
+                tab,
+                Some("Load more: a resolve/browse is already running — wait for it to finish.".to_string()),
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.set_catalog_note(tab, Some(format!("Load more: resolver host unavailable — {e}")));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.set_catalog_note(tab, Some("Load more: the webview hosts were not available.".to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let url = page.next_page.clone();
+        let req = page.req;
+        self.set_catalog_note(tab, None);
+        self.set_catalog_state(tab, CatalogState::Loaded(catalog::begin_append(&page)));
+        self.set_resolver_note(format!("Loading more NEPU catalog rows from {url}…"));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_browse(&url)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_append_finished(tab, req, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a "Load more" browse (main thread): append the new rows
+    /// (deduped), advance the next-page link, and start the poster fill for the
+    /// rows that were actually added. A failure keeps the existing cards and
+    /// records an honest note; a stale response is dropped.
+    fn catalog_append_finished(
+        &mut self,
+        tab: CatalogTab,
+        req: u64,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolver_gate.finish();
+        let existing = match self.catalog_state(tab).clone() {
+            CatalogState::Loaded(p) if p.req == req => p,
+            _ => {
+                eprintln!("[catalog] {} stale append (req {req}) dropped", tab.label());
+                cx.notify();
+                return;
+            }
+        };
+        match res {
+            Ok(page) => {
+                let (merged, added) = catalog::append_page(&existing, &page);
+                let next = if merged.next_page.is_empty() { "none".to_string() } else { merged.next_page.clone() };
+                eprintln!(
+                    "[catalog] {} load-more {} -> +{} row(s) ({} total) (next: {})",
+                    tab.label(),
+                    page.url,
+                    added,
+                    merged.cards.len(),
+                    next
+                );
+                let new_cards: Vec<catalog::CatalogCard> =
+                    merged.cards[merged.cards.len() - added..].to_vec();
+                self.set_catalog_state(tab, CatalogState::Loaded(merged));
+                let status = catalog::status_line(self.catalog_state(tab), tab);
+                self.set_resolver_note(status);
+                if added == 0 {
+                    self.set_catalog_note(
+                        tab,
+                        Some(format!(
+                            "Load more: NEPU's next page returned no new rows ({} duplicates skipped).",
+                            page.items.len()
+                        )),
+                    );
+                }
+                self.spawn_catalog_posters(tab, req, new_cards, cx);
+            }
+            Err(e) => {
+                eprintln!("[catalog] {} load-more FAILED: {e}", tab.label());
+                self.set_catalog_state(tab, CatalogState::Loaded(catalog::append_failed(&existing)));
+                self.set_catalog_note(tab, Some(format!("Load more failed — {e}")));
+                self.set_resolver_note(format!("Load more failed — {e}"));
+            }
+        }
+        cx.notify();
     }
 
     /// Play a catalog card: resolve its NEPU page (the first stream, or the
@@ -1908,6 +2092,7 @@ impl AppView {
 
     /// The NEPU catalog wall (or an honest empty/loading/error panel).
     fn render_catalog_body(&mut self, tab: CatalogTab, state: &CatalogState, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
         let mut wall = div()
             .id("catalog-scroll")
             .flex()
@@ -1917,7 +2102,7 @@ impl AppView {
             .min_h(px(0.))
             .overflow_y_scroll();
         match state {
-            CatalogState::Idle | CatalogState::Loading => {
+            CatalogState::Idle | CatalogState::Loading { .. } => {
                 let msg = format!("Loading NEPU catalog ({})…", tab.base_url());
                 wall = wall.child(self.catalog_panel(&msg));
             }
@@ -1927,7 +2112,7 @@ impl AppView {
                 );
                 wall = wall.child(self.catalog_panel(&msg));
             }
-            CatalogState::Loaded(cards) if cards.is_empty() => {
+            CatalogState::Loaded(page) if page.cards.is_empty() => {
                 let msg = format!(
                     "NEPU returned no {} rows for {} — nothing to show (an honest empty result, not an error).",
                     tab.label().to_lowercase(),
@@ -1935,14 +2120,70 @@ impl AppView {
                 );
                 wall = wall.child(self.catalog_panel(&msg));
             }
-            CatalogState::Loaded(cards) => {
-                let cols = if tab == CatalogTab::Tv { browse::TV_COLS } else { browse::ANIME_COLS };
-                for (ri, chunk) in cards.chunks(cols).enumerate() {
+            CatalogState::Loaded(page) => {
+                let cols = tab.cols();
+                for (ri, chunk) in page.cards.chunks(cols).enumerate() {
                     let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
                     for (ci, c) in chunk.iter().enumerate() {
                         r = r.child(self.render_catalog_card(c, ri * cols + ci, cx));
                     }
                     wall = wall.child(r);
+                }
+                // Honest note for the last Load-more (failure / empty page).
+                if let Some(note) = self.catalog_note(tab) {
+                    wall = wall.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.5))
+                            .text_color(t.text_dim)
+                            .child(note),
+                    );
+                }
+                // Real paging: NEPU's own next-page link drives "Load more".
+                if catalog::has_more(page) {
+                    let appending = page.appending;
+                    let label = if appending {
+                        "Loading more…".to_string()
+                    } else {
+                        "Load more ▾".to_string()
+                    };
+                    let mut btn = div()
+                        .id("catalog-load-more")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(relative(1.))
+                        .py(px(10.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .text_size(px(theme::TEXT_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label);
+                    if appending {
+                        btn = btn.bg(t.bg2).border_1().border_color(t.border).text_color(t.text_faint);
+                    } else {
+                        btn = btn
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .text_color(t.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.accent_soft).text_color(t.text))
+                            .on_click(cx.listener(move |this, _, window, cx| this.load_more(tab, window, cx)));
+                    }
+                    wall = wall.child(btn);
+                } else if !page.cards.is_empty() {
+                    wall = wall.child(
+                        div()
+                            .py(px(6.))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint)
+                            .child("End of NEPU listing — no further pages."),
+                    );
                 }
             }
         }
@@ -5299,6 +5540,37 @@ impl AppView {
     /// `library_items` rows only — source search needs the wry resolver host (W2-D).
     fn render_discover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
+        let pane = self.render_discover_pane(cx);
+        // Discover shares the TV/Anime Library / NEPU-catalog toggle (task 2):
+        // catalog mode browses the live NEPU `/movies` listing through the same
+        // resolver host and reuses the catalog card renderer + PLAY path.
+        let tab = CatalogTab::Movie;
+        let view = self.discover_view;
+        let toggle = self.render_catalog_toggle(tab, view, cx);
+        if view == CatalogView::Catalog {
+            let state = self.catalog_state(tab).clone();
+            let sub = catalog::status_line(&state, tab);
+            let body = self.render_catalog_body(tab, &state, cx);
+            let right = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .gap(px(10.))
+                .child(self.page_heading("Discover", Some(sub)))
+                .child(toggle)
+                .child(body);
+            return div()
+                .flex()
+                .flex_row()
+                .gap(px(14.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(pane)
+                .child(right)
+                .into_any_element();
+        }
         let items: Vec<LibraryItem> = match &self.library {
             Ok(v) => v.clone(),
             Err(msg) => {
@@ -5317,7 +5589,6 @@ impl AppView {
                     .into_any_element();
             }
         };
-        let pane = self.render_discover_pane(cx);
 
         let filtered: Vec<LibraryItem> = items
             .iter()
@@ -5455,11 +5726,11 @@ impl AppView {
             .min_h(px(0.))
             .gap(px(10.))
             .child(self.page_heading("Discover", Some(sub)))
+            .child(toggle)
             .child(col);
         div()
             .flex()
             .flex_row()
-            .items_start()
             .gap(px(14.))
             .flex_1()
             .min_h(px(0.))

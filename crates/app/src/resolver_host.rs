@@ -1974,7 +1974,7 @@ mod tests {
 
     #[test]
     fn nepu_browse_returns_the_listing_cards() {
-        let browse = r#"{"ok":true,"kind":"listing","title":"Shows","items":[
+        let browse = r#"{"ok":true,"kind":"listing","title":"Shows","next_page":"https://nepu.us/shows?page=2","items":[
             {"href":"https://nepu.us/show/a","title":"A","year":"2022","quality":"Full HD","rating":"8.4"},
             {"href":"https://nepu.us/show/b","title":"B","year":"2021","quality":"","rating":""}
         ]}"#;
@@ -1987,6 +1987,8 @@ mod tests {
         assert_eq!(page.kind, "listing");
         assert_eq!(page.items[0].title, "A");
         assert_eq!(page.items[1].href, "https://nepu.us/show/b");
+        // The next-page link NEPU published survives the browse (drives Load more).
+        assert_eq!(page.next_page, "https://nepu.us/shows?page=2");
     }
 
     #[test]
