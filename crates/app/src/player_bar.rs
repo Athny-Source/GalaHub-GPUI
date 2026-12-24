@@ -138,6 +138,245 @@ impl Default for IdleHide {
     }
 }
 
+// ═══════════════════════ playback controls (owner feedback item 8) ═══════════
+///
+/// A pure **view model** for the player control strip. `shell.rs` maps each
+/// [`ControlButton`] to a real GPUI element (its own `on_click`), so the layout
+/// stays testable here and the shell keeps the live `PlayerSession`/`Context`.
+/// No GPUI, no I/O — take the model in, get the buttons out.
+
+use crate::webview::player_ctrl::{PlayerPrefs, PlayerView, WindowMode};
+
+/// The action a control-strip button dispatches (the shell owns the handler).
+#[allow(dead_code)] // dispatched by the wave-2 shell wiring (not landed yet)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlAction {
+    /// Leave the player view back to the previous route.
+    Back,
+    /// Toggle mpv pause.
+    TogglePlay,
+    /// Seek back one [`SKIP_SECS`].
+    SkipBack,
+    /// Seek forward one [`SKIP_SECS`].
+    SkipForward,
+    /// Volume down one [`PlayerPrefs::adjust_volume`] step.
+    VolumeDown,
+    /// Volume up one step (also unmutes).
+    VolumeUp,
+    /// Open/close the settings (`⚙`) panel that edits the [`PlayerPrefs`].
+    OpenSettings,
+    /// Flip the window mode between Fit and Fill.
+    ToggleFitFill,
+    /// Toggle fullscreen (whole-window video).
+    ToggleFullscreen,
+    /// Toggle the small corner PiP child window.
+    TogglePip,
+}
+
+/// One control-strip button: a glyph, an accessible label, whether it is
+/// currently "on" (an active toggle), and whether it is enabled.
+#[allow(dead_code)] // rendered by the wave-2 shell wiring (not landed yet)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlButton {
+    pub action: ControlAction,
+    pub glyph: &'static str,
+    pub label: &'static str,
+    pub active: bool,
+    pub enabled: bool,
+}
+
+/// Build the ordered control strip for the current player `view` and prefs.
+/// `paused` drives the play/pause glyph; `settings_open` highlights the `⚙`.
+/// Every button is honest: its `active` flag reflects the real model state.
+#[allow(dead_code)] // consumed by the wave-2 shell wiring (not landed yet)
+pub fn control_strip(
+    view: &PlayerView,
+    prefs: &PlayerPrefs,
+    paused: bool,
+    settings_open: bool,
+) -> Vec<ControlButton> {
+    let fit_fill_active = matches!(view.mode, WindowMode::Fit | WindowMode::Fill);
+    vec![
+        ControlButton { action: ControlAction::Back, glyph: "◀", label: "Back", active: false, enabled: true },
+        ControlButton {
+            action: ControlAction::TogglePlay,
+            glyph: if paused { "▶" } else { "⏸" },
+            label: if paused { "Play" } else { "Pause" },
+            active: false,
+            enabled: true,
+        },
+        ControlButton { action: ControlAction::SkipBack, glyph: "⏮", label: "Back 10s", active: false, enabled: true },
+        ControlButton { action: ControlAction::SkipForward, glyph: "⏭", label: "Forward 10s", active: false, enabled: true },
+        ControlButton { action: ControlAction::VolumeDown, glyph: "−", label: "Volume down", active: false, enabled: true },
+        ControlButton {
+            action: ControlAction::VolumeUp,
+            glyph: if prefs.muted { "♪" } else { "+" },
+            label: if prefs.muted { "Unmute / volume up" } else { "Volume up" },
+            active: prefs.muted,
+            enabled: true,
+        },
+        ControlButton {
+            action: ControlAction::OpenSettings,
+            glyph: "⚙",
+            label: "Settings",
+            active: settings_open,
+            enabled: true,
+        },
+        ControlButton {
+            action: ControlAction::ToggleFitFill,
+            glyph: if view.mode == WindowMode::Fill { "▣" } else { "▢" },
+            label: "Fit / Fill",
+            active: fit_fill_active,
+            enabled: true,
+        },
+        ControlButton {
+            action: ControlAction::ToggleFullscreen,
+            glyph: "⛶",
+            label: "Fullscreen",
+            active: view.fullscreen,
+            enabled: true,
+        },
+        ControlButton {
+            action: ControlAction::TogglePip,
+            glyph: "◱",
+            label: "Picture-in-Picture",
+            active: view.mode == WindowMode::Pip,
+            enabled: true,
+        },
+    ]
+}
+
+/// One row of the settings (`⚙`) panel: a label and its honest current value.
+#[allow(dead_code)] // rendered by the wave-2 shell wiring (not landed yet)
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefsRow {
+    pub label: &'static str,
+    pub value: String,
+}
+
+/// The settings-panel rows for the current [`PlayerPrefs`] — every value is the
+/// real state (never a placeholder).
+#[allow(dead_code)] // consumed by the wave-2 shell wiring (not landed yet)
+pub fn prefs_rows(prefs: &PlayerPrefs) -> Vec<PrefsRow> {
+    let vol = if prefs.volume.is_finite() { prefs.volume.round() as i64 } else { 0 };
+    let track = |t: Option<u32>| match t {
+        Some(n) => format!("#{n}"),
+        None => "auto".to_string(),
+    };
+    vec![
+        PrefsRow { label: "Volume", value: format!("{vol} / 130") },
+        PrefsRow { label: "Muted", value: if prefs.muted { "on".into() } else { "off".into() } },
+        PrefsRow { label: "Speed", value: format!("{:.2}×", prefs.speed) },
+        PrefsRow { label: "Subtitles", value: if prefs.subtitles { "on".into() } else { "off".into() } },
+        PrefsRow { label: "Audio track", value: track(prefs.audio_track) },
+        PrefsRow { label: "Subtitle track", value: track(prefs.subtitle_track) },
+    ]
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    fn all_actions_view() -> PlayerView {
+        PlayerView::windowed()
+    }
+
+    #[test]
+    fn strip_has_every_requested_control() {
+        let v = all_actions_view();
+        let p = PlayerPrefs::default();
+        let strip = control_strip(&v, &p, false, false);
+        let actions: Vec<ControlAction> = strip.iter().map(|b| b.action).collect();
+        for want in [
+            ControlAction::Back,
+            ControlAction::TogglePlay,
+            ControlAction::SkipBack,
+            ControlAction::SkipForward,
+            ControlAction::OpenSettings,
+            ControlAction::ToggleFitFill,
+            ControlAction::ToggleFullscreen,
+            ControlAction::TogglePip,
+        ] {
+            assert!(actions.contains(&want), "missing {want:?} in {actions:?}");
+        }
+        // Back is the first button.
+        assert_eq!(strip.first().map(|b| b.action), Some(ControlAction::Back));
+    }
+
+    #[test]
+    fn play_pause_glyph_follows_the_paused_flag() {
+        let v = all_actions_view();
+        let p = PlayerPrefs::default();
+        let playing = control_strip(&v, &p, false, false);
+        let paused = control_strip(&v, &p, true, false);
+        let toggle = |s: &[ControlButton]| {
+            *s.iter().find(|b| b.action == ControlAction::TogglePlay).unwrap()
+        };
+        assert_eq!(toggle(&playing).glyph, "⏸");
+        assert_eq!(toggle(&paused).glyph, "▶");
+        assert_eq!(toggle(&paused).label, "Play");
+    }
+
+    #[test]
+    fn active_flags_track_the_model() {
+        let p = PlayerPrefs::default();
+
+        // Fullscreen toggle is active only when fullscreen.
+        let mut v = PlayerView::windowed();
+        let full = |s: &[ControlButton]| {
+            s.iter().find(|b| b.action == ControlAction::ToggleFullscreen).unwrap().active
+        };
+        assert!(!full(&control_strip(&v, &p, false, false)));
+        v.toggle_fullscreen();
+        assert!(full(&control_strip(&v, &p, false, false)));
+
+        // Fit/Fill is active in Fit or Fill, not Windowed.
+        let pip = |s: &[ControlButton]| {
+            s.iter().find(|b| b.action == ControlAction::TogglePip).unwrap().active
+        };
+        let ff = |s: &[ControlButton]| *s.iter().find(|b| b.action == ControlAction::ToggleFitFill).unwrap();
+        let mut v2 = PlayerView::windowed();
+        assert!(!ff(&control_strip(&v2, &p, false, false)).active);
+        v2.set_mode(WindowMode::Fit);
+        assert!(ff(&control_strip(&v2, &p, false, false)).active);
+        v2.set_mode(WindowMode::Pip);
+        assert!(!ff(&control_strip(&v2, &p, false, false)).active);
+        assert!(pip(&control_strip(&v2, &p, false, false)));
+
+        // Settings button is active while the panel is open.
+        let settings = |s: &[ControlButton]| {
+            s.iter().find(|b| b.action == ControlAction::OpenSettings).unwrap().active
+        };
+        assert!(!settings(&control_strip(&v2, &p, false, false)));
+        assert!(settings(&control_strip(&v2, &p, false, true)));
+    }
+
+    #[test]
+    fn prefs_rows_report_real_state() {
+        let mut p = PlayerPrefs::default();
+        p.volume = 42.0;
+        p.toggle_mute();
+        p.cycle_speed(1); // 1.25
+        p.audio_track = Some(3);
+        let rows = prefs_rows(&p);
+        let value = |label: &str| rows.iter().find(|r| r.label == label).unwrap().value.clone();
+        assert_eq!(value("Volume"), "42 / 130");
+        assert_eq!(value("Muted"), "on");
+        assert_eq!(value("Speed"), "1.25×");
+        assert_eq!(value("Audio track"), "#3");
+        assert_eq!(value("Subtitle track"), "auto");
+        assert_eq!(value("Subtitles"), "on");
+    }
+
+    #[test]
+    fn prefs_rows_non_finite_volume_is_honest_zero() {
+        let p = PlayerPrefs { volume: f32::NAN, ..Default::default() };
+        let rows = prefs_rows(&p);
+        let vol = rows.iter().find(|r| r.label == "Volume").unwrap();
+        assert_eq!(vol.value, "0 / 130");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
