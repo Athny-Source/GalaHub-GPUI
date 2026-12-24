@@ -7,6 +7,7 @@ mod discover;
 mod home;
 mod library;
 mod player_bar;
+mod prefs;
 mod releases;
 mod sources_ui;
 mod downloads_ui;

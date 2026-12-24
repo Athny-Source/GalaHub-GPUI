@@ -8,6 +8,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::prefs::Prefs;
+use crate::theme::ThemeId;
+
 /// Mask used for credential values. Only the last 4 characters stay visible
 /// (and only when the value is longer than 4 characters).
 pub const MASK: &str = "••••••••";
@@ -515,10 +518,78 @@ pub const LOCAL_ART_BUSY_NOTE: &str =
     "Local cover art extraction already running — its result line will appear here.";
 
 /// Colour themes the reference app ships. Only the first is ported to GPUI.
+///
+/// Superseded by [`crate::theme::ThemeId`] (all eleven are now ported and
+/// selectable); kept as-is so `shell.rs` keeps compiling until wave 2 swaps the
+/// settings page to the real picker.
 pub const ACTIVE_THEME: &str = "Navy · stream";
 pub const UNPORTED_THEMES: [&str; 10] = [
     "Ember", "Midnight", "Forest", "Plum", "Mono", "Sunset", "Ocean", "Vanta", "Daylight", "Bloom",
 ];
+
+// ── GPUI-owned preferences (prefs.rs) ───────────────────────────────────
+//
+// Theme, download source priority and per-source domain overrides are
+// preferences the GPUI app owns outright. They are persisted to the GPUI
+// prefs store (`%APPDATA%/media-hub/gpui-prefs.json`), which is **never**
+// gated by `GALAHUB_ALLOW_WRITES` — that env gate only guards editing the
+// Tauri-owned `hub.db`. Every save below therefore returns `Ok` and the value
+// can be read back on the next launch.
+//
+// Wave 2 wiring: at startup read `prefs.theme()` and call
+// `theme::set_active(...)`; on a picker click call `save_theme`; on a
+// source-priority click call `save_source_priority` (not the hub.db path in
+// the shell's `settings_apply`).
+
+/// Persist the chosen download source priority to the GPUI prefs store.
+#[allow(dead_code)] // wave 1: wired by the shell in wave 2
+pub fn save_source_priority(prefs: &mut Prefs, p: SourcePriority) -> Result<(), String> {
+    prefs.set_source_priority(p)
+}
+
+/// Read back the effective source priority and whether it was actually stored
+/// (vs the documented `QualityFirst` default).
+#[allow(dead_code)]
+pub fn source_priority_pref(prefs: &Prefs) -> (SourcePriority, bool) {
+    match prefs.get(KEY_SOURCE_PRIORITY).and_then(|v| parse_priority(&v)) {
+        Some(p) => (p, true),
+        None => (SourcePriority::QualityFirst, false),
+    }
+}
+
+/// Persist the chosen theme id to the GPUI prefs store.
+#[allow(dead_code)]
+pub fn save_theme(prefs: &mut Prefs, id: ThemeId) -> Result<(), String> {
+    prefs.set_theme(id)
+}
+
+/// Read back the stored theme id (defaults to Navy when unset/unknown).
+#[allow(dead_code)]
+pub fn theme_pref(prefs: &Prefs) -> ThemeId {
+    prefs.theme()
+}
+
+/// Persist a per-source domain override.
+#[allow(dead_code)]
+pub fn save_source_domain(prefs: &mut Prefs, name: &str, domain: &str) -> Result<(), String> {
+    prefs.set_source_domain(name, domain)
+}
+
+/// Read back a per-source domain override.
+#[allow(dead_code)]
+pub fn source_domain_pref(prefs: &Prefs, name: &str) -> Option<String> {
+    prefs.source_domain(name)
+}
+
+/// Honest one-line note for a GPUI-pref save (ungated; names the file when the
+/// path is known).
+#[allow(dead_code)]
+pub fn pref_saved_note(key: &str, value: &str, path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) => format!("Saved {key} = “{value}” to {}.", p.display()),
+        None => format!("Saved {key} = “{value}”."),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -790,5 +861,47 @@ mod tests {
         assert!(n.contains("First error: spawn ffmpeg: program not found."), "{n}");
         assert!(LOCAL_ART_EMPTY_NOTE.contains("no local video rows"));
         assert!(LOCAL_ART_BUSY_NOTE.contains("already running"));
+    }
+
+    #[test]
+    fn source_priority_and_theme_persist_via_prefs_without_the_write_gate() {
+        // The GPUI-owned prefs store is never gated by GALAHUB_ALLOW_WRITES.
+        // These saves must succeed and read back on a fresh load.
+        let dir = std::env::temp_dir().join(format!(
+            "galahub-settings-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gpui-prefs.json");
+
+        let mut p = Prefs::load_from(&path);
+        // Defaults before any choice.
+        assert_eq!(source_priority_pref(&p), (SourcePriority::QualityFirst, false));
+        assert_eq!(theme_pref(&p), ThemeId::Navy);
+
+        // Save a non-default priority and theme — both return Ok.
+        save_source_priority(&mut p, SourcePriority::Fastest).unwrap();
+        save_theme(&mut p, ThemeId::Ocean).unwrap();
+        save_source_domain(&mut p, "nepu", "nepu.to").unwrap();
+
+        // A fresh load reads the choices back (persisted for next launch).
+        let q = Prefs::load_from(&path);
+        assert_eq!(source_priority_pref(&q), (SourcePriority::Fastest, true));
+        assert_eq!(theme_pref(&q), ThemeId::Ocean);
+        assert_eq!(source_domain_pref(&q, "nepu").as_deref(), Some("nepu.to"));
+        assert_eq!(q.theme(), ThemeId::Ocean);
+        assert_eq!(q.source_priority(), SourcePriority::Fastest);
+
+        // The save note is honest and names the file.
+        let note = pref_saved_note(KEY_SOURCE_PRIORITY, "fastest", Some(&path));
+        assert!(note.contains("Saved downloads.source_priority = “fastest”"));
+        assert!(note.contains("gpui-prefs.json"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
