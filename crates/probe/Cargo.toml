@@ -1,0 +1,17 @@
+[package]
+name = "galahub-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "resolve_probe"
+path = "src/main.rs"
+
+[dependencies]
+galahub-core = { path = "../core" }
+# Same wry as the galahub-gpui shell (crates/app), so the probe drives the real
+# WebView2 host with the identical engine version.
+wry = "0.58"
+raw-window-handle = "0.6"
+serde_json.workspace = true

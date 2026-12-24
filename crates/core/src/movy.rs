@@ -504,7 +504,12 @@ pub const INIT_JS: &str = r##"
   window.__movyFetch = function (url) {
     window.__movy.state = 'pending'; window.__movy.out = null; window.__movy.err = null;
     try {
-      fetch(url, { credentials: 'include', headers: { 'Accept': '*/*' } }).then(function (r) {
+      // Do NOT request credentials on this cross-origin fetch. The API answers
+      // `Access-Control-Allow-Origin: *`, which a browser rejects for a
+      // credentialed request and then `fetch` throws "TypeError: Failed to
+      // fetch". Omitting the option keeps credentials off this cross-origin
+      // call and the endpoint answers 200 (verified live).
+      fetch(url, { headers: { 'Accept': '*/*' } }).then(function (r) {
         return r.text().then(function (t) {
           window.__movy.out = JSON.stringify({ status: r.status, body: t });
           window.__movy.state = 'done';
@@ -1330,6 +1335,23 @@ mod tests {
         for needle in ["__movyPoll", "__movyFetch", "__movyReady", "window.__movyBlockInfo"] {
             assert!(INIT_JS.contains(needle), "INIT_JS missing {needle}");
         }
+    }
+
+    #[test]
+    fn init_js_fetch_omits_cross_origin_credentials() {
+        // Live regression (2026-12-24): the wecollege API is cross-origin from
+        // movy.sc and answers `Access-Control-Allow-Origin: *`, which a browser
+        // rejects for a *credentialed* request — `fetch` then throws
+        // "TypeError: Failed to fetch" and the seed never arrives. The page
+        // fetch must therefore NOT request credentials.
+        assert!(
+            !INIT_JS.contains("credentials:"),
+            "INIT_JS must not set a credentials option on the cross-origin API fetch"
+        );
+        assert!(
+            INIT_JS.contains("fetch(url, { headers: { 'Accept': '*/*' } })"),
+            "INIT_JS must keep the credential-free page fetch"
+        );
     }
 
     #[test]
