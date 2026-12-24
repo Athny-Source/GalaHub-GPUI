@@ -2432,3 +2432,305 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Catalog tabs + filter system (server-side `?filter=<json>`)
+// ---------------------------------------------------------------------------
+//
+// The owner asked the catalog to be "the main thing" with Movies / Series /
+// Cartoons / 4K / 3D tabs and a real filter system. Every tab maps to a REAL
+// NEPU sidebar section (see the Tauri reference `src/components/Nepu.tsx` NAV
+// table): Movies `/movies`, Series `/shows`, and Cartoons/4K/3D are the
+// `/movies` listing narrowed by NEPU's own server-side `?filter={"category":…}`
+// (Cartoons=3, 4K=31, 3D=32). The toolbar's sort + quality dropdowns are the
+// same server-side filter keys. Nothing here invents a section NEPU does not
+// have — a tab that NEPU cannot serve is marked `supported = false` with an
+// honest note instead of a fake URL.
+
+/// One catalog tab: a NEPU section listing (optionally pre-filtered by a
+/// default `?filter=<json>` object) plus its honest support flag.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CatalogTab {
+    /// Stable id (`movies` | `series` | `cartoons` | `4k` | `3d`).
+    pub id: String,
+    /// UI label ("Movies" / "Series" / "Cartoons" / "4K" / "3D").
+    pub label: String,
+    /// Section listing URL on the configured NEPU base (e.g. `/movies`).
+    pub base_url: String,
+    /// A default server-side filter object applied to this tab (JSON string),
+    /// or `None` for the plain section listing.
+    #[serde(default)]
+    pub default_filter_json: Option<String>,
+    /// Whether NEPU genuinely exposes this tab. `false` means the UI must show
+    /// it disabled — no URL is fabricated (see the reference: every tab we ship
+    /// is real, but the flag exists so a future NEPU change is honest).
+    pub supported: bool,
+    /// A short human note (why unsupported, or what the tab filters by).
+    #[serde(default)]
+    pub note: String,
+}
+
+/// One toolbar filter: NEPU's server-side `filter` key (`sorting` / `quality` /
+/// `category`) plus its real options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CatalogFilter {
+    /// The NEPU `?filter` JSON key (`sorting` | `quality` | `category`).
+    pub key: String,
+    /// The toolbar label ("Sort" / "Quality" / "Genre").
+    pub label: String,
+    /// `(value, label)` options; value `""` means "All" (omit the key).
+    #[serde(default)]
+    pub options: Vec<(String, String)>,
+}
+
+/// Serialize a filter object from `(key, value)` pairs, skipping empty values.
+/// Returns the site's empty-array form (`[]`) when nothing is selected — the
+/// exact shape NEPU's own pagination uses for an unfiltered listing.
+pub fn build_filter_json(selected: &[(String, String)]) -> String {
+    let mut m = serde_json::Map::new();
+    for (k, v) in selected {
+        let t = v.trim();
+        if !t.is_empty() {
+            m.insert(k.clone(), Value::String(t.to_string()));
+        }
+    }
+    if m.is_empty() {
+        "[]".to_string()
+    } else {
+        Value::Object(m).to_string()
+    }
+}
+
+/// Merge a tab's default `?filter` object with the user's `selected` pairs
+/// (a non-empty user value wins; an explicitly-empty user value REMOVES the
+/// key so "All" reverts a tab default).
+fn merged_filter_object(
+    tab: &CatalogTab,
+    selected: &[(String, String)],
+) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    if let Some(dj) = tab.default_filter_json.as_deref() {
+        if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(dj) {
+            for (k, v) in o {
+                m.insert(k, v);
+            }
+        }
+    }
+    for (k, v) in selected {
+        if v.trim().is_empty() {
+            m.remove(k);
+        } else {
+            m.insert(k.clone(), Value::String(v.trim().to_string()));
+        }
+    }
+    m
+}
+
+/// Build the listing URL for `tab` carrying the merged `?filter=<json>` and an
+/// optional `page` (omitted for the first page). Any query already on the tab's
+/// base URL is replaced.
+pub fn catalog_url(
+    tab: &CatalogTab,
+    selected: &[(String, String)],
+    page: u32,
+) -> Result<String, String> {
+    let mut u =
+        reqwest::Url::parse(&tab.base_url).map_err(|e| format!("invalid base URL '{}': {e}", tab.base_url))?;
+    u.set_query(None);
+    let m = merged_filter_object(tab, selected);
+    let json = if m.is_empty() {
+        "[]".to_string()
+    } else {
+        Value::Object(m).to_string()
+    };
+    u.query_pairs_mut().append_pair("filter", &json);
+    if page > 1 {
+        u.query_pairs_mut().append_pair("page", &page.to_string());
+    }
+    Ok(u.to_string())
+}
+
+/// The real catalog tabs (see the module comment). Movies / Series are the bare
+/// section listings; Cartoons / 4K / 3D are the `/movies` listing narrowed by
+/// NEPU's own category ids (3 / 31 / 32) with a `newest` default sort.
+pub fn catalog_tabs() -> Vec<CatalogTab> {
+    let movies = "https://nepu.us/movies";
+    let shows = "https://nepu.us/shows";
+    let tab = |id: &str, label: &str, base: &str, cat: Option<&str>, note: &str| CatalogTab {
+        id: id.to_string(),
+        label: label.to_string(),
+        base_url: base.to_string(),
+        default_filter_json: cat.map(|c| {
+            build_filter_json(&[
+                ("category".to_string(), c.to_string()),
+                ("sorting".to_string(), "newest".to_string()),
+            ])
+        }),
+        supported: true,
+        note: note.to_string(),
+    };
+    vec![
+        tab("movies", "Movies", movies, None, "Full movies listing (/movies)."),
+        tab("series", "Series", shows, None, "Full series/shows listing (/shows)."),
+        tab(
+            "cartoons",
+            "Cartoons",
+            movies,
+            Some(CAT_CARTOONS),
+            "Movies category 3 (cartoons) on /movies.",
+        ),
+        tab(
+            "4k",
+            "4K",
+            movies,
+            Some("31"),
+            "Movies category 31 (4K) on /movies.",
+        ),
+        tab(
+            "3d",
+            "3D",
+            movies,
+            Some("32"),
+            "Movies category 32 (3D) on /movies.",
+        ),
+    ]
+}
+
+/// The real toolbar filters backed by NEPU's server-side `?filter` keys. The
+/// site's toolbar exposes sort (`sorting`) and quality (`quality`); genre is the
+/// category id used by the nav. NEPU exposes no country/year dropdown on its
+/// listing toolbar, so none is offered here (never a fabricated filter).
+pub fn catalog_filters() -> Vec<CatalogFilter> {
+    let o = |v: &str, l: &str| (v.to_string(), l.to_string());
+    vec![
+        CatalogFilter {
+            key: "sorting".to_string(),
+            label: "Sort".to_string(),
+            options: NEPU_SORTS
+                .iter()
+                .map(|(v, l)| o(v, l))
+                .collect(),
+        },
+        CatalogFilter {
+            key: "quality".to_string(),
+            label: "Quality".to_string(),
+            options: vec![
+                o("", "All"),
+                o("CAM", "CAM"),
+                o("SD", "SD"),
+                o("HD", "HD"),
+                o("Ultra HD", "Ultra HD"),
+            ],
+        },
+        CatalogFilter {
+            key: "category".to_string(),
+            label: "Genre".to_string(),
+            options: vec![
+                o("", "All"),
+                o(CAT_CARTOONS, "Cartoons"),
+                o("31", "4K"),
+                o("32", "3D"),
+                o(CAT_ANIME_SUB_SERIES, "Anime · Sub Series"),
+                o(CAT_ANIME_SUB_MOVIES, "Anime · Sub Movies"),
+                o(CAT_ANIME_DUB_MOVIES, "Anime · Dub Movies"),
+                o(CAT_ANIME_DUB_SERIES, "Anime · Dub Series"),
+            ],
+        },
+    ]
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn tabs_cover_the_five_requested_sections_with_real_urls() {
+        let tabs = catalog_tabs();
+        let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["movies", "series", "cartoons", "4k", "3d"]);
+        let labels: Vec<&str> = tabs.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["Movies", "Series", "Cartoons", "4K", "3D"]);
+        assert!(tabs.iter().all(|t| t.supported));
+        let by = |id: &str| tabs.iter().find(|t| t.id == id).unwrap().clone();
+        assert_eq!(by("movies").base_url, "https://nepu.us/movies");
+        assert_eq!(by("series").base_url, "https://nepu.us/shows");
+        assert_eq!(by("cartoons").base_url, "https://nepu.us/movies");
+        assert_eq!(by("4k").base_url, "https://nepu.us/movies");
+        assert_eq!(by("3d").base_url, "https://nepu.us/movies");
+        // Bare listings carry no default filter.
+        assert!(by("movies").default_filter_json.is_none());
+        assert!(by("series").default_filter_json.is_none());
+    }
+
+    #[test]
+    fn four_k_and_3d_carry_the_real_category_filter_json() {
+        let tabs = catalog_tabs();
+        let by = |id: &str| tabs.iter().find(|t| t.id == id).unwrap().clone();
+        let c = by("cartoons").default_filter_json.unwrap();
+        assert!(c.contains("\"category\":\"3\"") && c.contains("\"sorting\":\"newest\""), "{c}");
+        let k = by("4k").default_filter_json.unwrap();
+        assert!(k.contains("\"category\":\"31\"") && k.contains("\"sorting\":\"newest\""), "{k}");
+        let d = by("3d").default_filter_json.unwrap();
+        assert!(d.contains("\"category\":\"32\"") && d.contains("\"sorting\":\"newest\""), "{d}");
+    }
+
+    #[test]
+    fn build_filter_json_skips_blanks_and_uses_array_form_when_empty() {
+        assert_eq!(build_filter_json(&[]), "[]");
+        assert_eq!(
+            build_filter_json(&[("quality".to_string(), "".to_string())]),
+            "[]"
+        );
+        let j = build_filter_json(&[
+            ("sorting".to_string(), "imdb".to_string()),
+            ("quality".to_string(), "Ultra HD".to_string()),
+        ]);
+        assert!(j.contains("\"sorting\":\"imdb\""));
+        assert!(j.contains("\"quality\":\"Ultra HD\""));
+    }
+
+    #[test]
+    fn catalog_url_merges_tab_default_with_selection_and_pages() {
+        let tabs = catalog_tabs();
+        let k = tabs.iter().find(|t| t.id == "4k").unwrap();
+        // Bare 4K -> category 31 + newest.
+        let u = catalog_url(k, &[], 1).unwrap();
+        assert!(u.starts_with("https://nepu.us/movies?filter="), "{u}");
+        assert!(u.contains("category") && u.contains("31") && u.contains("newest"), "{u}");
+        assert!(!u.contains("page="), "first page omits the page param: {u}");
+        // A user sort overrides the default; page 2 is appended.
+        let u2 = catalog_url(k, &[("sorting".to_string(), "imdb".to_string())], 2).unwrap();
+        assert!(u2.contains("imdb") && !u2.contains("newest"), "{u2}");
+        assert!(u2.contains("page=2"), "{u2}");
+        // An empty selection for the category key REVERTS the tab default.
+        let u3 = catalog_url(k, &[("category".to_string(), "".to_string())], 1).unwrap();
+        assert!(!u3.contains("category"), "{u3}");
+    }
+
+    #[test]
+    fn catalog_url_replaces_base_query_and_quality_passes_through() {
+        let mut tab = catalog_tabs().remove(0); // movies, no default
+        tab.base_url = "https://nepu.us/movies?page=9".to_string();
+        let u = catalog_url(&tab, &[("quality".to_string(), "HD".to_string())], 1).unwrap();
+        assert!(!u.contains("page=9"), "old base query is dropped: {u}");
+        // Query values are percent-encoded; the letters survive.
+        assert!(u.contains("quality") && u.contains("HD"), "{u}");
+    }
+
+    #[test]
+    fn filters_are_the_real_toolbar_keys() {
+        let fs = catalog_filters();
+        let keys: Vec<&str> = fs.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["sorting", "quality", "category"]);
+        let sort = &fs[0];
+        assert_eq!(sort.label, "Sort");
+        assert!(sort.options.iter().any(|(v, _)| v == "newest"));
+        assert!(sort.options.iter().any(|(_, l)| l == "IMDb" || l == "Imdb"));
+        let qual = &fs[1];
+        assert!(qual.options.iter().any(|(v, _)| v == "Ultra HD"));
+        assert!(qual.options.iter().any(|(v, _)| v.is_empty()));
+        let genre = &fs[2];
+        assert!(genre.options.iter().any(|(v, _)| v == CAT_CARTOONS));
+        assert!(genre.options.iter().any(|(v, _)| v == "31"));
+    }
+}

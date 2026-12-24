@@ -7,6 +7,7 @@
 //! calendar never invents a date.
 
 use galahub_core::db::WatchItem;
+use galahub_core::releases::UpcomingItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalendarChip {
@@ -344,6 +345,160 @@ pub fn release_poster_url(poster_path: &str) -> Option<String> {
     None
 }
 
+/// One row of the merged Calendar view: either a tracked `releases_watchlist`
+/// release or an *untracked* release sourced from TMDB for the shown month. The
+/// `tracked` flag lets the UI distinguish a followed release from a "just
+/// showing what's out this month" one — the owner's "show not-tracked movies
+/// too" ask.
+#[allow(dead_code)] // wired into the Calendar surface in wave 2
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarRow {
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title: String,
+    /// `YYYY-MM-DD`, or `""` for a genuinely un-dated (TBA) release.
+    pub release_date: String,
+    pub poster_path: Option<String>,
+    /// True when this release is on the user's `releases_watchlist`.
+    pub tracked: bool,
+}
+
+#[allow(dead_code)] // wired into the Calendar surface in wave 2
+impl CalendarRow {
+    /// Present this row as a [`WatchItem`] so the existing calendar grouping /
+    /// month-grid helpers can render the merged list unchanged.
+    pub fn as_watch_item(&self) -> WatchItem {
+        WatchItem {
+            kind: self.kind.clone(),
+            id: self.tmdb_id,
+            title: self.title.clone(),
+            poster_path: self.poster_path.clone(),
+            release_date: self.release_date.clone(),
+            watched: self.tracked,
+            added_at: 0,
+            notify: false,
+            notified: false,
+        }
+    }
+}
+
+/// Canonicalise a title for matching: drop bracketed tags / years (`[4K]`,
+/// `(2022)`) but keep sequel numerals ("Night 2" ≠ "Night"), then reduce to
+/// lowercase ASCII alphanumerics. Mirrors the reference `canonTitle` in
+/// `Nepu.tsx` so a Home pick matches the same card the calendar would.
+#[allow(dead_code)] // wired into the Calendar surface in wave 2
+pub fn norm_title(s: &str) -> String {
+    let mut cleaned = String::new();
+    let mut depth: i32 = 0;
+    for ch in s.chars() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = (depth - 1).max(0),
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    cleaned
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Locate an existing merged row for a release, matching by TMDB id first and
+/// falling back to normalised `(title, date)`. This is the dedupe predicate.
+#[allow(dead_code)] // wired into the Calendar surface in wave 2
+fn locate(rows: &[CalendarRow], id: i64, title: &str, date: &str) -> Option<usize> {
+    let td = format!(
+        "{}|{}",
+        norm_title(title),
+        norm_date(date).unwrap_or_else(|| date.trim().to_string())
+    );
+    rows.iter().position(|r| {
+        (id > 0 && r.tmdb_id == id)
+            || format!(
+                "{}|{}",
+                norm_title(&r.title),
+                norm_date(&r.release_date).unwrap_or_else(|| r.release_date.trim().to_string())
+            ) == td
+    })
+}
+
+/// Merge the user's tracked `releases_watchlist` rows with the month's TMDB
+/// upcoming releases into one chronological calendar list.
+///
+/// A release present in BOTH sources is one row, flagged `tracked = true` (its
+/// poster/date are filled from whichever source has them). Dedupe is by TMDB id,
+/// or by normalised title + date when no id is available. Dated rows sort
+/// soonest-first; un-dated rows fall to the honest TBA tail.
+#[allow(dead_code)] // wired into the Calendar surface in wave 2
+pub fn merge_upcoming(watchlist: &[WatchItem], upcoming: &[UpcomingItem]) -> Vec<CalendarRow> {
+    let mut rows: Vec<CalendarRow> = Vec::new();
+    // 1) The user's tracked releases first (so their poster/date win).
+    for w in watchlist {
+        if locate(&rows, w.id, &w.title, &w.release_date).is_some() {
+            continue;
+        }
+        rows.push(CalendarRow {
+            kind: w.kind.clone(),
+            tmdb_id: w.id,
+            title: w.title.clone(),
+            release_date: norm_date(&w.release_date)
+                .unwrap_or_else(|| w.release_date.trim().to_string()),
+            poster_path: w.poster_path.clone(),
+            tracked: true,
+        });
+    }
+    // 2) The month's TMDB releases — tracked when they match a watchlist row.
+    for u in upcoming {
+        if let Some(i) = locate(&rows, u.tmdb_id, &u.title, &u.release_date) {
+            let r = &mut rows[i];
+            r.tracked = true;
+            if r.poster_path.is_none() {
+                r.poster_path = u.poster_path.clone();
+            }
+            if r.release_date.trim().is_empty() {
+                r.release_date = u.release_date.trim().to_string();
+            }
+            if r.kind.trim().is_empty() {
+                r.kind = u.kind.clone();
+            }
+            if r.title.trim().is_empty() {
+                r.title = u.title.clone();
+            }
+            continue;
+        }
+        rows.push(CalendarRow {
+            kind: u.kind.clone(),
+            tmdb_id: u.tmdb_id,
+            title: u.title.clone(),
+            release_date: u.release_date.trim().to_string(),
+            poster_path: u.poster_path.clone(),
+            tracked: false,
+        });
+    }
+    rows.sort_by(|a, b| {
+        let (da, db) = (a.release_date.trim(), b.release_date.trim());
+        match (da.is_empty(), db.is_empty()) {
+            (true, true) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => da
+                .cmp(db)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        }
+    });
+    rows
+}
+
+/// The TMDB w342 poster URL for an upcoming item's `poster_path`, reusing the
+/// module's existing CDN base ([`release_poster_url`]). `None` for a blank path
+/// — no fabricated poster.
+#[allow(dead_code)] // wired into the Calendar surface in wave 2
+pub fn upcoming_poster_url(poster_path: Option<&str>) -> Option<String> {
+    poster_path.and_then(release_poster_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +647,82 @@ mod tests {
         assert_eq!(release_poster_url(""), None);
         assert_eq!(release_poster_url("   "), None);
         assert_eq!(release_poster_url("poster.jpg"), None);
+    }
+
+    // ---- merged calendar (watchlist + TMDB upcoming) -----------------------
+
+    fn up(kind: &str, id: i64, title: &str, date: &str, poster: Option<&str>) -> UpcomingItem {
+        UpcomingItem {
+            tmdb_id: id,
+            kind: kind.into(),
+            title: title.into(),
+            release_date: date.into(),
+            poster_path: poster.map(|s| s.to_string()),
+            overview: String::new(),
+        }
+    }
+
+    #[test]
+    fn merge_marks_tracked_and_adds_untracked() {
+        let wl = vec![w("movie", 101, "Jumanji: Open World", "2026-12-25", true)];
+        let up = vec![
+            up("movie", 101, "Jumanji: Open World", "2026-12-25", Some("/j.jpg")),
+            up("movie", 999, "Untracked Indie", "2026-12-20", Some("/u.jpg")),
+            up("tv", 201, "Stranger Things S5", "2026-12-31", None),
+        ];
+        let rows = merge_upcoming(&wl, &up);
+        assert_eq!(rows.len(), 3);
+        let by = |t: &str| rows.iter().find(|r| r.title == t).unwrap().clone();
+        assert!(by("Jumanji: Open World").tracked);
+        // The watchlist row had no poster; the TMDB one filled it.
+        assert_eq!(by("Jumanji: Open World").poster_path.as_deref(), Some("/j.jpg"));
+        assert!(!by("Untracked Indie").tracked);
+        assert_eq!(by("Untracked Indie").tmdb_id, 999);
+        // Sorted soonest-first.
+        assert_eq!(
+            rows.iter().map(|r| r.release_date.as_str()).collect::<Vec<_>>(),
+            ["2026-12-20", "2026-12-25", "2026-12-31"]
+        );
+    }
+
+    #[test]
+    fn merge_dedupes_by_title_and_date_when_ids_differ() {
+        // The watchlist row has id 0 (unknown); the TMDB row has a real id.
+        let wl = vec![w("movie", 0, "Mystery Film [4K]", "2026-12-10", true)];
+        let up = vec![up("movie", 555, "Mystery Film", "2026-12-10", Some("/m.jpg"))];
+        let rows = merge_upcoming(&wl, &up);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].tracked);
+        assert_eq!(rows[0].tmdb_id, 0, "the tracked watchlist row's id is kept");
+        assert_eq!(rows[0].poster_path.as_deref(), Some("/m.jpg"));
+    }
+
+    #[test]
+    fn merge_puts_tba_last_and_keeps_untracked_undated_rows() {
+        let wl = vec![w("movie", 1, "Dated", "2026-12-01", true)];
+        let up = vec![up("movie", 2, "No Date", "", Some("/n.jpg"))];
+        let rows = merge_upcoming(&wl, &up);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "Dated");
+        assert_eq!(rows[1].title, "No Date");
+        assert!(rows[1].release_date.is_empty());
+        assert!(!rows[1].tracked);
+    }
+
+    #[test]
+    fn merge_empty_sources_and_poster_helper() {
+        assert!(merge_upcoming(&[], &[]).is_empty());
+        let rows = merge_upcoming(&[], &[up("movie", 7, "Solo", "2026-12-05", None)]);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].tracked);
+        assert_eq!(
+            upcoming_poster_url(Some("/x.jpg")).as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/x.jpg")
+        );
+        assert_eq!(upcoming_poster_url(None), None);
+        assert_eq!(upcoming_poster_url(Some("")), None);
+        assert!(!rows[0].as_watch_item().watched, "tracked flag flows to the WatchItem");
+        assert_eq!(norm_title("A Quiet Place (2018) [4K]"), "aquietplace");
+        assert_eq!(norm_title("Night 2"), "night2");
     }
 }

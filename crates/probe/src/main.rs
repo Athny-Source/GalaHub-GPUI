@@ -85,6 +85,11 @@ mod imp {
                     println!("[probe] series FAILED: {e}");
                 }
             }
+            "catalog" => {
+                if let Err(e) = probe_catalog() {
+                    println!("[probe] catalog FAILED: {e}");
+                }
+            }
             "diag" => diag(),
             "all" | _ => {
                 let query = args.get(2).cloned().unwrap_or_else(|| "Inception".to_string());
@@ -355,6 +360,43 @@ mod imp {
         );
         let head: String = r.manifest.chars().take(80).collect();
         println!("[probe] nepu manifest len={} head={head:?}", r.manifest.len());
+        Ok(())
+    }
+
+    /// Live-probe the catalog tabs added in wave 1: build each tab's real NEPU
+    /// `?filter=<json>` URL (Movies / Series / Cartoons / 4K) and browse it
+    /// through the off-screen host, printing one honest line per tab.
+    fn probe_catalog() -> Result<(), String> {
+        let host = Host::build("about:blank", nepu::INIT_JS)?;
+        let to = nepu::Timeouts::default();
+        let mut nh = NepuHost { host: &host };
+        // The four owner-named tabs (3D is also defined but optional here).
+        let wanted = ["movies", "series", "cartoons", "4k", "3d"];
+        for tab in nepu::catalog_tabs() {
+            if !wanted.contains(&tab.id.as_str()) {
+                continue;
+            }
+            let url = nepu::catalog_url(&tab, &[], 1)?;
+            match nepu::browse_with(&mut nh, &url, &to) {
+                Ok(page) => {
+                    let first = page
+                        .items
+                        .first()
+                        .map(|i| i.title.clone())
+                        .unwrap_or_default();
+                    println!(
+                        "[probe] catalog {} {} -> {} row(s), first: {}",
+                        tab.id,
+                        url,
+                        page.items.len(),
+                        first
+                    );
+                }
+                Err(e) => {
+                    println!("[probe] catalog {} {} -> ERROR: {}", tab.id, url, e);
+                }
+            }
+        }
         Ok(())
     }
 
