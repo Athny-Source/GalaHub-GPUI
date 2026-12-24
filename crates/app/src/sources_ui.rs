@@ -272,9 +272,10 @@ impl SourcePage {
 }
 
 /// The sources-hub page id (cards open from here; source pages return here).
+#[allow(dead_code)] // the standalone Sources hub page is retired in wave 2b
 pub const SOURCES_PAGE: &str = "sources";
 /// Back-affordance label on every source page.
-pub const BACK_LABEL: &str = "← Sources";
+pub const BACK_LABEL: &str = "← Settings";
 
 /// The top-strip tag for a source page id (uppercase source name), or `None`.
 pub fn source_tag(page: &str) -> Option<&'static str> {

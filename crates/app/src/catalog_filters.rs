@@ -70,6 +70,9 @@ pub fn find_tab(tab_id: &str) -> Option<CatalogTab> {
 /// `Nepu.tsx` default of "Popularity").
 pub const DEFAULT_SORT: &str = "popular";
 
+/// The tab the Discover hub opens on.
+pub const DEFAULT_TAB: &str = "movies";
+
 /// The user's catalog selection: the active tab id plus one value per filter
 /// key. Values are stored as `key -> value`; an empty value means "All".
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +134,7 @@ impl CatalogSelection {
 
     /// The `?filter=<json>` object for the current selection alone (no tab
     /// defaults) — handy for display/tests.
+    #[allow(dead_code)]
     pub fn filter_json(&self) -> String {
         nepu::build_filter_json(&self.as_pairs())
     }
@@ -145,6 +149,55 @@ impl CatalogSelection {
             return Err(format!("catalog tab '{}' is not supported by NEPU", tab.id));
         }
         nepu::catalog_url(&tab, &self.as_pairs(), page)
+    }
+
+    /// Advance `key`'s value to the next real option (wrapping). Returns the new
+    /// `(value, label)` pair, or `None` when the key is not a real filter.
+    pub fn cycle(&mut self, key: &str) -> Option<(String, String)> {
+        let ctrl = filter_controls().into_iter().find(|c| c.key == key)?;
+        if ctrl.options.is_empty() {
+            return None;
+        }
+        let cur = self.get(key).to_string();
+        let idx = ctrl
+            .options
+            .iter()
+            .position(|(v, _)| v == &cur)
+            .unwrap_or(0);
+        let next = ctrl.options[(idx + 1) % ctrl.options.len()].clone();
+        self.set(key, &next.0);
+        Some(next)
+    }
+
+    /// The display label for `key`'s current value ("All" when unset; the real
+    /// option label when known; else the raw value).
+    pub fn value_label(&self, key: &str) -> String {
+        let cur = self.get(key);
+        if cur.is_empty() {
+            return "All".to_string();
+        }
+        if let Some(ctrl) = filter_controls().into_iter().find(|c| c.key == key) {
+            if let Some((_, l)) = ctrl.options.iter().find(|(v, _)| v == cur) {
+                return l.clone();
+            }
+        }
+        cur.to_string()
+    }
+
+    /// Reset the user's filters: clear Quality/Genre (so the tab's own default
+    /// applies again) and restore the default sort.
+    pub fn clear_filters(&mut self) {
+        self.set("quality", "");
+        self.set("category", "");
+        self.set("sorting", DEFAULT_SORT);
+    }
+
+    /// Whether any filter differs from the tab's default (Sort at
+    /// [`DEFAULT_SORT`], no Quality/Genre chosen).
+    pub fn is_filtered(&self) -> bool {
+        self.get("sorting") != DEFAULT_SORT
+            || !self.get("quality").is_empty()
+            || !self.get("category").is_empty()
     }
 }
 
@@ -222,5 +275,42 @@ mod tests {
         let url = sel.build_url(1).unwrap();
         assert!(url.contains("imdb") && url.contains("Ultra"), "{url}");
         assert!(url.contains("category") && url.contains("3"), "cartoons category kept: {url}");
+    }
+
+    #[test]
+    fn cycle_walks_real_options_and_wraps() {
+        let mut sel = CatalogSelection::new("movies");
+        // Quality starts unset ("All", value ""), cycles to the first real
+        // option then onward, skipping back to All at the end.
+        assert_eq!(sel.get("quality"), "");
+        assert_eq!(sel.value_label("quality"), "All");
+        let first = sel.cycle("quality").unwrap();
+        assert_eq!(first, ("CAM".to_string(), "CAM".to_string()));
+        assert_eq!(sel.value_label("quality"), "CAM");
+        // Walking the whole option list returns to All (empty value).
+        let n = filter_controls().iter().find(|c| c.key == "quality").unwrap().options.len();
+        for _ in 1..n {
+            sel.cycle("quality");
+        }
+        assert_eq!(sel.get("quality"), "", "wraps back to All");
+        // An unknown key is a no-op.
+        assert!(sel.cycle("nope").is_none());
+    }
+
+    #[test]
+    fn clear_filters_restores_defaults_and_flag() {
+        let mut sel = CatalogSelection::new("4k");
+        sel.set("sorting", "imdb");
+        sel.set("quality", "HD");
+        sel.set("category", "3");
+        assert!(sel.is_filtered());
+        sel.clear_filters();
+        assert!(!sel.is_filtered());
+        assert_eq!(sel.get("sorting"), DEFAULT_SORT);
+        assert_eq!(sel.get("quality"), "");
+        // Clearing Category lets the 4K tab's own default (31) apply again.
+        let url = sel.build_url(1).unwrap();
+        assert!(url.contains("31"), "4K tab default category returns: {url}");
+        assert!(!url.contains("\"category\":\"3\""), "{url}");
     }
 }

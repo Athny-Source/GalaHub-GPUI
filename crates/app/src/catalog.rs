@@ -23,6 +23,7 @@ use crate::titles;
 /// Which tab a catalog browse targets. `Tv` browses NEPU `/shows` (series);
 /// `Anime` browses NEPU `/anime`; `Movie` browses NEPU `/movies` (the Discover
 /// tab's catalog mode).
+#[allow(dead_code)] // Tv/Movie slots retired in wave 2b (Discover uses its own filtered slot)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogTab {
     Tv,
@@ -227,36 +228,68 @@ pub fn card_pill(c: &CatalogCard) -> String {
     "NEPU".to_string()
 }
 
-/// A short honest sub-line for the tab heading.
+/// A short honest sub-line for a tab heading.
 pub fn status_line(state: &CatalogState, tab: CatalogTab) -> String {
+    status_line_for(state, tab.label(), tab.base_url(), tab.browse_label())
+}
+
+/// The tab-agnostic form of [`status_line`], for a catalog whose target is a
+/// [`crate::catalog_filters::CatalogSelection`] (the Discover hub's Series /
+/// Cartoons / 4K / 3D tabs, whose section is not one of the three fixed
+/// [`CatalogTab`]s). `label` is the display name, `base_url` the section URL the
+/// rows came from, `browse_label` the "browse the catalog" affordance label.
+pub fn status_line_for(
+    state: &CatalogState,
+    label: &str,
+    base_url: &str,
+    browse_label: &str,
+) -> String {
     match state {
         CatalogState::Idle => format!(
-            "Library view · press “{}” to browse the live NEPU {} catalog.",
-            tab.browse_label(),
-            tab.label()
+            "Library view · press “{browse_label}” to browse the live NEPU {label} catalog."
         ),
-        CatalogState::Loading { .. } => format!("Loading NEPU catalog ({})…", tab.base_url()),
+        CatalogState::Loading { .. } => format!("Loading NEPU catalog ({base_url})…"),
         CatalogState::Loaded(p) if p.appending => format!(
-            "{} NEPU catalog row{} · loading more from {}…",
+            "{} NEPU catalog row{} · loading more from {base_url}…",
             p.cards.len(),
             if p.cards.len() == 1 { "" } else { "s" },
-            tab.base_url()
         ),
         CatalogState::Loaded(p) => {
             let more = if has_more(p) { " · more available" } else { "" };
             format!(
-                "{} NEPU catalog row{} · live from {}{}",
+                "{} NEPU catalog row{} · live from {base_url}{more}",
                 p.cards.len(),
                 if p.cards.len() == 1 { "" } else { "s" },
-                tab.base_url(),
-                more
             )
         }
         CatalogState::Error(e) => format!("NEPU catalog failed — {e}"),
     }
 }
 
+/// The feature-hero candidates for a catalog (the Anime page): the first `max`
+/// real cards in catalog order. A card with no usable title is skipped so the
+/// hero never headlines a blank tile — nothing is fabricated.
+pub fn feature_slides(cards: &[CatalogCard], max: usize) -> Vec<CatalogCard> {
+    cards
+        .iter()
+        .filter(|c| !c.title.trim().is_empty())
+        .take(max)
+        .cloned()
+        .collect()
+}
+
+/// Which feature slide a monotonically increasing `tick` selects (wraps; 0 for
+/// an empty list). Pure so the Anime hero rotation is unit-tested.
+pub fn feature_slide(len: usize, tick: u64) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (tick as usize) % len
+    }
+}
+
 /// One-line label describing the active view mode for the toggle.
+#[allow(dead_code)] // retired with the Discover/Discover toggle in wave 2b
 pub fn view_note(mode: CatalogView, tab: CatalogTab) -> String {
     match mode {
         CatalogView::Library => format!("{} library rows", tab.label()),
@@ -493,5 +526,44 @@ mod tests {
         assert_eq!(CatalogState::Error("x".into()).req(), 0);
         let loaded = CatalogState::Loaded(page_from(&page(vec![item("a", "A", "", "", "")]), 8));
         assert_eq!(loaded.req(), 8);
+    }
+
+    #[test]
+    fn status_line_for_is_tab_agnostic() {
+        let idle = status_line_for(&CatalogState::Idle, "Series", "https://nepu.us/shows", "Browse NEPU series");
+        assert!(idle.contains("NEPU Series catalog"), "{idle}");
+        let loaded = CatalogState::Loaded(page_from(
+            &page_next(vec![item("a", "A", "", "", "")], "https://nepu.us/shows?page=2"),
+            1,
+        ));
+        let s = status_line_for(&loaded, "Series", "https://nepu.us/shows?filter=[]", "Browse NEPU series");
+        assert!(s.contains("live from https://nepu.us/shows?filter=[]"), "{s}");
+        assert!(s.contains("more available"), "{s}");
+        // The fixed-tab form delegates to it, so both agree.
+        assert_eq!(status_line(&CatalogState::Loading { req: 1 }, CatalogTab::Anime), status_line_for(&CatalogState::Loading { req: 1 }, "Anime", "https://nepu.us/anime", "Browse NEPU anime"));
+    }
+
+    #[test]
+    fn feature_slides_keep_real_titled_cards_in_order() {
+        let cards = vec![
+            CatalogCard { href: "a".into(), title: "Frieren".into(), ..Default::default() },
+            CatalogCard { href: "b".into(), title: "   ".into(), ..Default::default() },
+            CatalogCard { href: "c".into(), title: "Dandadan".into(), ..Default::default() },
+            CatalogCard { href: "d".into(), title: "Solo Leveling".into(), ..Default::default() },
+        ];
+        let slides = feature_slides(&cards, 5);
+        // The blank-titled card is skipped; order preserved; capped at max.
+        assert_eq!(slides.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), vec!["Frieren", "Dandadan", "Solo Leveling"]);
+        assert_eq!(feature_slides(&cards, 2).len(), 2);
+        assert!(feature_slides(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn feature_slide_wraps_and_guards_empty() {
+        assert_eq!(feature_slide(0, 7), 0);
+        assert_eq!(feature_slide(3, 0), 0);
+        assert_eq!(feature_slide(3, 2), 2);
+        assert_eq!(feature_slide(3, 3), 0);
+        assert_eq!(feature_slide(3, 10), 1);
     }
 }

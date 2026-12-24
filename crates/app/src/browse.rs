@@ -6,6 +6,10 @@
 //! "Dub"/"Ongoing" have no data source in hub.db yet, so they are NOT offered
 //! as fake filters; the chips here are only ones a real column can answer.
 
+// The standalone TV page these model was removed from the rail in wave 2b; the
+// code is retained (the TV NEPU catalog is still reachable in code).
+#![allow(dead_code)]
+
 use galahub_core::db::{LibraryItem, WatchProgress};
 use galahub_core::organize;
 

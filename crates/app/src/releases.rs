@@ -276,6 +276,8 @@ pub fn group(items: &[WatchItem]) -> Vec<DayGroup> {
     }
     dated.sort_by(|a, b| {
         a.0.cmp(&b.0)
+            // Tracked rows sort before untracked ones inside each date group.
+            .then_with(|| b.1.watched.cmp(&a.1.watched))
             .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
             .then_with(|| a.1.kind.cmp(&b.1.kind))
             .then_with(|| a.1.id.cmp(&b.1.id))
@@ -295,9 +297,9 @@ pub fn group(items: &[WatchItem]) -> Vec<DayGroup> {
     }
     if !tba.is_empty() {
         tba.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
+            b.watched
+                .cmp(&a.watched)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
                 .then_with(|| a.kind.cmp(&b.kind))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -480,11 +482,16 @@ pub fn merge_upcoming(watchlist: &[WatchItem], upcoming: &[UpcomingItem]) -> Vec
     rows.sort_by(|a, b| {
         let (da, db) = (a.release_date.trim(), b.release_date.trim());
         match (da.is_empty(), db.is_empty()) {
-            (true, true) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            (true, true) => b
+                .tracked
+                .cmp(&a.tracked)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
             (true, false) => std::cmp::Ordering::Greater,
             (false, true) => std::cmp::Ordering::Less,
             (false, false) => da
                 .cmp(db)
+                // Tracked rows sort before untracked ones within a date group.
+                .then_with(|| b.tracked.cmp(&a.tracked))
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
         }
     });
@@ -609,6 +616,28 @@ mod tests {
         ]);
         assert_eq!(same_day.len(), 1);
         assert_eq!(same_day[0].rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Alpha", "zeta"]);
+    }
+
+    #[test]
+    fn tracked_rows_sort_before_untracked_within_a_day() {
+        // Tracked status beats title order inside one date group: the tracked
+        // "zeta" comes before the untracked "Alpha", not after it.
+        let g = group(&[
+            w("movie", 1, "Alpha", "2026-12-25", false),
+            w("tv", 2, "zeta", "2026-12-25", true),
+            w("movie", 3, "Beta", "2026-12-25", false),
+        ]);
+        assert_eq!(g.len(), 1);
+        assert_eq!(
+            g[0].rows.iter().map(|r| (r.title.as_str(), r.watched)).collect::<Vec<_>>(),
+            [("zeta", true), ("Alpha", false), ("Beta", false)]
+        );
+        // And inside the TBA group too.
+        let tba = group(&[
+            w("movie", 1, "Alpha", "", false),
+            w("tv", 2, "zeta", "", true),
+        ]);
+        assert_eq!(tba[0].rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["zeta", "Alpha"]);
     }
 
     #[test]

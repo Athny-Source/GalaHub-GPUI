@@ -25,6 +25,7 @@ use galahub_core::downloads_runner::STATUS_PAUSED;
 use galahub_core::db::{
     self, HistoryEntry, LibraryItem, Recommendation, SpeedRow, WatchItem, WatchProgress,
 };
+use galahub_core::domain_probe;
 use galahub_core::iptv;
 use galahub_core::movy;
 use galahub_core::mpv_ipc::MediaPrefs;
@@ -45,11 +46,13 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Render,
     ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement as _,
     Styled, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, relative,
+    rgb, rgba,
 };
 
 use crate::art;
 use crate::browse::{self, AnimeChip, TvChip};
 use crate::catalog::{self, CatalogState, CatalogTab, CatalogView};
+use crate::catalog_filters::{self, CatalogSelection};
 use crate::discover::{self, DiscoverChip, Sort};
 use crate::downloads_service::{DownloadsService, ResolvedJob, ServiceConfig};
 use crate::downloads_ui;
@@ -66,6 +69,7 @@ use crate::home;
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::player_bar;
 use crate::player_bar::{ControlAction, MpvCtl};
+use crate::prefs::Prefs;
 use crate::theme::{self, Theme};
 use crate::webview::player_ctrl::{
     self, Decision, PlayerLayout, PlayerLocation, PlayerLocationState, PlayerPrefs,
@@ -191,16 +195,16 @@ struct NavItem {
     icon: &'static str,
 }
 
-/// Rail destinations from UI-DECISIONS: Home, Calendar, Library, Movies,
-/// Anime, Sources, Downloads, Settings. No Live TV tab and (owner, wave 1) no
-/// standalone TV tab either — the TV NEPU catalog remains reachable in code.
-const NAV: [NavItem; 8] = [
+/// Rail destinations (owner wave 2b): Home, Calendar, Library, Movies,
+/// Anime, Downloads, Settings. The standalone **Sources** tab was removed — its
+/// pages now live under Settings — and TV/Live TV are gone too (the TV NEPU
+/// catalog remains reachable in code).
+const NAV: [NavItem; 7] = [
     NavItem { id: "home", label: "Home", icon: "⌂" },
     NavItem { id: "calendar", label: "Calendar", icon: "▦" },
     NavItem { id: "library", label: "Library", icon: "▤" },
     NavItem { id: "movies", label: "Movies", icon: "▶" },
     NavItem { id: "anime", label: "Anime", icon: "◈" },
-    NavItem { id: "sources", label: "Sources", icon: "❖" },
     NavItem { id: "downloads", label: "Downloads", icon: "⇩" },
     NavItem { id: "settings", label: "Settings", icon: "⚙" },
 ];
@@ -310,6 +314,37 @@ pub fn date_in_month(date: &str, y: i32, m: u32) -> bool {
     }
 }
 
+/// Rewrite a NEPU URL's `nepu.us` host to the prefs domain override (when one
+/// is set) so a moved NEPU domain is honoured for catalog browsing. Only the
+/// core default host is rewritten; any other host (or a missing override) is
+/// left untouched. Pure so it is unit-tested.
+pub fn apply_nepu_domain(url: &str, override_host: Option<&str>) -> String {
+    const DEFAULT_HOST: &str = "nepu.us";
+    let host = match override_host {
+        Some(h) if !h.trim().is_empty() => h.trim(),
+        _ => return url.to_string(),
+    };
+    match url.find("://nepu.us") {
+        Some(i) => {
+            let head = &url[..i + 3]; // through "://"
+            let tail = &url[i + 3 + DEFAULT_HOST.len()..];
+            format!("{head}{host}{tail}")
+        }
+        None => url.to_string(),
+    }
+}
+
+/// The build's default host for a source with a real domain (used as the
+/// `current_domain` hint for the OpenRouter domain autofetch). Pure.
+pub fn source_default_domain(id: &str) -> &'static str {
+    match id {
+        "nepu" => "nepu.us",
+        "movy" => "movy.sc",
+        "cinejoy" => "cinejoy.pk",
+        _ => "",
+    }
+}
+
 /// User-agent for the hidden resolver pages, so source sites serve their full
 /// desktop markup rather than a bot/minimal page.
 pub const RESOLVER_USER_AGENT: &str =
@@ -402,7 +437,9 @@ pub struct AppView {
     /// table is absent -> honest "not connected" / "not measured yet").
     speeds: Result<Vec<SpeedRow>, String>,
     /// Discover (Movies) chip + sort state (U4).
+    #[allow(dead_code)]
     discover_chip: DiscoverChip,
+    #[allow(dead_code)]
     discover_sort: Sort,
     /// Discover card under the pointer (hover actions render only for it).
     discover_hover: Option<i64>,
@@ -411,19 +448,26 @@ pub struct AppView {
     /// U7c), or PLAY / download (still waiting for MP3 / MP4).
     discover_note: Option<String>,
     /// TV / Anime tab chip + sort state (U5).
+    #[allow(dead_code)]
     tv_chip: TvChip,
+    #[allow(dead_code)]
     tv_sort: Sort,
+    #[allow(dead_code)]
     anime_chip: AnimeChip,
+    #[allow(dead_code)]
     anime_sort: Sort,
     /// TV / Anime tab view mode + the live NEPU catalog browse state. Each tab
     /// can either show its scoped local library rows (the previous behaviour)
     /// or browse the live NEPU catalog (`/shows`, `/anime`) through the same
     /// off-screen WebView2 resolver host the movies use.
+    #[allow(dead_code)]
     tv_view: CatalogView,
+    #[allow(dead_code)]
     anime_view: CatalogView,
     tv_catalog: CatalogState,
     anime_catalog: CatalogState,
     /// Discover (Movies) view mode + its live NEPU `/movies` catalog state.
+    #[allow(dead_code)]
     discover_view: CatalogView,
     discover_catalog: CatalogState,
     /// Per-tab honest note for the last catalog action (e.g. a failed
@@ -637,6 +681,32 @@ pub struct AppView {
     cal_upcoming_note: Option<String>,
     /// Scroll handle for the release list (drives the month flip at the bounds).
     cal_scroll: ScrollHandle,
+    // ── Wave 2b: Discover catalog filters + Settings prefs ──
+    /// The GPUI-owned preference store (theme / source priority / per-source
+    /// domain overrides). Loaded once at startup; the theme is applied then.
+    prefs: Prefs,
+    /// The Discover hub's NEPU catalog selection (tab id + one value per filter
+    /// key) — the Series / Cartoons / 4K / 3D tabs and Sort / Quality / Genre.
+    discover_sel: CatalogSelection,
+    /// The Discover catalog browse state (a filtered listing, distinct from the
+    /// Anime tab's `/anime` state).
+    discover_filters_catalog: CatalogState,
+    // ── Wave 2b: Anime feature hero ──
+    /// Which feature slide the Anime hero is showing (index into the loaded
+    /// catalog's first few cards).
+    anime_hero: usize,
+    /// A monotonic tick driving the Anime hero rotation (so a wrap-around does
+    /// not depend on the slide count).
+    anime_hero_tick: u64,
+    /// Whether the Anime hero auto-rotate loop is running.
+    anime_hero_started: bool,
+    // ── Wave 2b: Settings → Sources block ──
+    /// Per-source domain override edit buffers, keyed by source id.
+    domain_edit: HashMap<String, String>,
+    /// Focus handles for the domain override inputs, keyed by source id.
+    domain_focus: HashMap<String, FocusHandle>,
+    /// Per-source "⟳ Autofetch domains" status (the last run's honest result).
+    source_autofetch: HashMap<String, AutofetchState>,
 }
 
 /// Why the shared resolver is running — decides what `resolve_finished` does
@@ -660,6 +730,36 @@ enum DownloadsState {
     Unavailable(String),
 }
 
+/// Per-source "⟳ Autofetch domains" status shown under a Settings source card.
+enum AutofetchState {
+    /// A background autofetch is in flight ("Checking domains…").
+    Loading,
+    /// The honest result: the working domains found, or the real error.
+    Done(Result<Vec<String>, String>),
+}
+
+/// Which catalog-state vector a browse targets. The three fixed [`CatalogTab`]s
+/// plus the Discover hub's own filtered slot. The `Tv` / `Movie` slots are
+/// retained for the retired TV tab + the old Discover movie slot.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatSlot {
+    Tv,
+    Anime,
+    Movie,
+    Discover,
+}
+
+impl From<CatalogTab> for CatSlot {
+    fn from(t: CatalogTab) -> Self {
+        match t {
+            CatalogTab::Tv => CatSlot::Tv,
+            CatalogTab::Anime => CatSlot::Anime,
+            CatalogTab::Movie => CatSlot::Movie,
+        }
+    }
+}
+
 impl AppView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let search_focus = cx.focus_handle();
@@ -670,8 +770,21 @@ impl AppView {
         let iptv_add_file_focus = cx.focus_handle();
         let resolver_focus = cx.focus_handle();
         let downloads_url_focus = cx.focus_handle();
+        // Wave 2b: load the GPUI prefs store and apply the persisted theme
+        // process-wide before the first paint (the shell's `theme` mirrors it).
+        let prefs = Prefs::load();
+        theme::set_active(prefs.theme());
+        let mut domain_focus: HashMap<String, FocusHandle> = HashMap::new();
+        let mut domain_edit: HashMap<String, String> = HashMap::new();
+        for name in ["nepu", "movy", "cinejoy"] {
+            domain_focus.insert(name.to_string(), cx.focus_handle());
+            domain_edit.insert(
+                name.to_string(),
+                prefs.source_domain(name).unwrap_or_default(),
+            );
+        }
         let mut view = Self {
-            theme: Theme::navy(),
+            theme: theme::current(),
             page: "home",
             db_path: "(no path)".into(),
             library: Err("not loaded yet".into()),
@@ -799,6 +912,15 @@ impl AppView {
             cal_upcoming_loading: None,
             cal_upcoming_note: None,
             cal_scroll: ScrollHandle::new(),
+            prefs,
+            discover_sel: CatalogSelection::new(catalog_filters::DEFAULT_TAB),
+            discover_filters_catalog: CatalogState::Idle,
+            anime_hero: 0,
+            anime_hero_tick: 0,
+            anime_hero_started: false,
+            domain_edit,
+            domain_focus,
+            source_autofetch: HashMap::new(),
         };
         view.load();
         view.ensure_posters(cx);
@@ -1954,19 +2076,38 @@ impl AppView {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // NEPU catalog browsing for the TV / Anime tabs
+    // NEPU catalog browsing for the TV / Anime tabs + the Discover hub
     // ══════════════════════════════════════════════════════════════════════════
 
-    /// The catalog browse state for a tab.
-    fn catalog_state(&self, tab: CatalogTab) -> &CatalogState {
-        match tab {
-            CatalogTab::Tv => &self.tv_catalog,
-            CatalogTab::Anime => &self.anime_catalog,
-            CatalogTab::Movie => &self.discover_catalog,
+    /// The catalog state vectors are keyed by a slot. The three fixed
+    /// [`CatalogTab`]s map onto `Tv` / `Anime` / `Movie`; the Discover hub's
+    /// filtered browse uses its own `Discover` slot (its URL depends on the
+    /// chosen tab + filters, not a fixed section).
+    fn slot_state(&self, slot: CatSlot) -> &CatalogState {
+        match slot {
+            CatSlot::Tv => &self.tv_catalog,
+            CatSlot::Anime => &self.anime_catalog,
+            CatSlot::Movie => &self.discover_catalog,
+            CatSlot::Discover => &self.discover_filters_catalog,
         }
     }
 
+    fn set_slot_state(&mut self, slot: CatSlot, state: CatalogState) {
+        match slot {
+            CatSlot::Tv => self.tv_catalog = state,
+            CatSlot::Anime => self.anime_catalog = state,
+            CatSlot::Movie => self.discover_catalog = state,
+            CatSlot::Discover => self.discover_filters_catalog = state,
+        }
+    }
+
+    /// The catalog browse state for a tab.
+    fn catalog_state(&self, tab: CatalogTab) -> &CatalogState {
+        self.slot_state(CatSlot::from(tab))
+    }
+
     /// The view mode (library rows vs NEPU catalog) for a tab.
+    #[allow(dead_code)] // retained for the retired TV tab surface
     fn catalog_view(&self, tab: CatalogTab) -> CatalogView {
         match tab {
             CatalogTab::Tv => self.tv_view,
@@ -2096,7 +2237,7 @@ impl AppView {
                 self.set_catalog_state(tab, CatalogState::Loaded(p.clone()));
                 let status = catalog::status_line(self.catalog_state(tab), tab);
                 self.set_resolver_note(status);
-                self.spawn_catalog_posters(tab, req, p.cards, cx);
+                self.spawn_catalog_posters(CatSlot::from(tab), req, p.cards, cx);
             }
             Err(e) => {
                 eprintln!("[catalog] {} FAILED: {e}", tab.label());
@@ -2117,7 +2258,7 @@ impl AppView {
     /// reload/append between start and finish cannot mis-map them.
     fn spawn_catalog_posters(
         &mut self,
-        tab: CatalogTab,
+        slot: CatSlot,
         req: u64,
         cards: Vec<catalog::CatalogCard>,
         cx: &mut Context<Self>,
@@ -2177,7 +2318,7 @@ impl AppView {
                 out
             });
             let pairs = work.await;
-            let _ = this.update(cx, |view, cx| view.catalog_posters_filled(tab, req, pairs, cx));
+            let _ = this.update(cx, |view, cx| view.catalog_posters_filled(slot, req, pairs, cx));
         })
         .detach();
     }
@@ -2187,16 +2328,16 @@ impl AppView {
     /// the tab's browse request id has moved on (a reload/append superseded it).
     fn catalog_posters_filled(
         &mut self,
-        tab: CatalogTab,
+        slot: CatSlot,
         req: u64,
         pairs: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
         self.catalog_posters_running = false;
-        if self.catalog_state(tab).req() != req {
+        if self.slot_state(slot).req() != req {
             return;
         }
-        if let CatalogState::Loaded(mut page) = self.catalog_state(tab).clone() {
+        if let CatalogState::Loaded(mut page) = self.slot_state(slot).clone() {
             for (href, u) in pairs {
                 if u.is_empty() {
                     continue;
@@ -2205,9 +2346,422 @@ impl AppView {
                     c.poster_url = u;
                 }
             }
-            self.set_catalog_state(tab, CatalogState::Loaded(page));
+            self.set_slot_state(slot, CatalogState::Loaded(page));
             cx.notify();
         }
+    }
+
+    // ── Wave 2b: the Discover hub — filtered NEPU catalog (5 tabs + filters) ──
+
+    /// The Discover catalog URL for `page` with the current tab + filters, with
+    /// the NEPU prefs domain override applied when one is set.
+    fn discover_url(&self, page: u32) -> Result<String, String> {
+        let u = self.discover_sel.build_url(page)?;
+        Ok(apply_nepu_domain(&u, self.nepu_domain_host().as_deref()))
+    }
+
+    /// Trigger the first Discover browse once the hub is shown (catalog is the
+    /// main thing; it loads on open).
+    fn ensure_discover_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.discover_filters_catalog, CatalogState::Idle) {
+            self.discover_reload(window, cx);
+        }
+    }
+
+    /// A tab or filter changed (or the first load): (re)load Discover page 1.
+    fn discover_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = match self.discover_url(1) {
+            Ok(u) => u,
+            Err(e) => {
+                self.set_slot_state(CatSlot::Discover, CatalogState::Error(e.clone()));
+                self.discover_catalog_note = Some(format!("Catalog: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        if !self.resolver_gate.begin() {
+            self.set_resolver_note(
+                "NEPU catalog: a resolve/browse is already running — wait for it to finish.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.set_slot_state(
+                CatSlot::Discover,
+                CatalogState::Error(format!("resolver host unavailable — {e}")),
+            );
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.set_slot_state(
+                    CatSlot::Discover,
+                    CatalogState::Error("the webview hosts were not available".to_string()),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let req = self.next_catalog_req();
+        self.discover_catalog_note = None;
+        self.set_slot_state(CatSlot::Discover, CatalogState::Loading { req });
+        self.set_resolver_note(format!("Loading NEPU catalog ({url})…"));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_browse(&url)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.discover_finished(req, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a Discover browse (page 1): store the real cards + next-page
+    /// link, then start the poster fill. A stale response is dropped.
+    fn discover_finished(
+        &mut self,
+        req: u64,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolver_gate.finish();
+        if self.slot_state(CatSlot::Discover).req() != req {
+            eprintln!("[catalog] Discover stale response (req {req}) dropped");
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(page) => {
+                let p = catalog::page_from(&page, req);
+                let next = if p.next_page.is_empty() { "none".to_string() } else { p.next_page.clone() };
+                eprintln!(
+                    "[catalog] Discover tab={} -> {} row(s) from {} (next: {})",
+                    self.discover_sel.tab_id,
+                    p.cards.len(),
+                    page.url,
+                    next
+                );
+                self.set_slot_state(CatSlot::Discover, CatalogState::Loaded(p.clone()));
+                self.set_resolver_note(self.discover_status());
+                self.spawn_catalog_posters(CatSlot::Discover, req, p.cards, cx);
+            }
+            Err(e) => {
+                eprintln!("[catalog] Discover FAILED: {e}");
+                self.set_slot_state(CatSlot::Discover, CatalogState::Error(e.clone()));
+                self.set_resolver_note(format!("NEPU catalog failed — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The honest Discover catalog status line (tab-agnostic).
+    fn discover_status(&self) -> String {
+        let (label, base) = match self.discover_sel.tab() {
+            Some(t) => (
+                t.label.clone(),
+                self.discover_url(1).unwrap_or_else(|_| t.base_url.clone()),
+            ),
+            None => (self.discover_sel.tab_id.clone(), String::new()),
+        };
+        catalog::status_line_for(self.slot_state(CatSlot::Discover), &label, &base, "Load catalog")
+    }
+
+    /// Fetch the next Discover catalog page ("Load more"), keeping the current
+    /// cards visible and carrying the request id.
+    fn discover_load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = match self.slot_state(CatSlot::Discover).clone() {
+            CatalogState::Loaded(p) if catalog::has_more(&p) && !p.appending => p,
+            _ => return,
+        };
+        if !self.resolver_gate.begin() {
+            self.discover_catalog_note =
+                Some("Load more: a resolve/browse is already running — wait for it to finish.".into());
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.discover_catalog_note = Some(format!("Load more: resolver host unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.discover_catalog_note =
+                    Some("Load more: the webview hosts were not available.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let url = page.next_page.clone();
+        let req = page.req;
+        self.discover_catalog_note = None;
+        self.set_slot_state(CatSlot::Discover, CatalogState::Loaded(catalog::begin_append(&page)));
+        self.set_resolver_note(format!("Loading more NEPU catalog rows from {url}…"));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_browse(&url)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.discover_append_finished(req, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a Discover "Load more": append (deduped) and advance the
+    /// next-page link. A failure keeps the cards + an honest note.
+    fn discover_append_finished(
+        &mut self,
+        req: u64,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolver_gate.finish();
+        let existing = match self.slot_state(CatSlot::Discover).clone() {
+            CatalogState::Loaded(p) if p.req == req => p,
+            _ => {
+                cx.notify();
+                return;
+            }
+        };
+        match res {
+            Ok(page) => {
+                let (merged, added) = catalog::append_page(&existing, &page);
+                eprintln!(
+                    "[catalog] Discover load-more {} -> +{} row(s) ({} total)",
+                    page.url,
+                    added,
+                    merged.cards.len()
+                );
+                let new_cards: Vec<catalog::CatalogCard> =
+                    merged.cards[merged.cards.len() - added..].to_vec();
+                self.set_slot_state(CatSlot::Discover, CatalogState::Loaded(merged));
+                self.set_resolver_note(self.discover_status());
+                if added == 0 {
+                    self.discover_catalog_note = Some(format!(
+                        "Load more: NEPU's next page returned no new rows ({} duplicates skipped).",
+                        page.items.len()
+                    ));
+                }
+                self.spawn_catalog_posters(CatSlot::Discover, req, new_cards, cx);
+            }
+            Err(e) => {
+                eprintln!("[catalog] Discover load-more FAILED: {e}");
+                self.set_slot_state(
+                    CatSlot::Discover,
+                    CatalogState::Loaded(catalog::append_failed(&existing)),
+                );
+                self.discover_catalog_note = Some(format!("Load more failed — {e}"));
+                self.set_resolver_note(format!("Load more failed — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    // ── Wave 2b: the Anime tab loads its NEPU /anime catalog on open ──
+
+    /// Load the Anime catalog the first time the tab is shown (catalog is the
+    /// main thing; no library filter is required).
+    fn ensure_anime_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.anime_catalog, CatalogState::Idle) {
+            self.load_catalog(CatalogTab::Anime, window, cx);
+        }
+    }
+
+    /// Start the Anime feature-hero auto-rotate loop once (6 s per slide).
+    fn ensure_anime_hero_timer(&mut self, cx: &mut Context<Self>) {
+        if self.anime_hero_started {
+            return;
+        }
+        self.anime_hero_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(HERO_INTERVAL_SECS))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.anime_hero_tick(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One Anime hero tick: advance the slide when the catalog has 2+ features.
+    /// Returns whether the loop should keep running (it stops off the Anime tab).
+    fn anime_hero_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.page != "anime" {
+            self.anime_hero_started = false;
+            return false;
+        }
+        let n = self.anime_feature_slides().len();
+        if n < 2 {
+            self.anime_hero_started = false;
+            return false;
+        }
+        self.anime_hero_tick = self.anime_hero_tick.wrapping_add(1);
+        self.anime_hero = catalog::feature_slide(n, self.anime_hero_tick);
+        cx.notify();
+        true
+    }
+
+    /// The Anime feature-hero candidates: the first few real `/anime` cards,
+    /// once the catalog has loaded (empty until then — the hero shows a
+    /// loading placeholder, never a fake title).
+    fn anime_feature_slides(&self) -> Vec<catalog::CatalogCard> {
+        match &self.anime_catalog {
+            CatalogState::Loaded(p) => catalog::feature_slides(&p.cards, HERO_MAX_SLIDES),
+            _ => Vec::new(),
+        }
+    }
+
+    // ── Wave 2b: Settings → source domain overrides + autofetch ──
+
+    /// The effective NEPU host override from prefs (trimmed), or `None`.
+    fn nepu_domain_host(&self) -> Option<String> {
+        self.prefs
+            .source_domain("nepu")
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+    }
+
+    /// Start an off-thread `⟳ Autofetch domains` for a source. Reads the
+    /// OpenRouter key from hub.db read-only, runs the real
+    /// [`domain_probe::autofetch_domains`], and stores the working domains (or
+    /// the honest error). Never runs automatically; one cheap flash call.
+    fn autofetch_domains(&mut self, source_id: &str, source_name: &str, default_domain: &str, cx: &mut Context<Self>) {
+        if matches!(self.source_autofetch.get(source_id), Some(AutofetchState::Loading)) {
+            return;
+        }
+        let key = self.openrouter_key();
+        if key.is_empty() {
+            self.source_autofetch.insert(
+                source_id.to_string(),
+                AutofetchState::Done(Err(
+                    "no OpenRouter API key in hub.db settings ('openrouter_api_key')".into(),
+                )),
+            );
+            cx.notify();
+            return;
+        }
+        let current = self
+            .prefs
+            .source_domain(source_id)
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| default_domain.to_string());
+        let source_id = source_id.to_string();
+        let source_name = source_name.to_string();
+        self.source_autofetch.insert(source_id.clone(), AutofetchState::Loading);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                domain_probe::autofetch_domains(
+                    &key,
+                    domain_probe::DEFAULT_MODEL,
+                    &source_name,
+                    &current,
+                )
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.autofetch_finished(&source_id, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a domain autofetch: pick the first working domain into the
+    /// override field + prefs (with a timestamp), record the honest result.
+    fn autofetch_finished(
+        &mut self,
+        source_id: &str,
+        res: Result<Vec<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(domains) = &res {
+            if let Some(best) = domains.first() {
+                self.domain_edit.insert(source_id.to_string(), best.clone());
+                let _ = self.prefs.set_source_domain(source_id, best);
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs().to_string())
+                    .unwrap_or_default();
+                let _ = self.prefs.set_source_domain_checked_at(source_id, &ts);
+            }
+        }
+        self.source_autofetch.insert(source_id.to_string(), AutofetchState::Done(res));
+        cx.notify();
+    }
+
+    /// The OpenRouter API key from hub.db (read-only). Never logged or printed.
+    fn openrouter_key(&self) -> String {
+        paths::default_db_path()
+            .ok()
+            .and_then(|p| db::open_read_only(&p).ok())
+            .and_then(|c| db::settings_get(&c, "openrouter_api_key").ok().flatten())
+            .map(|k| k.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Persist a source domain override (from its Settings input) to prefs.
+    fn save_domain_override(&mut self, source_id: &str, cx: &mut Context<Self>) {
+        let value = self.domain_edit.get(source_id).cloned().unwrap_or_default();
+        let value = value.trim().to_string();
+        let note = match if value.is_empty() {
+            self.prefs.delete(&crate::prefs::source_domain_key(source_id))
+        } else {
+            self.prefs.set_source_domain(source_id, &value)
+        } {
+            Ok(()) => settings::pref_saved_note(
+                &crate::prefs::source_domain_key(source_id),
+                if value.is_empty() { "(cleared)" } else { value.as_str() },
+                self.prefs.path(),
+            ),
+            Err(e) => format!("Domain override not saved — {e}"),
+        };
+        self.settings_note = Some(note);
+        cx.notify();
+    }
+
+    /// Apply a theme pick: persist it, set it active, mirror the palette and
+    /// repaint (every `self.theme` read now uses the new palette).
+    fn apply_theme(&mut self, id: theme::ThemeId, cx: &mut Context<Self>) {
+        let note = match settings::save_theme(&mut self.prefs, id) {
+            Ok(()) => settings::pref_saved_note("ui_theme", id.id(), self.prefs.path()),
+            Err(e) => format!("Theme not saved — {e}"),
+        };
+        theme::set_active(id);
+        self.theme = theme::current();
+        self.settings_note = Some(note);
+        cx.notify();
+    }
+
+    /// Apply a download source-priority pick through the GPUI prefs store (the
+    /// ungated path — hub.db is never touched).
+    fn apply_source_priority(&mut self, p: settings::SourcePriority, cx: &mut Context<Self>) {
+        let note = match settings::save_source_priority(&mut self.prefs, p) {
+            Ok(()) => settings::pref_saved_note(settings::KEY_SOURCE_PRIORITY, p.key(), self.prefs.path()),
+            Err(e) => format!("Source priority not saved — {e}"),
+        };
+        self.settings_note = Some(note);
+        cx.notify();
     }
 
     /// Fetch the next NEPU catalog page for a tab's "Load more" affordance:
@@ -2308,7 +2862,7 @@ impl AppView {
                         )),
                     );
                 }
-                self.spawn_catalog_posters(tab, req, new_cards, cx);
+                self.spawn_catalog_posters(CatSlot::from(tab), req, new_cards, cx);
             }
             Err(e) => {
                 eprintln!("[catalog] {} load-more FAILED: {e}", tab.label());
@@ -2399,6 +2953,7 @@ impl AppView {
     }
 
     /// The Library / NEPU-catalog segmented toggle for a TV/Anime tab.
+    #[allow(dead_code)] // TV/Anime library-vs-catalog toggle retired in wave 2b
     fn render_catalog_toggle(&self, tab: CatalogTab, view: CatalogView, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let mut row = div().flex().flex_row().items_center().gap(px(6.));
@@ -3517,9 +4072,11 @@ impl AppView {
         }
     }
 
-    /// The sources-hub page id (cards open from here).
+    /// Where a source detail page's ◀ Back returns to. The standalone Sources
+    /// tab was removed in wave 2b — the source pages are opened from Settings,
+    /// so Back goes there.
     fn sources_home() -> &'static str {
-        sources_ui::SOURCES_PAGE
+        "settings"
     }
 
     /// A small section card (uppercase tag + body).
@@ -6521,6 +7078,7 @@ impl AppView {
     /// honest status the Sources tab and the source pages show (L4) plus its
     /// real `source_speed` lanes when that table exists — nothing here invents
     /// an "online" status or a count.
+    #[allow(dead_code)] // Discover SOURCES pane removed in wave 2b
     fn render_discover_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let now = SystemTime::now()
@@ -6661,6 +7219,7 @@ impl AppView {
     /// top-right and the gold PLAY bar across the bottom of the poster. The
     /// ⇩ button enqueues a real download when the row carries a direct URL,
     /// and otherwise says resolution needs the wry resolver host (W2-D).
+    #[allow(dead_code)] // Discover library wall removed in wave 2b
     fn render_discover_card(
         &self,
         item: &LibraryItem,
@@ -6837,87 +7396,123 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Discover / Movies page (H2): left SOURCES lane pane, chips starting at
-    /// Movie (no "All") + Sort control, full-width 5-col poster wall with
-    /// hover actions. No right detail sidebar. The wall filters real
-    /// `library_items` rows only — source search needs the wry resolver host (W2-D).
-    fn render_discover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Discover / Movies (owner wave 2b): the NEPU catalog **hub**. There are no
+    /// library rows and no SOURCES pane — the live NEPU catalog is the whole
+    /// page. Five tabs (Movies / Series / Cartoons / 4K / 3D) drive a filtered
+    /// browse; Sort / Quality / Genre cycle as pills plus a Clear-filters pill,
+    /// and an honest "Catalog sources" row names NEPU (active) and the
+    /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
+    fn render_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let pane = self.render_discover_pane(cx);
-        // Discover shares the TV/Anime Library / NEPU-catalog toggle (task 2):
-        // catalog mode browses the live NEPU `/movies` listing through the same
-        // resolver host and reuses the catalog card renderer + PLAY path.
-        let tab = CatalogTab::Movie;
-        let view = self.discover_view;
-        let toggle = self.render_catalog_toggle(tab, view, cx);
-        if view == CatalogView::Catalog {
-            let state = self.catalog_state(tab).clone();
-            let sub = catalog::status_line(&state, tab);
-            let body = self.render_catalog_body(tab, &state, cx);
-            let right = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
-                .gap(px(10.))
-                .child(self.page_heading("Discover", Some(sub)))
-                .child(toggle)
-                .child(body);
-            return div()
-                .flex()
-                .flex_row()
-                .gap(px(14.))
-                .flex_1()
-                .min_h(px(0.))
-                .child(pane)
-                .child(right)
-                .into_any_element();
-        }
-        let items: Vec<LibraryItem> = match &self.library {
-            Ok(v) => v.clone(),
-            Err(msg) => {
-                return div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
-                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
-                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
-                    .into_any_element();
-            }
-        };
+        self.ensure_discover_catalog(window, cx);
+        let state = self.slot_state(CatSlot::Discover).clone();
+        let sub = self.discover_status();
 
-        let filtered: Vec<LibraryItem> = items
-            .iter()
-            .filter(|i| self.discover_chip.matches(i))
-            .cloned()
-            .collect();
-        let sorted = self.discover_sort.apply(&filtered);
-        let total = items.len();
-        let shown_n = sorted.len();
-        let searching = !self.search.trim().is_empty();
-        let search_text = self.search.trim().to_string();
-
-        let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
-        for (i, chip) in discover::CHIPS.iter().enumerate() {
-            let chip = *chip;
-            let active = self.discover_chip == chip;
-            chip_row = chip_row.child(
+        // ── Catalog sources row (honest placeholders, no fake rows) ──
+        let mut sources = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
                 div()
-                    .id(("dchip", i))
-                    .px(px(12.))
-                    .py(px(6.))
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_faint)
+                    .child("CATALOG SOURCES"),
+            );
+        for (name, ok) in [
+            ("NEPU", true),
+            ("Movy", false),
+            ("Cinejoy", false),
+            ("TMDB popular", false),
+        ] {
+            let label = if ok {
+                format!("{name} · active")
+            } else {
+                format!("{name} · no catalog API")
+            };
+            sources = sources.child(
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
                     .rounded(px(theme::RADIUS_PILL))
-                    .text_size(px(theme::TEXT_UI))
+                    .text_size(px(theme::TEXT_TAG))
+                    .when(ok, |d| {
+                        d.bg(t.accent_soft)
+                            .text_color(t.accent)
+                            .border_1()
+                            .border_color(t.accent)
+                    })
+                    .when(!ok, |d| {
+                        d.bg(t.bg2)
+                            .text_color(t.text_faint)
+                            .border_1()
+                            .border_color(t.border)
+                    })
+                    .child(label),
+            );
+        }
+
+        // ── Tab pills (Movies / Series / Cartoons / 4K / 3D) ──
+        let mut tabs = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, pill) in catalog_filters::tab_pills().into_iter().enumerate() {
+            let active = pill.id == self.discover_sel.tab_id;
+            let supported = pill.supported;
+            let tab_id = pill.id.clone();
+            let mut p = div()
+                .id(("disc-tab", i))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(theme::RADIUS_PILL))
+                .text_size(px(theme::TEXT_UI))
+                .when(active, |d| {
+                    d.bg(t.accent)
+                        .text_color(t.on_accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active && supported, |d| {
+                    d.bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_color(t.text_dim)
+                        .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                })
+                .when(!supported, |d| d.bg(t.bg).text_color(t.text_faint));
+            if supported {
+                p = p.cursor_pointer().on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if this.discover_sel.set_tab(&tab_id) {
+                            this.discover_reload(window, cx);
+                        }
+                        cx.notify();
+                    },
+                ));
+            }
+            tabs = tabs.child(p.child(pill.label));
+        }
+
+        // ── Filter pills (Sort / Quality / Genre) + Clear + Reload ──
+        let mut filters = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, ctrl) in catalog_filters::filter_controls().into_iter().enumerate() {
+            let key = ctrl.key.clone();
+            let value = self.discover_sel.value_label(&key);
+            let active = !self.discover_sel.get(&key).is_empty();
+            let label = format!("{}: {value} ▾", ctrl.label);
+            filters = filters.child(
+                div()
+                    .id(("disc-filter", i))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_TAG))
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD)
+                        d.bg(t.accent_soft)
+                            .text_color(t.accent)
+                            .border_1()
+                            .border_color(t.accent)
                     })
                     .when(!active, |d| {
                         d.bg(t.bg2)
@@ -6926,27 +7521,19 @@ impl AppView {
                             .text_color(t.text_dim)
                             .hover(|s| s.border_color(t.border_strong).text_color(t.text))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.discover_chip = chip;
-                        this.discover_note = None;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.discover_sel.cycle(&key);
+                        this.discover_reload(window, cx);
                     }))
-                    .child(chip.label()),
+                    .child(label),
             );
         }
-        let sort_label = format!("Sort: {} ▾", self.discover_sort.label());
-        let chips = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(chip_row)
-            .child(
+        if self.discover_sel.is_filtered() {
+            filters = filters.child(
                 div()
-                    .id("disc-sort")
+                    .id("disc-clear")
                     .px(px(12.))
-                    .py(px(6.))
+                    .py(px(5.))
                     .rounded(px(theme::RADIUS_PILL))
                     .bg(t.bg2)
                     .border_1()
@@ -6954,16 +7541,41 @@ impl AppView {
                     .text_size(px(theme::TEXT_TAG))
                     .text_color(t.text_dim)
                     .cursor_pointer()
-                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.discover_sort = this.discover_sort.next();
-                        cx.notify();
+                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.discover_sel.clear_filters();
+                        this.discover_reload(window, cx);
                     }))
-                    .child(sort_label),
+                    .child("✕ Clear filters"),
             );
+        }
+        filters = filters.child(
+            div()
+                .id("disc-reload")
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(theme::RADIUS_PILL))
+                .bg(t.bg2)
+                .border_1()
+                .border_color(t.border)
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_dim)
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                .on_click(cx.listener(|this, _, window, cx| this.discover_reload(window, cx)))
+                .child("↻ Reload catalog"),
+        );
 
-        let mut col = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(10.)).child(chips);
-        if let Some(note) = &self.discover_note {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(tabs)
+            .child(filters);
+        if let Some(note) = &self.discover_catalog_note {
             col = col.child(
                 div()
                     .px(px(12.))
@@ -6977,6 +7589,29 @@ impl AppView {
                     .child(note.clone()),
             );
         }
+        col = col.child(self.render_discover_body(&state, cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(self.page_heading("Discover", Some(sub)))
+            .child(sources)
+            .child(col)
+            .into_any_element()
+    }
+
+    /// The Discover catalog wall (or an honest empty/loading/error panel),
+    /// reusing the shared catalog card renderer + PLAY path.
+    fn render_discover_body(
+        &mut self,
+        state: &CatalogState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
         let mut wall = div()
             .id("discover-scroll")
             .flex()
@@ -6985,271 +7620,283 @@ impl AppView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
-        if sorted.is_empty() {
-            let msg = if searching {
-                format!("No items match “{search_text}”.")
-            } else {
-                format!(
-                    "No {} rows in your library yet. Resolve (Cinejoy → Movy → NEPU) runs from the source pages — this page filters your real library rows only.",
-                    self.discover_chip.label().to_lowercase()
-                )
-            };
-            wall = wall.child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_color(t.text_dim)
-                    .child(msg),
-            );
-        } else {
-            for row in library::card_rows(sorted, discover::WALL_COLS) {
-                let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
-                for it in &row {
-                    let hov = self.discover_hover == Some(it.id);
-                    r = r.child(self.render_discover_card(it, hov, discover::quality_pill(it), cx));
+        match state {
+            CatalogState::Idle | CatalogState::Loading { .. } => {
+                wall = wall.child(self.catalog_panel(&format!("Loading NEPU catalog ({})…", self.discover_sel.tab_id)));
+            }
+            CatalogState::Error(e) => {
+                wall = wall.child(self.catalog_panel(&format!(
+                    "NEPU catalog failed — {e}. It may be a Cloudflare challenge or a timeout; press ↻ Reload catalog to retry."
+                )));
+            }
+            CatalogState::Loaded(page) if page.cards.is_empty() => {
+                wall = wall.child(self.catalog_panel(
+                    "NEPU returned no rows for this tab + filters — an honest empty result, not an error.",
+                ));
+            }
+            CatalogState::Loaded(page) => {
+                for (ri, chunk) in page.cards.chunks(browse::MOVIE_COLS).enumerate() {
+                    let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
+                    for (ci, c) in chunk.iter().enumerate() {
+                        r = r.child(self.render_catalog_card(c, ri * browse::MOVIE_COLS + ci, cx));
+                    }
+                    wall = wall.child(r);
                 }
-                wall = wall.child(r);
+                if catalog::has_more(page) {
+                    let appending = page.appending;
+                    let label = if appending { "Loading more…" } else { "Load more ▾" };
+                    let mut btn = div()
+                        .id("disc-load-more")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(relative(1.))
+                        .py(px(10.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .text_size(px(theme::TEXT_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label);
+                    if appending {
+                        btn = btn.bg(t.bg2).border_1().border_color(t.border).text_color(t.text_faint);
+                    } else {
+                        btn = btn
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .text_color(t.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.accent_soft).text_color(t.text))
+                            .on_click(cx.listener(|this, _, window, cx| this.discover_load_more(window, cx)));
+                    }
+                    wall = wall.child(btn);
+                } else if !page.cards.is_empty() {
+                    wall = wall.child(
+                        div()
+                            .py(px(6.))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint)
+                            .child("End of NEPU listing — no further pages."),
+                    );
+                }
             }
         }
-        col = col.child(wall);
+        wall.into_any_element()
+    }
 
-        let sub = format!(
-            "{shown_n} shown · {total} in library · {} filter · sort: {}",
-            self.discover_chip.label(),
-            self.discover_sort.label()
-        );
-        let right = div()
+
+    /// The Anime tab (owner wave 2b): a FEATURE hero — the biggest / most
+    /// popular of the loaded NEPU `/anime` catalog rows, rotating between the
+    /// top few — above the live NEPU anime catalog grid (the shared card
+    /// renderer, Load more, per-card PLAY). No library rows; the catalog loads
+    /// on open.
+    fn render_anime(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        self.ensure_anime_catalog(window, cx);
+        let state = self.catalog_state(CatalogTab::Anime).clone();
+        let sub = catalog::status_line(&state, CatalogTab::Anime);
+
+        let slides = self.anime_feature_slides();
+        let n = slides.len();
+        if n >= 2 {
+            self.ensure_anime_hero_timer(cx);
+        }
+        let idx = catalog::feature_slide(n, self.anime_hero_tick);
+        self.anime_hero = idx;
+        let hero = if let Some(card) = slides.get(idx) {
+            self.render_anime_hero(card, n, idx, cx)
+        } else {
+            let msg = if matches!(state, CatalogState::Loaded(_)) {
+                "No anime catalog rows to feature yet."
+            } else {
+                "Loading the NEPU anime catalog…"
+            };
+            div()
+                .h(px(300.))
+                .w(relative(1.))
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(linear_gradient(
+                    160.,
+                    linear_color_stop(t.bg3, 0.),
+                    linear_color_stop(t.bg2, 1.),
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme::TEXT_UI))
+                .text_color(t.text_faint)
+                .child(msg)
+                .into_any_element()
+        };
+
+        let body = self.render_catalog_body(CatalogTab::Anime, &state, cx);
+
+        div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .gap(px(10.))
-            .child(self.page_heading("Discover", Some(sub)))
-            .child(toggle)
-            .child(col);
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(14.))
-            .flex_1()
-            .min_h(px(0.))
-            .child(pane)
-            .child(right)
+            .gap(px(12.))
+            .child(self.page_heading("Anime", Some(sub)))
+            .child(hero)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("Anime catalog source: NEPU (/anime). Other sources list no public anime catalog yet."),
+            )
+            .child(body)
             .into_any_element()
     }
 
-    /// TV (I1) and Anime (I2) pages: the Discover wall pattern scoped to real
-    /// library rows (`is_tv` / `is_anime`), tab-specific chips + honest sort,
-    /// tab-specific corner badge, hover actions that name their milestone. No
-    /// right sidebar.
-    fn render_tab_page(&mut self, cx: &mut Context<Self>, tv: bool) -> AnyElement {
+    /// The Anime feature hero: real poster art (or the honest gradient tile),
+    /// title + meta + a ▶ PLAY that resolves the card, plus slide dots.
+    fn render_anime_hero(
+        &self,
+        card: &catalog::CatalogCard,
+        n: usize,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme.clone();
-        let items: Vec<LibraryItem> = match &self.library {
-            Ok(v) => v.clone(),
-            Err(msg) => {
-                return div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
-                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
-                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
-                    .into_any_element();
-            }
+        let mut banner = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .h(px(300.))
+            .w(relative(1.))
+            .rounded(px(theme::RADIUS_CARD))
+            .overflow_hidden()
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.bg2, 1.),
+            ));
+        if let Some(file) = art::poster_for_url(&self.art_root, &card.poster_url) {
+            banner = banner.child(
+                img(file)
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            );
+        }
+        // A dark scrim so the title/meta read on any poster (themes vary).
+        banner = banner.child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .h(px(180.))
+                .bg(linear_gradient(
+                    0.,
+                    linear_color_stop(rgba(0x00000000), 0.),
+                    linear_color_stop(rgba(0x000000d9), 1.),
+                )),
+        );
+        let meta = if card.year.is_empty() {
+            "NEPU · Anime".to_string()
+        } else {
+            format!("{} · NEPU · Anime", card.year)
         };
-        let scoped: Vec<LibraryItem> = items
-            .iter()
-            .filter(|i| if tv { library::is_tv(i) } else { library::is_anime(i) })
-            .cloned()
-            .collect();
-        let total = scoped.len();
-        let filtered: Vec<LibraryItem> = scoped
-            .iter()
-            .filter(|i| {
-                if tv {
-                    self.tv_chip.matches(i, self.progress.get(&i.path))
-                } else {
-                    self.anime_chip.matches(i)
-                }
-            })
-            .cloned()
-            .collect();
-        let sort = if tv { self.tv_sort } else { self.anime_sort };
-        let sorted = sort.apply(&filtered);
-        let shown_n = sorted.len();
-        let chip_label = if tv { self.tv_chip.label() } else { self.anime_chip.label() };
-        let tab_label = if tv { "TV" } else { "Anime" };
-        let searching = !self.search.trim().is_empty();
-        let search_text = self.search.trim().to_string();
-
-        let tab = if tv { CatalogTab::Tv } else { CatalogTab::Anime };
-        let view = self.catalog_view(tab);
-        let toggle = self.render_catalog_toggle(tab, view, cx);
-        if view == CatalogView::Catalog {
-            let state = self.catalog_state(tab).clone();
-            let sub = catalog::status_line(&state, tab);
-            let body = self.render_catalog_body(tab, &state, cx);
-            return div()
+        let pill = catalog::card_pill(card);
+        let card_for_click = card.clone();
+        let mut dots = div().flex().flex_row().items_center().gap(px(6.));
+        for k in 0..n {
+            let active = k == idx;
+            dots = dots.child(
+                div()
+                    .w(px(if active { 10. } else { 7. }))
+                    .h(px(if active { 10. } else { 7. }))
+                    .rounded(px(5.))
+                    .bg(if active { t.accent } else { rgba(0xffffff66) }),
+            );
+        }
+        banner = banner.child(
+            div()
+                .absolute()
+                .left(px(24.))
+                .right(px(24.))
+                .bottom(px(20.))
                 .flex()
                 .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
                 .gap(px(10.))
-                .child(self.page_heading(tab_label, Some(sub)))
-                .child(toggle)
-                .child(body)
-                .into_any_element();
-        }
-
-        let mut chip_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
-        let n_chips = if tv { browse::TV_CHIPS.len() } else { browse::ANIME_CHIPS.len() };
-        for i in 0..n_chips {
-            let active = if tv {
-                self.tv_chip == browse::TV_CHIPS[i]
-            } else {
-                self.anime_chip == browse::ANIME_CHIPS[i]
-            };
-            let label = if tv { browse::TV_CHIPS[i].label() } else { browse::ANIME_CHIPS[i].label() };
-            chip_row = chip_row.child(
-                div()
-                    .id(("tabchip", i))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .rounded(px(theme::RADIUS_PILL))
-                    .text_size(px(theme::TEXT_UI))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
-                    .when(!active, |d| {
-                        d.bg(t.bg2)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_color(t.text_dim)
-                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if tv {
-                            this.tv_chip = browse::TV_CHIPS[i];
-                        } else {
-                            this.anime_chip = browse::ANIME_CHIPS[i];
-                        }
-                        this.discover_note = None;
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-        let sort_label = format!("Sort: {} ▾", sort.label());
-        let chips = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(chip_row)
-            .child(
-                div()
-                    .id("tab-sort")
-                    .px(px(12.))
-                    .py(px(6.))
-                    .rounded(px(theme::RADIUS_PILL))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(px(theme::TEXT_TAG))
-                    .text_color(t.text_dim)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if tv {
-                            this.tv_sort = this.tv_sort.next();
-                        } else {
-                            this.anime_sort = this.anime_sort.next();
-                        }
-                        cx.notify();
-                    }))
-                    .child(sort_label),
-            );
-
-        let mut col = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(10.)).child(toggle).child(chips);
-        if let Some(note) = &self.discover_note {
-            col = col.child(
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .bg(t.accent_soft)
-                    .border_1()
-                    .border_color(t.accent)
-                    .text_size(px(11.5))
-                    .text_color(t.text)
-                    .child(note.clone()),
-            );
-        }
-        let mut wall = div()
-            .id("tab-scroll")
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
-        if sorted.is_empty() {
-            let msg = if searching {
-                format!("No items match “{search_text}”.")
-            } else if total == 0 {
-                format!(
-                    "No {tab_label} rows in your library yet. Resolve (Cinejoy → Movy → NEPU) runs from the source pages — this page filters your real library rows only."
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child("FEATURED ANIME"),
                 )
-            } else {
-                format!("No {chip_label} rows in your {tab_label} rows.")
-            };
-            wall = wall.child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_color(t.text_dim)
-                    .child(msg),
-            );
-        } else {
-            let cols = if tv { browse::TV_COLS } else { browse::ANIME_COLS };
-            for row in library::card_rows(sorted, cols) {
-                let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
-                for it in &row {
-                    let hov = self.discover_hover == Some(it.id);
-                    let pill = if tv { browse::tv_badge(it) } else { browse::anime_badge(it) };
-                    r = r.child(self.render_discover_card(it, hov, pill, cx));
-                }
-                wall = wall.child(r);
-            }
-        }
-        col = col.child(wall);
-        let sub = format!(
-            "{shown_n} shown · {total} in library · {chip_label} filter · sort: {}",
-            sort.label()
+                .child(
+                    div()
+                        .text_size(px(28.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(card.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_UI))
+                                .text_color(rgb(0xd6dbe6))
+                                .child(meta),
+                        )
+                        .when(!pill.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_PILL))
+                                    .bg(rgba(0x00000099))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff33))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(pill),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .id("anime-hero-play")
+                                .px(px(18.))
+                                .py(px(8.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.catalog_play(card_for_click.clone(), window, cx);
+                                }))
+                                .child("▶ PLAY"),
+                        )
+                        .child(dots),
+                ),
         );
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .gap(px(10.))
-            .child(self.page_heading(tab_label, Some(sub)))
-            .child(col)
-            .into_any_element()
+        banner.into_any_element()
     }
 
     /// Calendar page (I6): left month panel + right release list grouped by
@@ -8438,7 +9085,7 @@ impl AppView {
     /// (U7): gate closed -> every click says nothing changed; gate open -> a
     /// backup is taken first, the row is written and the page reloads from
     /// hub.db (no optimistic UI).
-    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let map = match &self.settings_map {
             Ok(m) => m.clone(),
@@ -8496,51 +9143,89 @@ impl AppView {
             );
         }
 
-        // ── Appearance ────────────────────────────────────────────────
-        let stored_theme = map.get("ui_theme").map(|v| v.as_str()).filter(|v| !v.is_empty());
+        // ── Appearance: theme picker (all 11 ThemeId palettes) ─────────
+        let active_theme = theme::active();
         let mut app_body = div().flex().flex_col().gap(px(8.));
-        app_body = app_body.child(
-            div()
-                .flex().flex_row().items_center().gap(px(12.))
-                .p(px(12.))
-                .rounded(px(12.))
-                .bg(t.bg3)
-                .border_1()
-                .border_color(t.accent)
-                .child(
-                    div()
-                        .flex().flex_row().gap(px(4.))
-                        .child(div().w(px(34.)).h(px(22.)).rounded(px(6.)).bg(t.bg))
-                        .child(div().w(px(34.)).h(px(22.)).rounded(px(6.)).bg(t.bg2).border_1().border_color(t.border))
-                        .child(div().w(px(34.)).h(px(22.)).rounded(px(6.)).bg(t.accent)),
-                )
-                .child(
-                    div()
-                        .flex().flex_col().gap(px(2.)).flex_1().min_w(px(0.))
-                        .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(settings::ACTIVE_THEME))
-                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child("Navy panels, gold accent — the only theme ported to this build")),
-                )
-                .child(
-                    div()
-                        .px(px(9.)).py(px(3.))
-                        .rounded(px(theme::RADIUS_PILL))
-                        .bg(t.accent_soft)
-                        .text_size(px(theme::TEXT_TAG)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent)
-                        .child("✓ Active"),
-                ),
-        );
         app_body = app_body.child(
             div()
                 .text_size(px(theme::TEXT_TAG))
                 .text_color(t.text_faint)
-                .child(format!("Reference themes not ported: {}", settings::UNPORTED_THEMES.join(" · "))),
+                .child("Click a palette to apply it everywhere — saved to gpui-prefs.json and restored on the next launch."),
         );
-        if let Some(v) = stored_theme {
+        let mut theme_grid = div().flex().flex_row().flex_wrap().gap(px(8.));
+        for (i, id) in theme::ThemeId::all().iter().enumerate() {
+            let id = *id;
+            let sw = id.swatch();
+            let is_active = id == active_theme;
+            let name = id.name();
+            let desc = id.description();
+            theme_grid = theme_grid.child(
+                div()
+                    .id(("set-theme", i))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w(px(210.))
+                    .p(px(10.))
+                    .rounded(px(12.))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(if is_active { t.accent } else { t.border })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong))
+                    .on_click(cx.listener(move |this, _, _, cx| this.apply_theme(id, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .child(div().w(px(30.)).h(px(20.)).rounded(px(5.)).bg(sw.bg))
+                            .child(div().w(px(30.)).h(px(20.)).rounded(px(5.)).bg(sw.bg2))
+                            .child(div().w(px(30.)).h(px(20.)).rounded(px(5.)).bg(sw.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(name),
+                            )
+                            .when(is_active, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(theme::RADIUS_PILL))
+                                        .bg(t.accent_soft)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .child("✓ Active"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_faint)
+                            .line_clamp(2)
+                            .child(desc),
+                    ),
+            );
+        }
+        app_body = app_body.child(theme_grid);
+        if let Some(v) = map.get("ui_theme").map(|v| v.as_str()).filter(|v| !v.is_empty()) {
             app_body = app_body.child(
                 div()
                     .text_size(px(theme::TEXT_TAG))
                     .text_color(t.text_dim)
-                    .child(format!("hub.db ui_theme = “{v}” (the Tauri picker's value — not applied here).")),
+                    .child(format!("hub.db ui_theme = “{v}” (the Tauri picker's value — the GPUI picker above is authoritative).")),
             );
         }
         col = col.child(self.settings_card("APPEARANCE", app_body.into_any_element()));
@@ -8555,10 +9240,14 @@ impl AppView {
                 .text_color(t.text_dim)
                 .child("SOURCE PRIORITY"),
         );
+        // Owner wave 2b: the source priority is a GPUI-owned preference saved to
+        // gpui-prefs.json (never the hub.db write path), so a click selects
+        // immediately and persists across restarts.
+        let (prio_sel, prio_stored) = settings::source_priority_pref(&self.prefs);
         let mut prio_row = div().flex().flex_row().flex_wrap().items_center().gap(px(8.));
         for (i, p) in settings::PRIORITIES.iter().enumerate() {
             let p = *p;
-            let active = arb.priority == p;
+            let active = prio_sel == p;
             prio_row = prio_row.child(
                 div()
                     .id(("set-prio", i))
@@ -8575,25 +9264,22 @@ impl AppView {
                             .hover(|s| s.border_color(t.border_strong).text_color(t.text))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_apply(settings::KEY_SOURCE_PRIORITY, Some(p.key()), cx);
+                        this.apply_source_priority(p, cx);
                     }))
                     .child(p.label()),
             );
         }
         dl = dl.child(prio_row);
-        let prio_state = if arb.priority_stored {
-            "stored in hub.db"
+        let prio_state = if prio_stored {
+            "stored in gpui-prefs.json"
         } else {
-            "documented default — not stored in hub.db yet"
+            "documented default — pick one to save it"
         };
-        let mut prio_line = div()
+        let prio_line = div()
             .flex().flex_row().items_center().gap(px(6.))
             .text_size(px(theme::TEXT_TAG))
             .text_color(t.text_faint)
-            .child(format!("{} · {}", arb.priority.note(), prio_state));
-        if arb.priority_stored {
-            prio_line = prio_line.child(self.reset_chip(settings::KEY_SOURCE_PRIORITY, cx));
-        }
+            .child(format!("{} · {}", prio_sel.note(), prio_state));
         dl = dl.child(prio_line);
 
         // Season rule (owner decision 2): sequential episodes, no choice stored.
@@ -8896,6 +9582,192 @@ impl AppView {
             );
         }
         col = col.child(self.settings_card("POSTER CACHE", pc.into_any_element()));
+
+        // ── Sources (owner wave 2b: the old Sources tab, folded into Settings) ──
+        let mut src_body = div().flex().flex_col().gap(px(10.));
+        src_body = src_body.child(
+            div()
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_faint)
+                .child("Every source the old Sources tab listed. NEPU / Movy / Cinejoy take a domain override (saved to gpui-prefs.json; the resolver still targets the build's configured host until a core change) and can autofetch their live domain via OpenRouter (one cheap flash call per click — never automatic)."),
+        );
+        let mut src_grid = div().flex().flex_row().flex_wrap().gap(px(10.));
+        for (i, spec) in sources_ui::CARDS.iter().enumerate() {
+            let spec = *spec;
+            let id = spec.id;
+            let status = self.source_status_line(id);
+            let page = spec.page;
+            let autofetchable = matches!(id, "nepu" | "movy" | "cinejoy");
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .w(px(330.))
+                .p(px(12.))
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(t.bg3)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_size(px(18.)).text_color(t.accent).child(spec.glyph))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(spec.name),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id(("src-open", i))
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg2)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(10.5))
+                                .text_color(t.text_dim)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.page = page;
+                                    this.source_note = None;
+                                    cx.notify();
+                                }))
+                                .child("Open →"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TAG))
+                        .text_color(t.text_dim)
+                        .line_clamp(2)
+                        .child(status),
+                );
+            if autofetchable {
+                let fh = self.domain_focus.get(id).cloned();
+                let buf = self.domain_edit.get(id).cloned().unwrap_or_default();
+                let empty = buf.is_empty();
+                let shown = if empty {
+                    "domain override (blank = build default)".to_string()
+                } else {
+                    buf.clone()
+                };
+                let focused = self
+                    .domain_focus
+                    .get(id)
+                    .map(|f| f.is_focused(window))
+                    .unwrap_or(false);
+                let text_color = if empty { t.text_faint } else { t.text };
+                let mut input = div()
+                    .id(("src-domain", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w(relative(1.))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.input_bg)
+                    .border_1()
+                    .border_color(if focused { t.accent } else { t.input_border })
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(text_color)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(f) = this.domain_focus.get(id) {
+                            window.focus(f, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "enter" {
+                            this.save_domain_override(id, cx);
+                            return;
+                        }
+                        let buf = this.domain_edit.entry(id.to_string()).or_default();
+                        if edit_line(buf, ev) {
+                            cx.notify();
+                        }
+                    }));
+                if let Some(f) = fh {
+                    input = input.track_focus(&f);
+                }
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(input.child(shown))
+                        .child(
+                            div()
+                                .id(("src-domain-save", i))
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg2)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(10.5))
+                                .text_color(t.text_dim)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_domain_override(id, cx);
+                                }))
+                                .child("Save"),
+                        ),
+                );
+                let (auto_label, tone) = match self.source_autofetch.get(id) {
+                    Some(AutofetchState::Loading) => ("Checking domains…".to_string(), 0),
+                    Some(AutofetchState::Done(Ok(ds))) if !ds.is_empty() => {
+                        (format!("✓ {}", ds.join(", ")), 1)
+                    }
+                    Some(AutofetchState::Done(Ok(_))) => ("no working domain found".to_string(), 0),
+                    Some(AutofetchState::Done(Err(e))) => (format!("✕ {e}"), 2),
+                    None => ("⟳ Autofetch domains".to_string(), -1),
+                };
+                let default_domain = source_default_domain(id);
+                let name = spec.name;
+                let mut af = div()
+                    .id(("src-autofetch", i))
+                    .self_start()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(tone == -1, |d| {
+                        d.bg(t.accent_soft)
+                            .text_color(t.accent)
+                            .border_1()
+                            .border_color(t.accent)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.accent).text_color(t.on_accent))
+                    })
+                    .when(tone == 0, |d| d.bg(t.bg2).text_color(t.text_dim).border_1().border_color(t.border))
+                    .when(tone == 1, |d| d.bg(t.bg2).text_color(t.ok).border_1().border_color(t.border))
+                    .when(tone == 2, |d| d.bg(t.bg2).text_color(t.danger).border_1().border_color(t.border))
+                    .child(auto_label);
+                if tone == -1 {
+                    af = af.on_click(cx.listener(move |this, _, _, cx| {
+                        this.autofetch_domains(id, name, default_domain, cx);
+                    }));
+                }
+                card = card.child(af);
+            }
+            src_grid = src_grid.child(card);
+        }
+        src_body = src_body.child(src_grid);
+        col = col.child(self.settings_card("SOURCES", src_body.into_any_element()));
 
         col = col.child(
             div()
@@ -9855,13 +10727,13 @@ impl AppView {
         } else if page == "player" {
             self.render_player_page(cx)
         } else if page == "movies" {
-            self.render_discover(cx)
+            self.render_discover(window, cx)
         } else if page == "anime" {
-            self.render_tab_page(cx, false)
+            self.render_anime(window, cx)
         } else if page == "calendar" {
             self.render_calendar(cx)
         } else if page == "settings" {
-            self.render_settings(cx)
+            self.render_settings(window, cx)
         } else if page == "sources" {
             self.render_sources(window, cx)
         } else if page == "downloads" {
@@ -10002,12 +10874,15 @@ mod tests {
         let ids: Vec<&str> = NAV.iter().map(|n| n.id).collect();
         assert_eq!(
             ids,
-            ["home", "calendar", "library", "movies", "anime", "sources", "downloads", "settings"]
+            ["home", "calendar", "library", "movies", "anime", "downloads", "settings"]
         );
-        // Owner dropped the Live TV tab and (wave 1) the standalone TV tab too.
+        // Owner dropped the Live TV tab, the standalone TV tab and (wave 2b) the
+        // standalone Sources tab (now folded under Settings).
         assert!(!ids.iter().any(|i| *i == "live" || *i == "livetv"));
         assert!(!ids.iter().any(|i| *i == "tv"));
+        assert!(!ids.iter().any(|i| *i == "sources"));
         assert!(NAV.iter().all(|n| !n.icon.is_empty()));
+        assert_eq!(NAV.len(), 7);
     }
 
     #[test]
@@ -10217,5 +11092,44 @@ mod tests {
         // The cards/spotlight route every title through `titles::display_title`.
         assert_eq!(titles::display_title("X — Full HD · Full HD"), "X");
         assert_eq!(titles::display_title("1234567890abcdef1234567890abcdef.mp4"), titles::UNTITLED_FILE);
+    }
+
+    // ── Wave 2b: NEPU domain override + catalog-filter plumbing ────────────
+
+    #[test]
+    fn apply_nepu_domain_rewrites_only_the_default_host() {
+        // No override -> untouched.
+        assert_eq!(
+            apply_nepu_domain("https://nepu.us/movies?filter=[]", None),
+            "https://nepu.us/movies?filter=[]"
+        );
+        // An override swaps the host, keeping the path + query.
+        assert_eq!(
+            apply_nepu_domain("https://nepu.us/movies?filter=%5B%5D&page=2", Some("nepu.to")),
+            "https://nepu.to/movies?filter=%5B%5D&page=2"
+        );
+        // Whitespace around the override is trimmed; a blank override is a no-op.
+        assert_eq!(
+            apply_nepu_domain("https://nepu.us/anime", Some("  nepu.to  ")),
+            "https://nepu.to/anime"
+        );
+        assert_eq!(
+            apply_nepu_domain("https://nepu.us/anime", Some("   ")),
+            "https://nepu.us/anime"
+        );
+        // A non-nepu host is never rewritten.
+        assert_eq!(
+            apply_nepu_domain("https://movy.sc/x", Some("nepu.to")),
+            "https://movy.sc/x"
+        );
+    }
+
+    #[test]
+    fn source_default_domains_cover_the_autofetch_sources() {
+        assert_eq!(source_default_domain("nepu"), "nepu.us");
+        assert_eq!(source_default_domain("movy"), "movy.sc");
+        assert_eq!(source_default_domain("cinejoy"), "cinejoy.pk");
+        assert_eq!(source_default_domain("iptv"), "");
+        assert_eq!(source_default_domain("archive"), "");
     }
 }

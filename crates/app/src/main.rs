@@ -3,6 +3,7 @@
 mod art;
 mod browse;
 mod catalog;
+mod catalog_filters;
 mod discover;
 mod home;
 mod library;

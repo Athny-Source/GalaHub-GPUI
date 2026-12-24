@@ -7,6 +7,10 @@
 //! absent nothing is measured yet — the pane says "not connected" /
 //! "not measured yet" instead of inventing speeds.
 
+// The Discover library listing + SOURCES pane were removed in wave 2b (Discover
+// is now the NEPU catalog hub); this model is retained for its heuristics.
+#![allow(dead_code)]
+
 use galahub_core::db::{LibraryItem, SpeedRow};
 
 use crate::library;

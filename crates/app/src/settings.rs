@@ -517,12 +517,13 @@ pub const LOCAL_ART_EMPTY_NOTE: &str =
 pub const LOCAL_ART_BUSY_NOTE: &str =
     "Local cover art extraction already running — its result line will appear here.";
 
-/// Colour themes the reference app ships. Only the first is ported to GPUI.
-///
-/// Superseded by [`crate::theme::ThemeId`] (all eleven are now ported and
-/// selectable); kept as-is so `shell.rs` keeps compiling until wave 2 swaps the
-/// settings page to the real picker.
+/// Colour themes the reference app ships. Superseded by
+/// [`crate::theme::ThemeId`] (all eleven are now ported and selectable); kept
+/// for their tests + the nav/theme reference table — the live picker in the
+/// shell uses [`crate::theme::ThemeId`].
+#[allow(dead_code)]
 pub const ACTIVE_THEME: &str = "Navy · stream";
+#[allow(dead_code)]
 pub const UNPORTED_THEMES: [&str; 10] = [
     "Ember", "Midnight", "Forest", "Plum", "Mono", "Sunset", "Ocean", "Vanta", "Daylight", "Bloom",
 ];
