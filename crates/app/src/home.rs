@@ -126,6 +126,84 @@ pub fn pick_hero(recs: &[Recommendation]) -> Option<Recommendation> {
     )
 }
 
+/// The episodes pill text for a title/subtitle that really carries an episode
+/// marker (`Dexter S01E03`, `Show S1E1`, `cloak S02 E10`). The marker must be an
+/// adjacent `S<digits>E<digits>` (optionally spaced) — a bare season (`S5`) or
+/// prose (`Season 1 Episode 1`) matches nothing. The result is normalised to
+/// two digits each (`S01E03`). Real text only; `None` when there is no episode.
+pub fn episode_pill(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        if chars[i].eq_ignore_ascii_case(&'s') {
+            let s_start = i + 1;
+            let mut j = s_start;
+            while j < n && chars[j].is_ascii_digit() && j - s_start < 2 {
+                j += 1;
+            }
+            if j > s_start {
+                // Skip a single optional space/separator before the episode marker.
+                let mut e_pos = j;
+                if e_pos < n && (chars[e_pos] == ' ' || chars[e_pos] == '-') {
+                    e_pos += 1;
+                }
+                if e_pos < n && chars[e_pos].eq_ignore_ascii_case(&'e') {
+                    let e_start = e_pos + 1;
+                    let mut k = e_start;
+                    while k < n && chars[k].is_ascii_digit() && k - e_start < 2 {
+                        k += 1;
+                    }
+                    if k > e_start {
+                        let season: String = chars[s_start..j].iter().collect();
+                        let episode: String = chars[e_start..k].iter().collect();
+                        if let (Ok(s), Ok(e)) = (season.parse::<u32>(), episode.parse::<u32>()) {
+                            return Some(format!("S{s:02}E{e:02}"));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Up to `up_to` real stored picks to feature in the Home hero slideshow: only
+/// rows whose `poster` URL resolves to real on-disk art (`has_art(url)`), so a
+/// slide never headlines a banner with no backdrop image. The meaningful-titled
+/// hero ([`pick_hero`]) leads when it is among them, the rest keep their stored
+/// (newest-run-first) order. Anything with no art is skipped — nothing is
+/// invented.
+pub fn featured(
+    recs: &[Recommendation],
+    up_to: usize,
+    has_art: &dyn Fn(&str) -> bool,
+) -> Vec<Recommendation> {
+    let mut with_art: Vec<Recommendation> = recs
+        .iter()
+        .filter(|r| r.poster.as_deref().map(has_art).unwrap_or(false))
+        .cloned()
+        .collect();
+    if let Some(hero) = pick_hero(recs)
+        && let Some(pos) = with_art.iter().position(|r| r.id == hero.id)
+    {
+        let h = with_art.remove(pos);
+        with_art.insert(0, h);
+    }
+    with_art.truncate(up_to);
+    with_art
+}
+
+/// Paging for a Home row of `len` items shown `per` at a time: returns the
+/// clamped current `page` and the total `pages` (always at least 1). Pure so the
+/// ◀ / ▶ arrow paging is unit-tested.
+pub fn page_bounds(len: usize, page: usize, per: usize) -> (usize, usize) {
+    let per = per.max(1);
+    let pages = len.div_ceil(per).max(1);
+    (page.min(pages - 1), pages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +318,57 @@ mod tests {
         assert!(pick_hero(&[]).is_none());
         // A meaningful first pick stays.
         assert_eq!(pick_hero(&[rec(5, "Dune")]).unwrap().id, 5);
+    }
+
+    #[test]
+    fn episode_pill_parses_real_markers_only() {
+        assert_eq!(episode_pill("Dexter S01E03"), Some("S01E03".into()));
+        assert_eq!(episode_pill("Show S1E1"), Some("S01E01".into()));
+        assert_eq!(episode_pill("cloak S02 E10"), Some("S02E10".into()));
+        assert_eq!(episode_pill("The Expanse S3E12 · 1080p"), Some("S03E12".into()));
+        assert_eq!(episode_pill("Stranger Things S5"), None, "bare season is not an episode");
+        assert_eq!(episode_pill("Season 1 Episode 1"), None, "prose is not a marker");
+        assert_eq!(episode_pill(""), None);
+        assert_eq!(episode_pill("Interstellar"), None);
+    }
+
+    fn with_poster(id: i64, title: &str, poster: Option<&str>) -> Recommendation {
+        Recommendation { poster: poster.map(|s| s.into()), ..rec(id, title) }
+    }
+
+    #[test]
+    fn featured_keeps_only_rows_with_disk_art_and_leads_with_the_hero() {
+        // has_art: only "keep" stems are on disk.
+        let has_art = |u: &str| u.contains("keep");
+        let recs = vec![
+            with_poster(1, "Junk clip", Some("https://image.tmdb.org/t/p/w342/drop.jpg")),
+            with_poster(2, "Dune", Some("https://image.tmdb.org/t/p/w342/keepA.jpg")),
+            with_poster(3, "Interstellar", Some("https://image.tmdb.org/t/p/w342/keepB.jpg")),
+            with_poster(4, "No poster", None),
+        ];
+        let f = featured(&recs, 5, &has_art);
+        // Only rows with on-disk art; hero (meaningful pick #2, first non-junk) leads.
+        assert_eq!(f.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 3]);
+        // up_to caps the count.
+        let capped = featured(&recs, 1, &has_art);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].id, 2);
+        // No art anywhere -> empty (the shell falls back to a static hero).
+        assert!(featured(&recs, 5, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn page_bounds_pages_and_clamps() {
+        // 5 items, 3 per page -> 2 pages; page index clamps into range.
+        assert_eq!(page_bounds(5, 0, 3), (0, 2));
+        assert_eq!(page_bounds(5, 1, 3), (1, 2));
+        assert_eq!(page_bounds(5, 9, 3), (1, 2));
+        // 6 items, 3 per page -> 2 pages.
+        assert_eq!(page_bounds(6, 1, 3), (1, 2));
+        // Exactly one page when it fits (or is empty).
+        assert_eq!(page_bounds(3, 0, 3), (0, 1));
+        assert_eq!(page_bounds(0, 0, 3), (0, 1));
+        // per=0 is guarded (never divides by zero).
+        assert_eq!(page_bounds(4, 0, 0), (0, 4));
     }
 }

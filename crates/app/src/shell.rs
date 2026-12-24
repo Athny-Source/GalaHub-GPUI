@@ -184,19 +184,29 @@ struct NavItem {
     icon: &'static str,
 }
 
-/// Rail destinations from UI-DECISIONS: Home, Calendar, Library, Movies, TV,
-/// Anime, Sources, Downloads, Settings. No Live TV tab (dropped by owner).
-const NAV: [NavItem; 9] = [
+/// Rail destinations from UI-DECISIONS: Home, Calendar, Library, Movies,
+/// Anime, Sources, Downloads, Settings. No Live TV tab and (owner, wave 1) no
+/// standalone TV tab either — the TV NEPU catalog remains reachable in code.
+const NAV: [NavItem; 8] = [
     NavItem { id: "home", label: "Home", icon: "⌂" },
     NavItem { id: "calendar", label: "Calendar", icon: "▦" },
     NavItem { id: "library", label: "Library", icon: "▤" },
     NavItem { id: "movies", label: "Movies", icon: "▶" },
-    NavItem { id: "tv", label: "TV", icon: "▣" },
     NavItem { id: "anime", label: "Anime", icon: "◈" },
     NavItem { id: "sources", label: "Sources", icon: "❖" },
     NavItem { id: "downloads", label: "Downloads", icon: "⇩" },
     NavItem { id: "settings", label: "Settings", icon: "⚙" },
 ];
+
+/// Home hero slideshow + paged-row sizing (owner wave 1). The hero shows up to
+/// `HERO_MAX_SLIDES` real picks, auto-advancing every `HERO_INTERVAL_SECS`;
+/// PICKED FOR YOU is one row of `PICKS_PER_ROW`; the paged rows show
+/// `*_PER_PAGE` cards and step by that amount.
+const HERO_MAX_SLIDES: usize = 5;
+const HERO_INTERVAL_SECS: u64 = 6;
+const PICKS_PER_ROW: usize = 5;
+const CONTINUE_PER_PAGE: usize = 3;
+const WATCHLIST_PER_PAGE: usize = 3;
 
 /// The `GALA HUB / <TAB>` tag text, e.g. `GALA HUB / MOVIES`.
 #[allow(dead_code)] // whole-tag form for page titles (strip renders it two-tone)
@@ -538,6 +548,40 @@ pub struct AppView {
     /// The shared resolve query buffer (NEPU/Movy/Cinejoy pages).
     resolver_query: String,
     resolver_focus: FocusHandle,
+    // ── Home hero slideshow + paged rows (owner wave 1) ──
+    /// Which featured pick the Home hero banner is showing (index into the
+    /// real slideshow candidates; clamped at render).
+    hero_slide: usize,
+    /// Generation guard for the hero auto-advance timer: a manual prev/next (or
+    /// leaving Home) bumps this so an in-flight tick from the old loop stops.
+    hero_gen: u64,
+    /// Whether the 6 s hero auto-advance loop is running (started once; the
+    /// loop exits and clears this when the user leaves Home).
+    hero_timer_started: bool,
+    /// Page index (of 3 cards each) for the Home CONTINUE WATCHING row.
+    continue_page: usize,
+    /// Page index (of 3 cards each) for the Home WATCHLIST row.
+    watchlist_page: usize,
+    /// The Home poster tile currently under the pointer (its hover PLAY/⤓
+    /// overlay renders only for it). Keyed by a per-tile string id.
+    home_hover: Option<String>,
+    /// Bumped on every rail-navigation to Home so the Home scroll container is
+    /// rebuilt with a fresh element id → it always opens at offset 0 (a stale
+    /// restored scroll offset no longer clips the hero).
+    home_epoch: usize,
+    /// What an in-flight resolve is for: play the winner, or enqueue it as a
+    /// background download (the poster ⤓ overlay). One resolve at a time.
+    resolve_mode: ResolveMode,
+}
+
+/// Why the shared resolver is running — decides what `resolve_finished` does
+/// with a playable stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveMode {
+    /// Load the winner into the mpv player (the normal ▶ path).
+    Play,
+    /// Queue the winner as a background download (never start playback).
+    Download,
 }
 
 /// Lazy lifecycle of the app-facing [`DownloadsService`].
@@ -665,6 +709,14 @@ impl AppView {
             resolver_pump_tick_started: false,
             resolver_query: String::new(),
             resolver_focus,
+            hero_slide: 0,
+            hero_gen: 0,
+            hero_timer_started: false,
+            continue_page: 0,
+            watchlist_page: 0,
+            home_hover: None,
+            home_epoch: 0,
+            resolve_mode: ResolveMode::Play,
         };
         view.load();
         view.ensure_posters(cx);
@@ -991,14 +1043,23 @@ impl AppView {
                         this.discover_hover = None;
                         this.discover_note = None;
                         this.settings_note = None;
+                        this.home_hover = None;
                         // A1-03: a source-page note must not survive rail nav.
                         this.source_note = None;
                         this.player_idle.pointer_over_bar();
                         if id == "home" {
                             this.sys = system::system_snapshot();
-                            // A1-01: bring the live download queue up so the Home
-                            // DOWNLOADS card reports real counts, not a guess.
-                            this.ensure_downloads(cx);
+                            // Rebuild the Home scroll element with a fresh id so
+                            // it opens at offset 0 (a stale restored offset used
+                            // to clip the hero); restart the hero slideshow.
+                            this.home_epoch = this.home_epoch.wrapping_add(1);
+                            this.continue_page = 0;
+                            this.watchlist_page = 0;
+                            this.ensure_hero_timer(cx);
+                        } else {
+                            // Leaving Home stops the 6 s slideshow loop.
+                            this.hero_gen = this.hero_gen.wrapping_add(1);
+                            this.hero_timer_started = false;
                         }
                         if id == "downloads" {
                             this.ensure_downloads(cx);
@@ -1480,6 +1541,36 @@ impl AppView {
         title: &str,
         cx: &mut Context<Self>,
     ) {
+        self.start_resolve(window, query, id, episode, title, ResolveMode::Play, cx);
+    }
+
+    /// Resolve a non-direct item through Cinejoy → Movy → NEPU and **queue the
+    /// winner as a real background download** (never play it) — the poster ⤓
+    /// overlay. The honest per-source failure list is shown if nothing resolves.
+    pub fn resolve_and_download(
+        &mut self,
+        window: &mut Window,
+        query: &str,
+        id: Option<&str>,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_resolve(window, query, id, None, title, ResolveMode::Download, cx);
+    }
+
+    /// The shared resolve driver for both ▶ (play the winner) and ⤓ (queue the
+    /// winner as a download). `mode` decides what [`Self::resolve_finished`] does.
+    fn start_resolve(
+        &mut self,
+        window: &mut Window,
+        query: &str,
+        id: Option<&str>,
+        episode: Option<(u32, u32)>,
+        title: &str,
+        mode: ResolveMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolve_mode = mode;
         let q = query.trim().to_string();
         if q.is_empty() {
             self.set_resolver_note(format!(
@@ -1514,7 +1605,12 @@ impl AppView {
                 return;
             }
         };
-        self.set_resolver_note(format!("{} [{}]", resolving_note(&q), resolve_route(episode)));
+        self.set_resolver_note(match mode {
+            ResolveMode::Play => format!("{} [{}]", resolving_note(&q), resolve_route(episode)),
+            ResolveMode::Download => {
+                format!("Resolving “{q}” to download via Cinejoy → Movy → NEPU…")
+            }
+        });
         cx.notify();
 
         // The bridges are `Send`; the `!Send` hosts stay on the main thread in the
@@ -1553,20 +1649,51 @@ impl AppView {
     /// source's real error.
     fn resolve_finished(&mut self, outcome: ResolveOutcome, title: &str, cx: &mut Context<Self>) {
         self.resolver_gate.finish();
-        match outcome {
-            ResolveOutcome::Playable { url, headers, source, quality, resolved_from } => {
-                let note = playable_note(title, &source, quality, &resolved_from, &headers);
-                // Operational log (stderr, same as [video-probe]): the resolve
-                // outcome is otherwise only visible as a transient note.
-                eprintln!("[resolve] PLAYABLE {title}: {note}");
-                self.set_resolver_note(note);
-                self.play_path_with_headers(url, Some(headers), Some(title.to_string()), cx);
-            }
-            ResolveOutcome::Failed { attempts } => {
-                let note = failed_note(title, &attempts);
-                eprintln!("[resolve] FAILED {title}: {note}");
-                self.set_resolver_note(note);
-            }
+        match self.resolve_mode {
+            ResolveMode::Play => match outcome {
+                ResolveOutcome::Playable { url, headers, source, quality, resolved_from } => {
+                    let note = playable_note(title, &source, quality, &resolved_from, &headers);
+                    // Operational log (stderr, same as [video-probe]): the resolve
+                    // outcome is otherwise only visible as a transient note.
+                    eprintln!("[resolve] PLAYABLE {title}: {note}");
+                    self.set_resolver_note(note);
+                    self.play_path_with_headers(url, Some(headers), Some(title.to_string()), cx);
+                }
+                ResolveOutcome::Failed { attempts } => {
+                    let note = failed_note(title, &attempts);
+                    eprintln!("[resolve] FAILED {title}: {note}");
+                    self.set_resolver_note(note);
+                }
+            },
+            ResolveMode::Download => match outcome {
+                ResolveOutcome::Playable { url, source, quality, .. } => {
+                    // Never play a download: enqueue the resolved stream through the
+                    // real download queue (yt-dlp), exactly like a URL entry.
+                    self.ensure_downloads(cx);
+                    let note = match &self.downloads {
+                        DownloadsState::Ready(svc) => {
+                            let mut job = ResolvedJob::url(url.clone());
+                            job.title = Some(title.to_string());
+                            job.quality = Some(quality.as_str().to_string());
+                            match svc.enqueue_resolved(job) {
+                                Ok(_) => format!("Queued download for {title}."),
+                                Err(e) => format!("“{title}”: {e}"),
+                            }
+                        }
+                        DownloadsState::Unavailable(e) => format!("“{title}”: {e}"),
+                        DownloadsState::Idle => {
+                            format!("“{title}”: downloads are not available right now.")
+                        }
+                    };
+                    eprintln!("[resolve] QUEUED download {title}: {url} via {source} ({quality})");
+                    self.set_resolver_note(note);
+                }
+                ResolveOutcome::Failed { attempts } => {
+                    let note = failed_note(title, &attempts);
+                    eprintln!("[resolve] FAILED download {title}: {note}");
+                    self.set_resolver_note(note);
+                }
+            },
         }
         cx.notify();
     }
@@ -4704,13 +4831,18 @@ impl AppView {
         .into_any_element()
     }
 
-    /// Home (H1): Library Spotlight hero (real `recommendations` top row),
-    /// Source Hub tiles, Continue Watching (real `watch_history` progress),
-    /// Downloads row (honest empty until MP4), live CPU/RAM footer.
+    /// Home (H1): a cinematic LIBRARY SPOTLIGHT hero slideshow (real
+    /// `recommendations` rows that have poster art), 5-across single-row PICKED
+    /// FOR YOU, arrow-paged CONTINUE WATCHING and WATCHLIST rows, and the live
+    /// CPU/RAM footer. The old Downloads row and the TV rail tab were removed
+    /// by the owner (wave 1).
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let mut col = div()
-            .id("home-scroll")
+            // The epoch makes the scroll element a fresh id on every rail-nav to
+            // Home, so it always opens at offset 0 (a stale restored scroll
+            // offset used to clip the hero by ~70 px).
+            .id(("home-scroll", self.home_epoch))
             .flex()
             .flex_col()
             .gap(px(16.))
@@ -4737,153 +4869,70 @@ impl AppView {
             );
         }
 
-        // Library Spotlight hero — prefer a meaningful pick over a junk-titled
-        // library clip (home::pick_hero), falling back to the newest stored pick.
-        let hero_pick: Option<Recommendation> = match &self.recs {
-            Ok(recs) if !recs.is_empty() => home::pick_hero(recs),
-            _ => self.rec.as_ref().ok().cloned().flatten(),
-        };
-        let hero: AnyElement = match hero_pick.as_ref() {
-            Some(r) => {
-                let mut meta = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .px(px(9.))
-                            .py(px(3.))
-                            .rounded(px(theme::RADIUS_PILL))
-                            .bg(t.accent_soft)
-                            .text_size(px(theme::TEXT_TAG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.accent)
-                            .child(home::rec_source_label(&r.source)),
-                    );
-                let picked = home::picked_label(r.created_at);
-                if !picked.is_empty() {
-                    meta = meta.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(picked));
-                }
-                // Real poster art for the spotlight when the cache holds it (the
-                // recommendation's TMDB poster URL is fetched at startup). The
-                // poster sits in normal flow beside the text (not an absolute
-                // overlay) so it can never spill outside the rounded card.
-                let hero_art = r
-                    .poster
-                    .as_deref()
-                    .and_then(|u| art::poster_for_url(&self.art_root, u));
-                let mut text_col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.accent)
-                            .child("LIBRARY SPOTLIGHT"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(28.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text)
-                            // L2: a stored junk name reads as an honest label.
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .child(titles::display_title(&r.title)),
-                    )
-                    .child(meta)
-                    .when(!r.reason.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .max_w(px(640.))
-                                .text_size(px(theme::TEXT_UI))
-                                .text_color(t.text_dim)
-                                .child(r.reason.clone()),
-                        )
-                    });
-                if hero_art.is_none() {
-                    text_col = text_col.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(t.text_faint)
-                            .child("Poster art shows once the cache holds a poster for this title (Settings → poster cache); a gradient stands in until then — no fake image."),
-                    );
-                }
-                let mut hero_card = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(20.))
-                    .w(relative(1.))
-                    .p(px(24.))
-                    .rounded(px(20.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(linear_gradient(
-                        115.,
-                        linear_color_stop(t.bg3, 0.),
-                        linear_color_stop(t.accent_soft, 1.),
-                    ))
-                    .child(text_col);
-                if let Some(file) = hero_art {
-                    hero_card = hero_card.child(
-                        div()
-                            .flex_none()
-                            .w(px(132.))
-                            .h(px(198.))
-                            .rounded(px(12.))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(t.border)
-                            .child(
-                                img(file)
-                                    .w(relative(1.))
-                                    .h(relative(1.))
-                                    .object_fit(ObjectFit::Cover)
-                                    .image_cache(&self.art_cache),
-                            ),
-                    );
-                }
-                hero_card
-                    .into_any_element()
-            }
-            None => match &self.rec {
+        // Library Spotlight hero — a slideshow of real stored picks that have
+        // poster art on disk (home::featured, up to 5, meaningful title first).
+        // Fewer than two candidates renders as a single static slide, and an
+        // empty pick list is an honest empty state.
+        let slides: Vec<Recommendation> = self.hero_slides();
+        let hero: AnyElement = if slides.is_empty() {
+            match &self.rec {
                 Err(msg) => self.home_error_card("Could not read recommendations", msg),
                 _ => self.home_empty_card(
                     "LIBRARY SPOTLIGHT",
                     "No picks stored yet. The recommender writes to the `recommendations` table in hub.db when it runs in the Tauri app; until then there is nothing to spotlight.",
                 ),
-            },
+            }
+        } else {
+            let n = slides.len();
+            let idx = self.hero_slide % n;
+            self.render_hero_slide(slides[idx].clone(), idx, n, cx)
         };
         col = col.child(hero);
+        // Auto-advance every 6 s only while Home is showing and there is more
+        // than one slide; the loop stops itself when the page changes.
+        if self.page == "home" && slides.len() >= 2 {
+            self.ensure_hero_timer(cx);
+        }
 
-        // Continue Watching
+        // Continue Watching — a single row of cards, 3 visible at a time, paged
+        // with ◀ / ▶ buttons by a page index (NOT a nested scroll container, so
+        // the mouse wheel only ever scrolls the page vertically).
         let cont: AnyElement = match &self.continue_rows {
             Ok(rows) if rows.is_empty() => self.home_empty_card(
                 "",
                 "Nothing in progress. Cards appear here once watch_history has an unfinished title (under 95% watched).",
             ),
             Ok(rows) => {
-                let mut row = div().flex().flex_row().flex_wrap().gap(px(10.)).w(relative(1.));
-                for e in rows.clone() {
+                let (page, pages) = home::page_bounds(rows.len(), self.continue_page, CONTINUE_PER_PAGE);
+                let start = page * CONTINUE_PER_PAGE;
+                let mut cards = div().flex().flex_row().items_center().gap(px(10.)).flex_1().min_w(px(0.));
+                for e in rows.iter().skip(start).take(CONTINUE_PER_PAGE).cloned() {
                     let pct = home::progress_pct(&e);
                     let tag = home::source_tag(&e.path, &e.source);
+                    let ep = home::episode_pill(&titles::display_title(&e.title));
                     let watched = library::fmt_date(e.watched_at);
                     let sub = if watched.is_empty() {
                         "in progress".to_string()
                     } else {
                         format!("last watched {watched}")
                     };
-                    row = row.child(
+                    let mut meta_row = div()
+                        .flex().flex_row().items_center().gap(px(6.))
+                        .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sub));
+                    if let Some(ep) = ep {
+                        meta_row = meta_row.child(
+                            div()
+                                .px(px(7.)).py(px(1.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg4)
+                                .text_size(px(9.)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent)
+                                .child(ep),
+                        );
+                    }
+                    cards = cards.child(
                         div()
                             .flex().flex_row().items_center().gap(px(12.))
-                            .w(px(340.))
+                            .flex_1().min_w(px(0.))
                             .p(px(12.))
                             .rounded(px(theme::RADIUS_CARD))
                             .bg(t.bg2)
@@ -4891,7 +4940,7 @@ impl AppView {
                             .border_color(t.border)
                             .child(
                                 div()
-                                    .flex().items_center().justify_center()
+                                    .flex().items_center().justify_center().flex_none()
                                     .w(px(48.)).h(px(48.))
                                     .rounded(px(12.))
                                     .bg(t.bg4)
@@ -4902,7 +4951,7 @@ impl AppView {
                                 div()
                                     .flex().flex_col().flex_1().min_w(px(0.)).gap(px(5.))
                                     .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).line_clamp(2).text_ellipsis().child(titles::display_title(&e.title)))
-                                    .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child(sub))
+                                    .child(meta_row)
                                     .child(
                                         div()
                                             .flex().flex_row().items_center().gap(px(8.))
@@ -4940,38 +4989,54 @@ impl AppView {
                             }),
                     );
                 }
-                row.into_any_element()
+                let mut wrap = div()
+                    .flex().flex_row().items_center().gap(px(10.)).w(relative(1.))
+                    .child(cards);
+                if pages > 1 {
+                    let prev = self.arrow_button("cont-prev", page, "◀", cx, |this, cx| {
+                        let n = this.continue_rows.as_ref().map(|r| r.len()).unwrap_or(0);
+                        let pages = n.div_ceil(CONTINUE_PER_PAGE).max(1);
+                        this.continue_page = this.continue_page.saturating_sub(1).min(pages - 1);
+                        cx.notify();
+                    });
+                    let next = self.arrow_button("cont-next", page, "▶", cx, |this, cx| {
+                        let n = this.continue_rows.as_ref().map(|r| r.len()).unwrap_or(0);
+                        let (_p, pages) = home::page_bounds(n, this.continue_page, CONTINUE_PER_PAGE);
+                        if this.continue_page + 1 < pages {
+                            this.continue_page += 1;
+                        }
+                        cx.notify();
+                    });
+                    wrap = wrap.child(
+                        div().flex().flex_col().gap(px(6.)).flex_none().child(prev).child(next),
+                    );
+                }
+                wrap.into_any_element()
             }
             Err(msg) => self.home_error_card("Could not read watch_history", msg),
         };
         col = col.child(self.home_section("CONTINUE WATCHING", cont));
 
-        // Picked for you — the stored `recommendations` row set (newest run
-        // first). Real rows only; poster art from each row's `poster` TMDB URL
-        // (downloaded into the U8a store), gradient tile when a poster is not
-        // (yet) on disk. Clicking resolves the title through the source chain,
-        // or plays the stored NEPU `play_url` stream id when the row carries one.
+        // PICKED FOR YOU — exactly one row of five equal-width poster cards
+        // (no wrap, no second row). Real `recommendations` rows only; poster art
+        // from each row's `poster` TMDB URL (gradient tile when a poster is not
+        // yet on disk). A card hover shows the ▶ PLAY / ⤓ overlay.
         let picked: AnyElement = match &self.recs {
             Ok(recs) if recs.is_empty() => self.home_empty_card(
                 "",
                 "No picks stored yet. The recommender writes to the `recommendations` table in hub.db; until then there is nothing to suggest.",
             ),
             Ok(recs) => {
-                // Deliberately NOT a horizontal scroll container: a nested
-                // overflow_x_scroll inside the page's vertical scroll made the
-                // mouse wheel scroll both at once. The row wraps like Continue
-                // Watching instead, so the wheel only moves the page.
-                let mut row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.))
-                    .w(relative(1.));
-                for (i, r) in recs.clone().into_iter().enumerate() {
+                let mut row = div().flex().flex_row().gap(px(12.)).w(relative(1.));
+                for (i, r) in recs.iter().take(PICKS_PER_ROW).cloned().enumerate() {
                     let art = r
                         .poster
                         .as_deref()
                         .and_then(|u| art::poster_for_url(&self.art_root, u));
+                    let key = format!("pick:{i}");
+                    let hovered = self.home_hover.as_deref() == Some(key.as_str());
+                    let play_url = r.play_url.clone().unwrap_or_default();
+                    let title = r.title.clone();
                     let mut poster = div()
                         .relative()
                         .w(relative(1.))
@@ -5005,20 +5070,40 @@ impl AppView {
                             );
                         }
                     }
-                    let play_url = r.play_url.clone().unwrap_or_default();
-                    let title = r.title.clone();
+                    if hovered
+                        && let Some(ov) =
+                            self.poster_hover_overlay(i, play_url.clone(), title.clone(), cx)
+                    {
+                        poster = poster.child(ov);
+                    }
+                    let hover_key = key.clone();
                     row = row.child(
                         div()
                             .id(("picked", i))
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .w(px(150.))
-                            .flex_none()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .rounded(px(theme::RADIUS_CARD))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.play_target(window, &play_url, &title, cx)
                             }))
+                            .on_hover({
+                                let k = hover_key.clone();
+                                cx.listener(move |this, h: &bool, _, cx| {
+                                    if *h {
+                                        if this.home_hover.as_deref() != Some(k.as_str()) {
+                                            this.home_hover = Some(k.clone());
+                                            cx.notify();
+                                        }
+                                    } else if this.home_hover.as_deref() == Some(k.as_str()) {
+                                        this.home_hover = None;
+                                        cx.notify();
+                                    }
+                                })
+                            })
                             .child(poster)
                             .child(
                                 div()
@@ -5064,9 +5149,170 @@ impl AppView {
         };
         col = col.child(self.home_section("PICKED FOR YOU", picked));
 
-        // Downloads row (A1-01): derived from the real queue state, never a
-        // hard-coded "Nothing downloading".
-        col = col.child(self.home_section("DOWNLOADS", self.home_downloads_card()));
+        // WATCHLIST — the real `releases_watchlist` rows flagged `watched`
+        // (tracked), same single-row arrow-paged card layout as Continue
+        // Watching. Poster art from the row's TMDB `poster_path` when the store
+        // holds it, else the honest gradient tile; a date pill from the real
+        // release date (or TBA). Clicking opens the title (resolve by title).
+        let wl_rows: Vec<WatchItem> = match &self.watchlist {
+            Ok(rows) => rows.iter().filter(|w| w.watched).cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        let watch: AnyElement = match &self.watchlist {
+            Err(msg) => self.home_error_card("Could not read releases_watchlist", msg),
+            Ok(_) if wl_rows.is_empty() => self.home_empty_card(
+                "",
+                "Nothing on your watchlist yet — track a release from Calendar.",
+            ),
+            Ok(_) => {
+                let (page, pages) = home::page_bounds(wl_rows.len(), self.watchlist_page, WATCHLIST_PER_PAGE);
+                let start = page * WATCHLIST_PER_PAGE;
+                let mut cards = div().flex().flex_row().gap(px(12.)).flex_1().min_w(px(0.));
+                for (j, w) in wl_rows.iter().skip(start).take(WATCHLIST_PER_PAGE).cloned().enumerate() {
+                    let uid = 1000 + start + j;
+                    let key = format!("watch:{uid}");
+                    let hovered = self.home_hover.as_deref() == Some(key.as_str());
+                    let art = w
+                        .poster_path
+                        .as_deref()
+                        .and_then(releases::release_poster_url)
+                        .and_then(|u| art::poster_for_url(&self.art_root, &u));
+                    let date = releases::parse_ymd(&w.release_date)
+                        .map(|(y, m, d)| releases::date_block(y, m, d))
+                        .unwrap_or_else(|| "TBA".to_string());
+                    let title = w.title.clone();
+                    let mut poster = div()
+                        .relative()
+                        .w(relative(1.))
+                        .aspect_ratio(2. / 3.)
+                        .rounded(px(theme::RADIUS_CARD))
+                        .overflow_hidden()
+                        .bg(linear_gradient(
+                            160.,
+                            linear_color_stop(t.bg3, 0.),
+                            linear_color_stop(t.bg2, 1.),
+                        ));
+                    match art {
+                        Some(file) => {
+                            poster = poster.child(
+                                img(file)
+                                    .absolute()
+                                    .top(px(0.))
+                                    .left(px(0.))
+                                    .w(relative(1.))
+                                    .h(relative(1.))
+                                    .object_fit(ObjectFit::Cover)
+                                    .image_cache(&self.art_cache),
+                            );
+                        }
+                        None => {
+                            poster = poster.flex().items_center().justify_center().child(
+                                div()
+                                    .text_size(px(theme::TEXT_TAG))
+                                    .text_color(t.text_faint)
+                                    .child(releases::kind_label(&w.kind)),
+                            );
+                        }
+                    }
+                    if hovered
+                        && let Some(ov) = self.poster_hover_overlay(
+                            uid,
+                            String::new(),
+                            title.clone(),
+                            cx,
+                        )
+                    {
+                        poster = poster.child(ov);
+                    }
+                    let hover_key = key.clone();
+                    let play_title = title.clone();
+                    cards = cards.child(
+                        div()
+                            .id(("wl", uid))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .rounded(px(theme::RADIUS_CARD))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_target(window, "", &play_title, cx)
+                            }))
+                            .on_hover({
+                                let k = hover_key.clone();
+                                cx.listener(move |this, h: &bool, _, cx| {
+                                    if *h {
+                                        if this.home_hover.as_deref() != Some(k.as_str()) {
+                                            this.home_hover = Some(k.clone());
+                                            cx.notify();
+                                        }
+                                    } else if this.home_hover.as_deref() == Some(k.as_str()) {
+                                        this.home_hover = None;
+                                        cx.notify();
+                                    }
+                                })
+                            })
+                            .child(poster)
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(theme::RADIUS_PILL))
+                                            .bg(t.bg3)
+                                            .text_size(px(theme::TEXT_TAG))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .child(date),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_TAG))
+                                            .text_color(t.text_faint)
+                                            .child(releases::kind_label(&w.kind)),
+                                    ),
+                            ),
+                    );
+                }
+                let mut wrap = div()
+                    .flex().flex_row().items_center().gap(px(10.)).w(relative(1.))
+                    .child(cards);
+                if pages > 1 {
+                    let prev = self.arrow_button("wl-prev", page, "◀", cx, |this, cx| {
+                        this.watchlist_page = this.watchlist_page.saturating_sub(1);
+                        cx.notify();
+                    });
+                    let next = self.arrow_button("wl-next", page, "▶", cx, |this, cx| {
+                        let n = this.watchlist.as_ref().map(|r| r.iter().filter(|w| w.watched).count()).unwrap_or(0);
+                        let (_p, pages) = home::page_bounds(n, this.watchlist_page, WATCHLIST_PER_PAGE);
+                        if this.watchlist_page + 1 < pages {
+                            this.watchlist_page += 1;
+                        }
+                        cx.notify();
+                    });
+                    wrap = wrap.child(
+                        div().flex().flex_col().gap(px(6.)).flex_none().child(prev).child(next),
+                    );
+                }
+                wrap.into_any_element()
+            }
+        };
+        col = col.child(self.home_section("WATCHLIST", watch));
 
         // Live CPU/RAM footer (real Win32 counters)
         col = col.child(
@@ -5080,6 +5326,433 @@ impl AppView {
         );
 
         col.into_any_element()
+    }
+
+    /// The slideshow candidates for the Home hero: real stored picks that have
+    /// poster art on disk, up to [`HERO_MAX_SLIDES`], meaningful title first.
+    /// Falls back to the single meaningful pick (or the single stored pick)
+    /// when none has downloaded art, so Home still shows something real.
+    fn hero_slides(&self) -> Vec<Recommendation> {
+        let has_art = |u: &str| art::poster_for_url(&self.art_root, u).is_some();
+        let mut slides = match &self.recs {
+            Ok(recs) if !recs.is_empty() => home::featured(recs, HERO_MAX_SLIDES, &has_art),
+            _ => Vec::new(),
+        };
+        if slides.is_empty() {
+            slides = match &self.recs {
+                Ok(recs) if !recs.is_empty() => home::pick_hero(recs).into_iter().collect(),
+                _ => self.rec.as_ref().ok().cloned().flatten().into_iter().collect(),
+            };
+        }
+        slides
+    }
+
+    /// One full-bleed cinematic hero slide (340 logical px, rounded 20, overflow
+    /// hidden): the pick's poster art scaled to cover with a left→right dark
+    /// scrim + bottom fade so the white title/meta/reason stay readable, a big
+    /// ▶ PLAY button, and (when there is more than one slide) prev/next chevrons
+    /// and dot indicators (active dot gold).
+    fn render_hero_slide(
+        &mut self,
+        r: Recommendation,
+        idx: usize,
+        n: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let art_file = r
+            .poster
+            .as_deref()
+            .and_then(|u| art::poster_for_url(&self.art_root, u));
+
+        let mut banner = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(relative(1.))
+            .h(px(340.))
+            .rounded(px(20.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border)
+            .bg(linear_gradient(
+                115.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.accent_soft, 1.),
+            ));
+        if let Some(file) = art_file {
+            banner = banner.child(
+                img(file)
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            );
+        }
+        // Left→right dark scrim (theme bg → transparent) so white text is always
+        // readable, plus a bottom fade for the dots/chevrons over bright posters.
+        banner = banner
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(t.bg.opacity(0.97), 0.),
+                        linear_color_stop(t.bg.opacity(0.0), 0.9),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(150.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(t.bg.opacity(0.0), 0.),
+                        linear_color_stop(t.bg.opacity(0.82), 1.),
+                    )),
+            );
+
+        let mut meta = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.accent_soft)
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.accent)
+                    .child(home::rec_source_label(&r.source)),
+            );
+        let picked = home::picked_label(r.created_at);
+        if !picked.is_empty() {
+            meta = meta.child(
+                div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(picked),
+            );
+        }
+
+        let play_url = r.play_url.clone().unwrap_or_default();
+        let play_title = r.title.clone();
+        let play_btn = div()
+            .id("hero-play")
+            .flex_none()
+            .px(px(22.))
+            .py(px(11.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.accent)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(14.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(t.on_accent)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.play_target(window, &play_url, &play_title, cx)
+            }))
+            .child("▶")
+            .child("PLAY");
+
+        banner = banner.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .gap(px(10.))
+                .p(px(28.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child("LIBRARY SPOTLIGHT"),
+                )
+                .child(
+                    div()
+                        .max_w(px(880.))
+                        .text_size(px(38.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text)
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .child(titles::display_title(&r.title)),
+                )
+                .child(meta)
+                .when(!r.reason.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .max_w(px(720.))
+                            .text_size(px(theme::TEXT_UI))
+                            .text_color(t.text_dim)
+                            .line_clamp(2)
+                            .child(r.reason.clone()),
+                    )
+                })
+                .child(play_btn),
+        );
+
+        if n > 1 {
+            let prev = self.arrow_button("hero-prev", idx, "‹", cx, |this, cx| {
+                this.hero_manual(false, cx)
+            });
+            let next = self.arrow_button("hero-next", idx, "›", cx, |this, cx| {
+                this.hero_manual(true, cx)
+            });
+            banner = banner.child(
+                div()
+                    .absolute()
+                    .bottom(px(22.))
+                    .right(px(22.))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(prev)
+                    .child(next),
+            );
+            let mut dots = div()
+                .absolute()
+                .bottom(px(28.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex()
+                .flex_row()
+                .justify_center()
+                .items_center()
+                .gap(px(6.));
+            for k in 0..n {
+                let active = k == idx;
+                dots = dots.child(
+                    div()
+                        .w(px(if active { 10. } else { 7. }))
+                        .h(px(if active { 10. } else { 7. }))
+                        .rounded(px(5.))
+                        .bg(if active { t.accent } else { t.text_faint }),
+                );
+            }
+            banner = banner.child(dots);
+        }
+        banner.into_any_element()
+    }
+
+    /// Manual hero prev/next: move the slide and restart the 6 s auto-advance so
+    /// it does not immediately fire after a click.
+    fn hero_manual(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let n = self.hero_slides().len();
+        if n == 0 {
+            return;
+        }
+        self.hero_slide = if forward {
+            (self.hero_slide + 1) % n
+        } else {
+            (self.hero_slide + n - 1) % n
+        };
+        self.hero_gen = self.hero_gen.wrapping_add(1);
+        self.hero_timer_started = false;
+        self.ensure_hero_timer(cx);
+        cx.notify();
+    }
+
+    /// Start the hero auto-advance loop once (6 s per slide). Each iteration
+    /// captures the current generation so a manual prev/next (or leaving Home)
+    /// invalidates it; the loop also stops itself when Home is not showing or
+    /// there is only one slide, clearing `hero_timer_started` so it can re-arm.
+    fn ensure_hero_timer(&mut self, cx: &mut Context<Self>) {
+        if self.hero_timer_started {
+            return;
+        }
+        self.hero_timer_started = true;
+        let ticket = self.hero_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(HERO_INTERVAL_SECS))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.hero_tick(ticket, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One 6 s hero tick. Returns whether the loop should keep running.
+    fn hero_tick(&mut self, ticket: u64, cx: &mut Context<Self>) -> bool {
+        if ticket != self.hero_gen {
+            // A manual prev/next or a page change superseded this loop.
+            return false;
+        }
+        if self.page != "home" {
+            self.hero_timer_started = false;
+            return false;
+        }
+        let n = self.hero_slides().len();
+        if n < 2 {
+            self.hero_timer_started = false;
+            return false;
+        }
+        self.hero_slide = (self.hero_slide + 1) % n;
+        cx.notify();
+        true
+    }
+
+    /// A small round paged-row arrow button (`◀`/`▶`) with a real handler.
+    fn arrow_button(
+        &self,
+        key: &'static str,
+        idn: usize,
+        glyph: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        div()
+            .id((key, idn))
+            .flex_none()
+            .w(px(30.))
+            .h(px(30.))
+            .rounded(px(15.))
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.border_strong)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.))
+            .text_color(t.text_dim)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.accent).text_color(t.accent))
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            .child(glyph)
+            .into_any_element()
+    }
+
+    /// The poster-tile hover overlay: a big centred ▶ PLAY button (click → the
+    /// same play/resolve path as the card) and a top-right ⤓ button that starts a
+    /// real background download (resolve-then-queue; never plays). Both stop
+    /// click propagation so the card's own on_click does not also fire.
+    fn poster_hover_overlay(
+        &self,
+        uid: usize,
+        play_path: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = self.theme.clone();
+        let pp = play_path.clone();
+        let pt = title.clone();
+        let dp = play_path;
+        let dt = title;
+        Some(
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .bg(t.bg.opacity(0.55))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id(("home-dl", uid))
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .w(px(30.))
+                        .h(px(30.))
+                        .rounded(px(15.))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .text_color(t.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg4).text_color(t.accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.download_target(window, dp.clone(), dt.clone(), cx);
+                        }))
+                        .child("⤓"),
+                )
+                .child(
+                    div()
+                        .id(("home-play", uid))
+                        .flex_none()
+                        .px(px(18.))
+                        .py(px(10.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.accent)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.on_accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.accent_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.play_target(window, &pp, &pt, cx);
+                        }))
+                        .child("▶")
+                        .child("PLAY"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Route a poster ⤓ click: a direct http(s) URL queues a real download now;
+    /// anything else (a library / `nepu:` / local row, or a title-only watchlist
+    /// pick) is resolved in the background and then queued — playback is never
+    /// started.
+    fn download_target(
+        &mut self,
+        window: &mut Window,
+        path: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if downloads_ui::download_action(Some(path.as_str())) == DownloadAction::Queue {
+            self.download_item(path, title, None, None, cx);
+            return;
+        }
+        let q = titles::search_query(&title);
+        if q.is_empty() || q == titles::UNTITLED_FILE || q == titles::VIDEO_STREAM {
+            self.set_resolver_note(format!(
+                "Download “{title}”: no usable title to resolve — nothing was queued."
+            ));
+            cx.notify();
+            return;
+        }
+        self.resolve_and_download(window, &q, None, &q, cx);
     }
 
     fn home_section(&self, title: &'static str, body: AnyElement) -> AnyElement {
@@ -5125,91 +5798,6 @@ impl AppView {
             })
             .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text_dim).child(msg.to_string()))
             .into_any_element()
-    }
-
-    /// A1-01: the Home DOWNLOADS card is derived from the real downloads state,
-    /// never a hard-coded "Nothing downloading". It renders one of three honest
-    /// states — the service has not started (a neutral pointer, no claim), the
-    /// service is unavailable (the real error), or it is running (the live
-    /// `counts_line` plus the first active job titles and a queued count).
-    fn home_downloads_card(&self) -> AnyElement {
-        let t = self.theme.clone();
-        match &self.downloads {
-            DownloadsState::Unavailable(e) => {
-                self.home_error_card("Downloads service unavailable", e)
-            }
-            DownloadsState::Idle => self.home_empty_card(
-                "",
-                "The download queue is not running in this view. Open the Downloads tab (or a \
-                 Discover card's ⇩ button) to start it — nothing is invented here.",
-            ),
-            DownloadsState::Ready(_) => {
-                let c = self.downloads_queue.counts;
-                if c.active == 0 && c.queued == 0 {
-                    let done = c.completed + c.failed;
-                    let tail = if done == 0 {
-                        "nothing has run yet".to_string()
-                    } else {
-                        format!("{done} finished")
-                    };
-                    return self.home_empty_card(
-                        "",
-                        &format!(
-                            "0 active · 0 queued ({tail}). The live queue is on the Downloads \
-                             tab — no invented jobs here."
-                        ),
-                    );
-                }
-                let mut col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .w(relative(1.))
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(counts_line(&c)),
-                    );
-                for card in self.downloads_queue.active.iter().take(3) {
-                    col = col.child(
-                        div()
-                            .text_size(px(theme::TEXT_TAG))
-                            .text_color(t.text_dim)
-                            .overflow_hidden()
-                            .child(format!(
-                                "{} — {}",
-                                titles::display_title(&card.title),
-                                card.status_line
-                            )),
-                    );
-                }
-                let extra = c.active.saturating_sub(3);
-                if extra > 0 {
-                    col = col.child(
-                        div()
-                            .text_size(px(theme::TEXT_TAG))
-                            .text_color(t.text_faint)
-                            .child(format!("+{extra} more active")),
-                    );
-                }
-                if c.queued > 0 {
-                    col = col.child(
-                        div()
-                            .text_size(px(theme::TEXT_TAG))
-                            .text_color(t.text_faint)
-                            .child(format!("{} queued", c.queued)),
-                    );
-                }
-                col.into_any_element()
-            }
-        }
     }
 
     fn home_error_card(&self, title: &str, msg: &str) -> AnyElement {
@@ -8454,8 +9042,6 @@ impl AppView {
             self.render_home(cx)
         } else if page == "movies" {
             self.render_discover(cx)
-        } else if page == "tv" {
-            self.render_tab_page(cx, true)
         } else if page == "anime" {
             self.render_tab_page(cx, false)
         } else if page == "calendar" {
@@ -8591,10 +9177,11 @@ mod tests {
         let ids: Vec<&str> = NAV.iter().map(|n| n.id).collect();
         assert_eq!(
             ids,
-            ["home", "calendar", "library", "movies", "tv", "anime", "sources", "downloads", "settings"]
+            ["home", "calendar", "library", "movies", "anime", "sources", "downloads", "settings"]
         );
-        // Owner dropped the Live TV tab.
+        // Owner dropped the Live TV tab and (wave 1) the standalone TV tab too.
         assert!(!ids.iter().any(|i| *i == "live" || *i == "livetv"));
+        assert!(!ids.iter().any(|i| *i == "tv"));
         assert!(NAV.iter().all(|n| !n.icon.is_empty()));
     }
 
