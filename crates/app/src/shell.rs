@@ -9119,12 +9119,16 @@ impl AppView {
             if secrets == 1 { "" } else { "s" }
         );
 
+        // NOTE: the scroll container's child must NOT be `flex_1`/`min_h(0)` —
+        // that shrank the column to the viewport height, the scroller saw no
+        // overflow and the mouse wheel did nothing. `flex_none` + full width
+        // lets the column take its natural (tall) height so the page scrolls.
         let mut col = div()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_none()
+            .w(relative(1.))
             .min_w(px(0.))
-            .min_h(px(0.))
             .gap(px(10.))
             .child(self.page_heading("Settings", Some(sub)));
 

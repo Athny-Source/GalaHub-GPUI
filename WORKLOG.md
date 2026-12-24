@@ -413,3 +413,5 @@ Owner DISCOVER(1–5)/RAIL/SETTINGS/ANIME feedback. Files (this lane): `crates/a
 - Gate: `cargo check --workspace --all-targets` **0 warnings**; `galahub-gpui` **315 passed / 0 failed** (was 301 — +14); `galahub-core` **509 passed / 4 ignored** (unchanged).
 - **Retained-but-dead code (sanctioned `#[allow(dead_code)]`):** `render_discover_pane` / `render_discover_card` / `render_catalog_toggle` / `catalog_view` and the `browse.rs` + `discover.rs` TV-page models are kept (the TV NEPU catalog is still reachable in code). `settings::{ACTIVE_THEME, UNPORTED_THEMES}` and `catalog_filters::CatalogSelection::filter_json` are retained for their tests/reference.
 
+
+- 2026-12-24 wave 2b follow-up (parent): Settings page did not scroll with the wheel — the column inside the ScrollHandle had flex_1+min_h(0) so it shrank to the viewport and the scroller saw no overflow; now flex_none+w(1) and it scrolls (live: wheel moves Settings; Fastest priority click saves to gpui-prefs.json and selects; Ember theme switches the whole UI and persists; SOURCES card shows 8 sources with domain override + Autofetch).
