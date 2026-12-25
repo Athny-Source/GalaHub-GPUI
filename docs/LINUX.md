@@ -28,7 +28,7 @@ Why each group:
 
 | Package(s) | Needed for |
 |---|---|
-| `webkit2gtk4.1-devel`, `gtk3-devel` | the embedded WebView (`wry`) the source resolvers use |
+| `webkit2gtk4.1-devel`, `gtk3-devel` | `wry` still compiles on Linux for the shared crate; the Linux resolver itself uses a CDP-driven Chromium instead (see §6) |
 | `libX11-devel`, `libxcb-devel` | X11 window embedding for mpv playback (`--wid=<xid>`) |
 | `vulkan-*-devel`, `libxkbcommon*`, `wayland-devel`, `fontconfig/freetype-devel` | GPUI's renderer / windowing / text stack |
 | `alsa-lib-devel`, `pipewire-devel` | audio output backends |
@@ -154,12 +154,26 @@ $XDG_DATA_HOME/media-hub/   # else ~/.local/share/media-hub/
 
 **Still missing / in progress on Linux**
 
-- **Source resolvers (NEPU / Movy / Cinejoy / Stremio).** These need an embedded
-  browser (WebView2 on Windows). On Linux the `WebviewHost` is currently a stub
-  returning *"WebView2 host is implemented on Windows only"*; a **WebKitGTK-based
-  host is being implemented in parallel**. Until it lands, the resolve-and-play
-  path for non-direct rows cannot run on Linux. **Direct-URL playback and
-  downloads do work.**
+- **Source resolvers — implemented via a CDP-driven Chromium** (`crates/app/src/webview_linux.rs`),
+  not WebKitGTK: the Linux `WebviewHost` launches a Chromium-family browser
+  (`$GALAHUB_BROWSER`, else `/opt/helium/helium` → `/usr/bin/chromium` →
+  `/usr/bin/chromium-browser` → `google-chrome` → `brave-browser` → `microsoft-edge`,
+  else `PATH`) as a **separate headed-but-off-screen process**, sharing one
+  persistent profile at `~/.local/share/media-hub/resolver-profile` (so the
+  Cloudflare clearance survives across runs and hosts), and drives it over the
+  DevTools Protocol (websocket). `init_script` is injected with
+  `Page.addScriptToEvaluateOnNewDocument`, `window.ipc` is a `Runtime.addBinding`
+  bridge, and `eval`/`eval_with_callback` are `Runtime.evaluate` round-trips. A
+  leftover browser on the profile is **adopted** when its DevTools port answers
+  (or killed and relaunched when it doesn't).
+  - **Verified live on this machine**: NEPU catalog browse (Discover/Movies/Anime
+    load real rows + posters) and the full Cinejoy → Movy → NEPU resolve of a
+    movie to a playable 1080p HLS URL with Referer headers (`cargo test -p
+    galahub-gpui live_ -- --ignored --nocapture`, see `live_nepu_loads_and_init_script_runs`
+    and `live_resolver_resolve_movie_over_cdp` in `shell.rs`).
+  - Movy's two-host path and Cinejoy run through the same hosts; only the NEPU
+    path is live-verified. A missing Chromium-family browser yields an honest
+    error note (set `GALAHUB_BROWSER`).
 - **Disk-space guard.** `system::free_bytes_for` returns `None` on Linux (no
   live probe ported), so the pre-download free-space check is skipped. A full
   disk will surface as a yt-dlp write error rather than an up-front refusal.
@@ -193,9 +207,11 @@ Run through this after building. Tick each item only when it actually behaves.
 - [ ] Play a finished local file → the video paints **inside** the app window
       (proves X11 `--wid` embedding); `xdg-open` on "reveal file" works.
 - [ ] Direct-URL playback (a direct stream URL) starts in the embedded player.
-- [ ] A source resolver action (NEPU/Movy/Cinejoy) reports the honest
-      "WebView2 host is implemented on Windows only" note instead of hanging —
-      **expected until the WebKitGTK host lands**.
+- [ ] Discover/Movies/Anime load the live NEPU catalog (cards + posters); a
+      hidden off-screen `Helium`/`Chromium` resolver window exists while the app
+      runs (not visible on screen, not in the task list).
+- [ ] PLAY on a catalog card resolves and starts playback in the embedded
+      player (or shows the per-source honest failure list).
 - [ ] `scripts/linux/install-desktop.sh` then launching GalaHub from the
       application menu / KRunner opens the same window.
 
@@ -210,9 +226,13 @@ Run through this after building. Tick each item only when it actually behaves.
   `GALAHUB_MPV=/path/to/mpv`.
 - **`yt-dlp not found` in the Downloads tab.** Install it
   (`sudo dnf install yt-dlp`) — the app resolves it on `PATH`.
-- **A resolver hangs or the app freezes during a resolve.** Known: the resolve
-  path is synchronous on the UI thread on Windows; on Linux the host is a stub,
-  so it should fail fast with a note. If it hangs, capture the launcher log.
+- **Resolver errors / "no Chromium-family browser found".** The Linux resolver
+  needs a Chromium-family browser (`/opt/helium/helium`, `chromium`,
+  `google-chrome`, …). Set `GALAHUB_BROWSER=/path/to/browser`. If a previously
+  killed run left a browser holding the resolver profile, the next launch
+  adopts it when its DevTools port answers, otherwise kills and relaunches it.
+- **`webview-linux` log lines.** They go to stderr (visible in the launcher /
+  terminal output); a resolver failure is also shown as a note in the UI.
 - **Video plays in a separate window instead of embedded.** You are on the
   Wayland backend — make sure you launched via the launcher (which unsets
   `WAYLAND_DISPLAY`).

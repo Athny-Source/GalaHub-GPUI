@@ -10931,6 +10931,71 @@ mod tests {
     use super::*;
     use crate::theme::player_bar_visible;
 
+    /// Live: the whole Linux resolver chain — three CDP WebviewHosts in a
+    /// ResolverPump, a worker thread resolving a movie through Cinejoy → Movy →
+    /// NEPU, the pump drained on this thread like the shell's 30 ms tick — must
+    /// end in a playable stream URL (not a failure list). Ignored normally: it
+    /// launches a real browser and hits the network.
+    #[test]
+    #[ignore = "live: launches the CDP resolver hosts and resolves a NEPU movie"]
+    fn live_resolver_resolve_movie_over_cdp() {
+        use crate::resolver_host::{HostId, IpcInbox, ResolveOutcome, ResolverPump, ResolverService};
+        use crate::webview::{WebviewHost, WebviewOpts};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let mk = |init: &str| -> (std::rc::Rc<WebviewHost>, IpcInbox) {
+            let inbox = IpcInbox::new();
+            let opts = WebviewOpts {
+                init_script: Some(init.to_string()),
+                ipc: Some(Box::new(inbox.handler())),
+                ..Default::default()
+            };
+            let host = WebviewHost::build_offscreen("about:blank", opts).expect("build_offscreen");
+            (std::rc::Rc::new(host), inbox)
+        };
+        let (nepu_h, nepu_i) = mk(galahub_core::nepu::INIT_JS);
+        let (seed_h, seed_i) = mk(galahub_core::movy::INIT_JS);
+        let (lane_h, lane_i) = mk(galahub_core::movy::INIT_JS);
+        let pump = ResolverPump::new(nepu_h, seed_h, lane_h, nepu_i, seed_i, lane_i);
+        let nepu = pump.bridge(HostId::Nepu);
+        let movy_seed = pump.bridge(HostId::MovySeed);
+        let movy_lane = pump.bridge(HostId::MovyLane);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<ResolveOutcome>>> = Arc::new(Mutex::new(None));
+        let (d, r) = (done.clone(), result.clone());
+        std::thread::spawn(move || {
+            let mut svc = ResolverService::default();
+            svc.nepu_host = Some(Box::new(nepu));
+            svc.movy_seed_host = Some(Box::new(movy_seed));
+            svc.movy_lane_host = Some(Box::new(movy_lane));
+            let out = svc.resolve_movie("Obsession", None);
+            *r.lock().unwrap() = Some(out);
+            d.store(true, Ordering::SeqCst);
+        });
+
+        let start = Instant::now();
+        while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(150) {
+            pump.drain();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("resolve did not finish within 150 s");
+        eprintln!("[live-resolver] outcome: {out:?}");
+        match out {
+            ResolveOutcome::Playable { url, source, quality, resolved_from, .. } => {
+                assert!(!url.is_empty(), "empty playable url");
+                eprintln!("[live-resolver] PLAYABLE from={resolved_from} source={source:?} quality={quality:?} url={url}");
+            }
+            ResolveOutcome::Failed { attempts } => panic!("resolve failed: {attempts:?}"),
+        }
+    }
+
     #[test]
     fn probe_flag_parses_seconds_and_defaults() {
         let v = |a: &[&str]| -> Option<u64> {

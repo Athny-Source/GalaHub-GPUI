@@ -147,6 +147,10 @@ pub fn clamp_to_content(rect: Rect, client_w: f32, client_h: f32, scale: f32) ->
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "webview_linux.rs"]
+mod webview_linux;
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{Rect, WebviewOpts, scale_from_dpi};
@@ -559,7 +563,15 @@ mod platform {
 #[cfg(target_os = "windows")]
 pub use platform::WebviewHost;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+mod platform {
+    //! Linux backend: a CDP-driven off-screen Chromium host (see
+    //! [`crate::webview::webview_linux`]). Same public API as the Windows
+    //! WebView2 host, so no caller needs a `cfg`.
+    pub use super::webview_linux::WebviewHost;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod platform {
     use super::{Rect, WebviewOpts};
 
