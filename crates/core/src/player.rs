@@ -109,6 +109,13 @@ impl PlayerSession {
             return Err(format!("mpv executable not found at {}", mpv_exe.display()));
         }
         let pipe = pipe_name(std::process::id());
+        #[cfg(unix)]
+        {
+            // A Unix socket file left by a crashed earlier session blocks mpv's
+            // bind ("Address already in use"); the path is per-pid, so removing
+            // a stale one is safe.
+            let _ = std::fs::remove_file(&pipe);
+        }
         // mpv prepends `\\.\pipe\` itself: hand it the bare name, keep the
         // full path for our own client connection.
         let args = player_args(wid_arg, bare_pipe_name(&pipe), None);

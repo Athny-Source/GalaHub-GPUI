@@ -59,9 +59,9 @@ impl Prefs {
                 return Ok(PathBuf::from(p));
             }
         }
-        let appdata = std::env::var("APPDATA")
-            .map_err(|_| "APPDATA environment variable is not set".to_string())?;
-        Ok(PathBuf::from(appdata).join("media-hub").join("gpui-prefs.json"))
+        let dir = galahub_core::paths::app_data_dir()
+            .ok_or_else(|| "no user data dir (APPDATA / XDG_DATA_HOME / HOME unset)".to_string())?;
+        Ok(dir.join("gpui-prefs.json"))
     }
 
     /// Load from the resolved default path. A missing file yields empty

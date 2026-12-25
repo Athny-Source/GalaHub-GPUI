@@ -439,39 +439,160 @@ pub use platform::MpvWindow;
 mod platform {
     use super::Rect;
 
-    const NOT_WINDOWS: &str = "mpv child window embedding is implemented on Windows only";
+    /// Xlib handle types (opaque; we only pass them around).
+    type Display = std::ffi::c_void;
+    type XWindow = std::os::raw::c_ulong;
 
-    /// Non-Windows stub: the child window host is a win32 feature only.
+    #[link(name = "X11")]
+    unsafe extern "C" {
+        fn XOpenDisplay(name: *const std::os::raw::c_char) -> *mut Display;
+        fn XCloseDisplay(dpy: *mut Display) -> std::os::raw::c_int;
+        fn XCreateSimpleWindow(
+            dpy: *mut Display,
+            parent: XWindow,
+            x: std::os::raw::c_int,
+            y: std::os::raw::c_int,
+            width: std::os::raw::c_uint,
+            height: std::os::raw::c_uint,
+            border_width: std::os::raw::c_uint,
+            border: std::os::raw::c_ulong,
+            background: std::os::raw::c_ulong,
+        ) -> XWindow;
+        fn XDestroyWindow(dpy: *mut Display, w: XWindow) -> std::os::raw::c_int;
+        fn XMoveResizeWindow(
+            dpy: *mut Display,
+            w: XWindow,
+            x: std::os::raw::c_int,
+            y: std::os::raw::c_int,
+            width: std::os::raw::c_uint,
+            height: std::os::raw::c_uint,
+        ) -> std::os::raw::c_int;
+        fn XMapWindow(dpy: *mut Display, w: XWindow) -> std::os::raw::c_int;
+        fn XUnmapWindow(dpy: *mut Display, w: XWindow) -> std::os::raw::c_int;
+        fn XFlush(dpy: *mut Display) -> std::os::raw::c_int;
+        fn XSync(dpy: *mut Display, discard: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+
+    /// X11 child window that hosts mpv's video output (`mpv --wid=<xid>`).
+    ///
+    /// Linux mirror of the Win32 implementation: a `WS_CHILD`-style X11 child
+    /// of the GPUI window, created un-mapped, moved with `XMoveResizeWindow`
+    /// and mapped/unmapped as playback starts and stops. mpv renders straight
+    /// into this window, so it must stay mapped while playing (a hidden window
+    /// renders nowhere — the same "audio-only" rule as on Windows).
+    ///
+    /// The GPUI window must be an X11 (or XWayland) client for `parent` to be
+    /// an X window id; on a pure Wayland surface there is no X11 id to embed
+    /// into, and `create` reports that honestly.
     pub struct MpvWindow {
-        _private: (),
+        dpy: *mut Display,
+        win: XWindow,
+        parent: XWindow,
+        visible: std::cell::Cell<bool>,
+        rect: std::cell::Cell<Rect>,
     }
 
     impl MpvWindow {
-        pub fn create(_parent: isize) -> Result<Self, String> {
-            Err(NOT_WINDOWS.to_string())
+        /// Create an (unmapped) child window under the GPUI X11 window `parent`.
+        pub fn create(parent: isize) -> Result<Self, String> {
+            if parent == 0 {
+                return Err("parent is not an X11 window id".to_string());
+            }
+            let dpy = unsafe { XOpenDisplay(std::ptr::null()) };
+            if dpy.is_null() {
+                return Err("cannot open X display (is DISPLAY set?)".to_string());
+            }
+            // 1x1 black window, borderless, created un-mapped (hidden until play).
+            let win = unsafe {
+                XCreateSimpleWindow(
+                    dpy,
+                    parent as XWindow,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if win == 0 {
+                unsafe { XCloseDisplay(dpy) };
+                return Err("XCreateSimpleWindow failed".to_string());
+            }
+            unsafe { XSync(dpy, 0) };
+            Ok(MpvWindow {
+                dpy,
+                win,
+                parent: parent as XWindow,
+                visible: std::cell::Cell::new(false),
+                rect: std::cell::Cell::new(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }),
+            })
         }
+        /// The X11 window id (also the `--wid` value).
         pub fn hwnd(&self) -> isize {
-            0
+            self.win as isize
         }
         pub fn parent(&self) -> isize {
-            0
+            self.parent as isize
         }
+        /// mpv's `--wid` argument: the child window id in decimal.
         pub fn wid_arg(&self) -> String {
-            String::new()
+            self.win.to_string()
         }
-        pub fn set_rect(&self, _rect: Rect) -> Result<(), String> {
-            Err(NOT_WINDOWS.to_string())
+        pub fn set_rect(&self, rect: Rect) -> Result<(), String> {
+            let (x, y, w, h) = rect.to_pixels();
+            unsafe {
+                XMoveResizeWindow(
+                    self.dpy,
+                    self.win,
+                    x,
+                    y,
+                    w.max(1) as std::os::raw::c_uint,
+                    h.max(1) as std::os::raw::c_uint,
+                );
+                XSync(self.dpy, 0);
+            }
+            self.rect.set(rect);
+            Ok(())
         }
-        pub fn show(&self) {}
-        pub fn hide(&self) {}
+        pub fn show(&self) {
+            if !self.visible.get() {
+                unsafe {
+                    XMapWindow(self.dpy, self.win);
+                    XSync(self.dpy, 0);
+                }
+                self.visible.set(true);
+            }
+        }
+        pub fn hide(&self) {
+            if self.visible.get() {
+                unsafe {
+                    XUnmapWindow(self.dpy, self.win);
+                    XSync(self.dpy, 0);
+                }
+                self.visible.set(false);
+            }
+        }
         pub fn is_visible(&self) -> bool {
-            false
+            self.visible.get()
         }
         pub fn window_rect(&self) -> Option<(i32, i32, i32, i32)> {
-            None
+            let (x, y, w, h) = self.rect.get().to_pixels();
+            Some((x, y, w, h))
         }
         pub fn get_parent(&self) -> isize {
-            0
+            self.parent as isize
+        }
+    }
+
+    impl Drop for MpvWindow {
+        fn drop(&mut self) {
+            unsafe {
+                XDestroyWindow(self.dpy, self.win);
+                XSync(self.dpy, 0);
+                XCloseDisplay(self.dpy);
+            }
         }
     }
 }

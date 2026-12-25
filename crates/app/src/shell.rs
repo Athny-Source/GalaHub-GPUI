@@ -383,6 +383,29 @@ const PLAYER_SETTINGS_RESERVE_H: f32 = 286.0;
 /// MP2: the win32 child window that hosts mpv's video output. `Pending` until
 /// the first render reads the GPUI window's HWND; `Failed` carries the honest
 /// reason (visible in the probe log, never a fake "playing" state).
+/// The native window id GPUI's window exposes for child-window embedding:
+/// the Win32 HWND on Windows, the X11/XCB window id on X11 (incl. XWayland).
+/// A pure Wayland surface has no embeddable id, so that is an honest error.
+fn native_window_id(window: &Window) -> Result<isize, String> {
+    use raw_window_handle::RawWindowHandle;
+    let h = raw_window_handle::HasWindowHandle::window_handle(window)
+        .map_err(|e| format!("window handle unavailable: {e:?}"))?;
+    match h.as_raw() {
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(w) => Ok(w.hwnd.get()),
+        #[cfg(not(target_os = "windows"))]
+        RawWindowHandle::Xcb(w) => Ok(w.window.get() as isize),
+        #[cfg(not(target_os = "windows"))]
+        RawWindowHandle::Xlib(w) => Ok(w.window as isize),
+        #[cfg(not(target_os = "windows"))]
+        RawWindowHandle::Wayland(_) => Err(
+            "window is a Wayland surface with no X11 id — mpv video embedding needs the X11 (XWayland) backend"
+                .to_string(),
+        ),
+        _ => Err("window handle is not a supported native window id".to_string()),
+    }
+}
+
 enum VideoHost {
     Pending,
     Failed(String),
@@ -411,6 +434,31 @@ pub fn probe_secs_from_args(args: &[String]) -> Option<u64> {
         }
     }
     found.then(|| secs.clamp(1, 600))
+}
+
+/// `galahub-gpui <file>`: a positional argument naming an existing local file
+/// asks the shell to play it at startup (opening a media file from a file
+/// manager / shell). Anything else (flags, missing files) is ignored — the
+/// play path itself reports a missing file honestly.
+pub fn startup_play_from_args(args: &[String]) -> Option<String> {
+    let mut skip_next = false;
+    for a in args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--probe" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        if std::path::Path::new(a).is_file() {
+            return Some(a.clone());
+        }
+    }
+    None
 }
 
 pub struct AppView {
@@ -543,6 +591,9 @@ pub struct AppView {
     /// `--probe` seconds: show the child window and quit after N s (manual
     /// visual check of the embedding). `None` in normal runs.
     video_probe_secs: Option<u64>,
+    /// A local file given on the command line (`galahub-gpui file.mkv`): played
+    /// once the view has mounted (see [`startup_play_from_args`]).
+    startup_play: Option<String>,
     video_probe_reported: bool,
     // ── W2 Sources: measured lane speeds + read-only hub.db source data ──
     /// Real `source_speed` rows flattened for the card speed lines (from
@@ -845,6 +896,7 @@ impl AppView {
             video_host: VideoHost::Pending,
             video_placed: None,
             video_probe_secs: None,
+            startup_play: None,
             video_probe_reported: false,
             speed_samples: Vec::new(),
             stremio_configured: Vec::new(),
@@ -942,13 +994,37 @@ impl AppView {
         self
     }
 
+    /// `galahub-gpui <file>`: play a local file once the shell has mounted.
+    pub fn with_startup_play(mut self, file: Option<String>) -> Self {
+        self.startup_play = file;
+        self
+    }
+
+    /// Kick off the startup file play after a short settle delay so the first
+    /// frame (and the video host sync) has run before the player bar appears.
+    pub fn spawn_startup_play(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.startup_play.take() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.page = "player";
+                view.play_path(path, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// MP2: keep the native mpv child window attached to this GPUI window.
     /// Creates it once (hidden) from the window Win32 HWND, moves it to the
     /// video rect (`mpv_window::video_rect`) whenever the client size changes,
     /// and shows it only while playing — or during a `--probe` run. A failure
     /// is recorded honestly and never faked (nothing pretends to play).
     fn sync_video_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
         if let VideoHost::Failed(why) = &self.video_host {
             if self.video_probe_secs.is_some() && !self.video_probe_reported {
                 self.video_probe_reported = true;
@@ -957,16 +1033,10 @@ impl AppView {
             return;
         }
         if let VideoHost::Pending = &self.video_host {
-            let hwnd = match window.window_handle() {
-                Ok(h) => match h.as_raw() {
-                    RawWindowHandle::Win32(w) => w.hwnd.get(),
-                    _ => {
-                        self.set_video_failed("window handle is not a Win32 HWND");
-                        return;
-                    }
-                },
+            let hwnd = match native_window_id(window) {
+                Ok(id) => id,
                 Err(e) => {
-                    self.set_video_failed(format!("window handle unavailable: {e:?}"));
+                    self.set_video_failed(e);
                     return;
                 }
             };
@@ -1800,14 +1870,7 @@ impl AppView {
         if self.resolver_pump.is_some() {
             return Ok(());
         }
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        let hwnd = match window.window_handle() {
-            Ok(h) => match h.as_raw() {
-                RawWindowHandle::Win32(w) => w.hwnd.get(),
-                _ => return Err("window handle is not a Win32 HWND".to_string()),
-            },
-            Err(e) => return Err(format!("window handle unavailable: {e:?}")),
-        };
+        let hwnd = native_window_id(window)?;
         let size = window.viewport_size();
         let scale = window.scale_factor();
         // Same physical-px rule as the mpv video rect above: `content_rect`
@@ -10802,6 +10865,10 @@ impl Drop for AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_video_host(window, cx);
+        // `galahub-gpui <file>`: start the requested file once mounted.
+        if self.startup_play.is_some() {
+            self.spawn_startup_play(cx);
+        }
         let t = self.theme.clone();
         let rail = self.render_rail(cx);
         let main = self.render_main(window, cx);

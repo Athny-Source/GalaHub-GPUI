@@ -111,9 +111,24 @@ pub fn media_prefs_mpv_props(alang: &str, slang: &str, passthrough: bool) -> Vec
     ]
 }
 
-/// Named pipe path for an mpv instance owned by `pid` (the GPUI process).
+/// IPC endpoint path for an mpv instance owned by `pid` (the GPUI process).
+///
+/// Windows: a named pipe under the `\\.\pipe\` namespace. Unix (Linux/macOS):
+/// a Unix-domain socket file in `$XDG_RUNTIME_DIR` (or `/tmp`) — mpv's
+/// `--input-ipc-server` accepts a socket path there.
 pub fn pipe_name(pid: u32) -> String {
-    format!(r"\\.\pipe\galahub-mpv-{pid}")
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\galahub-mpv-{pid}")
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).is_dir())
+            .unwrap_or_else(|| "/tmp".to_string());
+        format!("{dir}/galahub-mpv-{pid}.sock")
+    }
 }
 
 /// The mpv command-line option that turns the IPC server on.
@@ -148,7 +163,14 @@ pub trait IpcTransport {
 /// wait; nothing ever blocks indefinitely (finding A3-08 kept).
 #[derive(Debug)]
 pub struct PipeTransport {
+    #[cfg(windows)]
     file: std::fs::File,
+    /// Unix socket writer half (a `try_clone` of the connected stream).
+    #[cfg(unix)]
+    writer: std::os::unix::net::UnixStream,
+    /// Unix socket reader half with a short read timeout so reads stay bounded.
+    #[cfg(unix)]
+    reader: std::os::unix::net::UnixStream,
     /// Bytes read from the pipe that do not yet form a complete line.
     pending: Vec<u8>,
 }
@@ -176,10 +198,25 @@ impl PipeTransport {
     pub fn connect_within(pipe: &str, timeout: Duration) -> Result<PipeTransport, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
-                Ok(file) => {
-                    return Ok(PipeTransport { file, pending: Vec::new() });
-                }
+            #[cfg(windows)]
+            let attempt: Result<PipeTransport, std::io::Error> = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe)
+                .map(|file| PipeTransport { file, pending: Vec::new() });
+            #[cfg(unix)]
+            let attempt: Result<PipeTransport, std::io::Error> =
+                std::os::unix::net::UnixStream::connect(pipe).and_then(|stream| {
+                    let reader = stream.try_clone()?;
+                    reader.set_read_timeout(Some(Duration::from_millis(200)))?;
+                    Ok(PipeTransport {
+                        writer: stream,
+                        reader,
+                        pending: Vec::new(),
+                    })
+                });
+            match attempt {
+                Ok(t) => return Ok(t),
                 Err(e) => {
                     if Instant::now() >= deadline {
                         return Err(format!("open {pipe}: {e}"));
@@ -193,11 +230,22 @@ impl PipeTransport {
 
 impl IpcTransport for PipeTransport {
     fn write_line(&mut self, line: &str) -> Result<(), String> {
-        self.file
-            .write_all(line.as_bytes())
-            .and_then(|_| self.file.write_all(b"\n"))
-            .and_then(|_| self.file.flush())
-            .map_err(|e| format!("mpv ipc write: {e}"))
+        #[cfg(windows)]
+        {
+            self.file
+                .write_all(line.as_bytes())
+                .and_then(|_| self.file.write_all(b"\n"))
+                .and_then(|_| self.file.flush())
+                .map_err(|e| format!("mpv ipc write: {e}"))
+        }
+        #[cfg(unix)]
+        {
+            self.writer
+                .write_all(line.as_bytes())
+                .and_then(|_| self.writer.write_all(b"\n"))
+                .and_then(|_| self.writer.flush())
+                .map_err(|e| format!("mpv ipc write: {e}"))
+        }
     }
 
     fn read_line(&mut self) -> Result<String, String> {
@@ -243,6 +291,25 @@ impl IpcTransport for PipeTransport {
                         }
                         Err(e) => return Err(format!("mpv ipc read: {e}")),
                     }
+                }
+            }
+            #[cfg(unix)]
+            {
+                let mut buf = [0u8; 4096];
+                match std::io::Read::read(&mut self.reader, &mut buf) {
+                    Ok(0) => return Err("mpv ipc closed".to_string()),
+                    Ok(n) => {
+                        self.pending.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => return Err(format!("mpv ipc read: {e}")),
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -897,6 +964,7 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 3);
     }
 
+    #[cfg(windows)]
     #[test]
     fn pipe_name_and_ipc_arg_shape() {
         let p = pipe_name(4321);
@@ -908,21 +976,40 @@ mod tests {
         assert_eq!(ipc_server_arg(&p), r"--input-ipc-server=\\.\pipe\galahub-mpv-4321");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pipe_name_and_ipc_arg_shape() {
+        let p = pipe_name(4321);
+        assert!(p.ends_with("/galahub-mpv-4321.sock"), "{p}");
+        assert_eq!(ipc_server_arg(&p), format!("--input-ipc-server={p}"));
+    }
+
     #[test]
     fn bare_pipe_name_strips_the_namespace_prefix() {
-        let full = pipe_name(4321);
-        assert_eq!(full, r"\\.\pipe\galahub-mpv-4321");
-        assert_eq!(bare_pipe_name(&full), "galahub-mpv-4321");
-        // A bare name is returned unchanged, and so is an unrelated path.
+        // A bare name is returned unchanged on every platform.
         assert_eq!(bare_pipe_name("galahub-mpv-9"), "galahub-mpv-9");
         assert_eq!(bare_pipe_name(r"\\.\pipe\x"), "x");
+        #[cfg(windows)]
+        {
+            let full = pipe_name(4321);
+            assert_eq!(full, r"\\.\pipe\galahub-mpv-4321");
+            assert_eq!(bare_pipe_name(&full), "galahub-mpv-4321");
+        }
+        #[cfg(unix)]
+        {
+            // Unix sockets are real paths, not a `\\.\pipe\` namespace: passed through.
+            let full = pipe_name(4321);
+            assert_eq!(bare_pipe_name(&full), full);
+        }
     }
 
     #[test]
     fn connect_to_missing_pipe_is_an_honest_error() {
-        let err =
-            PipeTransport::connect_within(r"\.\pipe\galahub-no-such-pipe-xyz", Duration::from_millis(40))
-                .unwrap_err();
+        #[cfg(windows)]
+        let missing = r"\.\pipe\galahub-no-such-pipe-xyz";
+        #[cfg(unix)]
+        let missing = "/tmp/galahub-no-such-pipe-xyz.sock";
+        let err = PipeTransport::connect_within(missing, Duration::from_millis(40)).unwrap_err();
         assert!(err.contains("galahub-no-such-pipe-xyz"), "{err}");
     }
 

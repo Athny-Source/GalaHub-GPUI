@@ -30,6 +30,14 @@ fn main() {
     // native mpv child window for N seconds and quits.
     let args: Vec<String> = std::env::args().collect();
     let probe = shell::probe_secs_from_args(&args);
+    let startup_play = shell::startup_play_from_args(&args);
+
+    // First run on a fresh machine: create the reference hub.db schema so the
+    // pages have something real to read (the Tauri app did this on launch).
+    match galahub_core::schema::ensure_default_db() {
+        Ok(p) => eprintln!("[hub.db] ready at {}", p.display()),
+        Err(e) => eprintln!("[hub.db] not initialised: {e}"),
+    }
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -46,7 +54,11 @@ fn main() {
             ..Default::default()
         };
 
-        let view = cx.new(|cx| shell::AppView::new(cx).with_probe(probe));
+        let view = cx.new(|cx| {
+            shell::AppView::new(cx)
+                .with_probe(probe)
+                .with_startup_play(startup_play)
+        });
         gpui_kit::open_window(options, cx, move |_, _| view).detach_and_log_err(cx);
     });
 }

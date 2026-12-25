@@ -84,17 +84,49 @@ pub const HISTORY_GATE_OFF_NOTE: &str =
 /// `is_file()` before spawning (nothing is vendored yet — the honest outcome
 /// is [`missing_mpv_note`]).
 pub fn mpv_exe_path() -> PathBuf {
-    galahub_core::paths::repo_root()
-        .join("vendor")
-        .join("mpv")
-        .join("mpv.exe")
+    #[cfg(windows)]
+    {
+        galahub_core::paths::repo_root()
+            .join("vendor")
+            .join("mpv")
+            .join("mpv.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux/Unix: the app runs the system mpv (distro package). `GALAHUB_MPV`
+        // overrides it; otherwise the first `mpv` found on PATH, else the
+        // conventional `/usr/bin/mpv` (missing_mpv_note then names it honestly).
+        if let Ok(p) = std::env::var("GALAHUB_MPV") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let cand = dir.join("mpv");
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        PathBuf::from("/usr/bin/mpv")
+    }
 }
 
 /// The honest label when `mpv.exe` is not on disk: names the exact path.
 pub fn missing_mpv_note(mpv_path: &str) -> String {
-    format!(
-        "mpv not found at {mpv_path} — playback is unavailable until vendor/mpv/mpv.exe is present."
-    )
+    #[cfg(windows)]
+    {
+        format!(
+            "mpv not found at {mpv_path} — playback is unavailable until vendor/mpv/mpv.exe is present."
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "mpv not found at {mpv_path} — install mpv (e.g. `sudo dnf install mpv`) or set GALAHUB_MPV."
+        )
+    }
 }
 
 /// `mm:ss` (or a longer `mm:ss` when minutes exceed 99) for a finite,
@@ -483,11 +515,22 @@ mod tests {
         assert!(n.contains("vendor/mpv/mpv.exe"), "{n}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn mpv_exe_path_is_under_vendor() {
         let p = mpv_exe_path();
         let s = p.to_string_lossy().replace('\\', "/");
         assert!(s.ends_with("vendor/mpv/mpv.exe"), "{s}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mpv_exe_path_resolves_the_system_mpv() {
+        // Unix: GALAHUB_MPV override, else `mpv` on PATH, else /usr/bin/mpv.
+        let p = mpv_exe_path();
+        let s = p.to_string_lossy();
+        assert!(!s.is_empty(), "mpv path must never be empty");
+        assert!(s.ends_with("mpv"), "{s}");
     }
 
     #[test]

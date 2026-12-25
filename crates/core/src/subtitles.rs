@@ -123,10 +123,11 @@ fn settings_set_inner(conn: &Connection, auto: bool, lang: &str) -> Result<Subti
     Ok(get_settings(conn))
 }
 
-/// The subtitles cache directory: `%APPDATA%/media-hub/subs/`.
+/// The subtitles cache directory: `<app_data_dir>/subs/`.
 pub fn cache_dir() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    Some(cache_dir_under(Path::new(&appdata)))
+    let dir = crate::paths::app_data_dir()?.join("subs");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
 }
 
 /// Pure: `<appdata>/media-hub/subs`, created on demand.

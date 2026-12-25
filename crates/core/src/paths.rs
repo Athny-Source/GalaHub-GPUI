@@ -25,16 +25,44 @@ pub const APP_DIR: &str = "media-hub";
 /// File name of the SQLite store.
 pub const DB_FILE: &str = "hub.db";
 
-/// Default hub.db path: `GALAHUB_DB` if set, else `%APPDATA%/media-hub/hub.db`.
+/// The per-user application data directory (`<data>/media-hub`).
+///
+/// Windows keeps the Tauri app's `%APPDATA%/media-hub`. On Linux/Unix the
+/// XDG base-dir spec applies: `$XDG_DATA_HOME/media-hub`, else
+/// `$HOME/.local/share/media-hub`. `None` only when neither variable is set.
+pub fn app_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("APPDATA").ok().filter(|s| !s.trim().is_empty())?;
+        Some(PathBuf::from(base).join(APP_DIR))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(x) = std::env::var("XDG_DATA_HOME") {
+            if !x.trim().is_empty() {
+                return Some(PathBuf::from(x).join(APP_DIR));
+            }
+        }
+        let home = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty())?;
+        Some(PathBuf::from(home).join(".local").join("share").join(APP_DIR))
+    }
+}
+
+/// Default hub.db path: `GALAHUB_DB` if set, else `<app_data_dir>/hub.db`.
 pub fn default_db_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("GALAHUB_DB") {
         if !p.trim().is_empty() {
             return Ok(PathBuf::from(p));
         }
     }
-    let appdata = std::env::var("APPDATA")
-        .map_err(|_| "APPDATA environment variable is not set".to_string())?;
-    Ok(PathBuf::from(appdata).join(APP_DIR).join(DB_FILE))
+    let dir = app_data_dir().ok_or_else(|| {
+        if cfg!(windows) {
+            "APPDATA environment variable is not set".to_string()
+        } else {
+            "neither XDG_DATA_HOME nor HOME is set".to_string()
+        }
+    })?;
+    Ok(dir.join(DB_FILE))
 }
 
 /// Pure root resolution, separated from the environment so it is testable.
@@ -76,9 +104,30 @@ pub fn vendor_dir(name: &str) -> PathBuf {
     repo_root().join("vendor").join(name)
 }
 
-/// The bundled yt-dlp executable (`tools/yt-dlp.exe`).
+/// Resolve an executable name on `PATH` to its full path.
+pub fn which(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The yt-dlp executable: the bundled `tools/yt-dlp.exe` on Windows; on
+/// Linux/Unix a repo-local `tools/yt-dlp` if present, else `yt-dlp` on `PATH`,
+/// else the conventional `/usr/bin/yt-dlp`.
 pub fn ytdlp_bin() -> PathBuf {
-    repo_root().join("tools").join("yt-dlp.exe")
+    #[cfg(windows)]
+    {
+        repo_root().join("tools").join("yt-dlp.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        let local = repo_root().join("tools").join("yt-dlp");
+        if local.is_file() {
+            return local;
+        }
+        which("yt-dlp").unwrap_or_else(|| PathBuf::from("/usr/bin/yt-dlp"))
+    }
 }
 
 #[cfg(test)]
@@ -146,11 +195,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    #[cfg(windows)]
     #[test]
     fn vendor_dir_and_ytdlp_bin_join_under_repo_root() {
         let root = repo_root();
         assert_eq!(vendor_dir("mpv"), root.join("vendor").join("mpv"));
         assert_eq!(ytdlp_bin(), root.join("tools").join("yt-dlp.exe"));
         assert!(ytdlp_bin().ends_with("yt-dlp.exe"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ytdlp_bin_is_a_native_executable() {
+        let p = ytdlp_bin();
+        assert!(p.to_string_lossy().ends_with("yt-dlp"), "{}", p.display());
     }
 }

@@ -610,12 +610,11 @@ pub fn resolve_uri(base: &str, uri: &str) -> String {
 // Temp manifest naming + sweep (finding #10)
 // ---------------------------------------------------------------------------
 
-/// The per-user temp manifest dir: `%APPDATA%/media-hub/tmp/`.
+/// The per-user temp manifest dir: `<app_data_dir>/tmp/`.
 pub fn tmp_manifest_dir() -> PathBuf {
-    let appdata = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    tmp_manifest_dir_under(&appdata)
+    crate::paths::app_data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("tmp")
 }
 
 /// Pure join: `<appdata>/media-hub/tmp/`.
