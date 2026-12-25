@@ -18,7 +18,9 @@
 //!
 //! ## Paths and settings (verified)
 //!
-//! * yt-dlp: `tools/yt-dlp.exe` under the repo root ([`galahub_core::paths::ytdlp_bin`]).
+//! * yt-dlp: resolved by [`galahub_core::paths::ytdlp_bin`] — the bundled
+//!   `tools/yt-dlp.exe` on Windows, or `yt-dlp` on `PATH` (a repo-local
+//!   `tools/yt-dlp` wins first) on Linux/Unix.
 //! * Download dir: `%APPDATA%/media-hub/downloads`. The reference Tauri app
 //!   (`E:/MediaHub/src-tauri/src/downloads.rs` and `autodl.rs::app_downloads_dir`)
 //!   **hardcodes** this dir — there is **no** `settings` key for it — so this
@@ -42,23 +44,33 @@ use galahub_core::paths;
 
 use crate::downloads_ui::{build_queue, JobMeta, QueueView};
 
-/// The documented download dir: `%APPDATA%/media-hub/downloads` (the same dir
-/// the Tauri app writes completed files into). Falls back to `./media-hub/downloads`
-/// only when `%APPDATA%` is unset.
+/// The display name of the yt-dlp binary for honest messages: `yt-dlp.exe` on
+/// Windows, `yt-dlp` elsewhere. Keeps the Windows wording byte-identical while
+/// not lying to a Linux user about a `.exe` that cannot exist.
+fn ytdlp_name() -> &'static str {
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
+}
+
+/// The documented download dir: `<app_data_dir>/downloads` — `%APPDATA%/media-hub/downloads`
+/// on Windows, `$XDG_DATA_HOME/media-hub/downloads` (else `~/.local/share/media-hub/downloads`)
+/// on Linux/Unix — the same dir the Tauri app writes completed files into.
+/// Falls back to `./media-hub/downloads` only when the per-user data dir cannot
+/// be resolved.
 pub fn default_downloads_dir() -> PathBuf {
-    let mut dir = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    dir.push("media-hub");
-    dir.push("downloads");
-    dir
+    let base = paths::app_data_dir().unwrap_or_else(|| PathBuf::from(".").join("media-hub"));
+    base.join("downloads")
 }
 
 /// Everything the service needs to run the manager. Built from hub.db settings
 /// via [`ServiceConfig::from_db_path`] or supplied directly by tests.
 #[derive(Clone, Default)]
 pub struct ServiceConfig {
-    /// Path to `yt-dlp.exe`.
+    /// Path to the resolved yt-dlp executable (`yt-dlp.exe` on Windows,
+    /// `yt-dlp` on PATH elsewhere).
     pub ytdlp: PathBuf,
     /// Directory completed files land in.
     pub downloads_dir: PathBuf,
@@ -148,7 +160,8 @@ impl DownloadsService {
     pub fn spawn(config: ServiceConfig) -> Result<DownloadsService, String> {
         if !config.ytdlp.is_file() {
             return Err(format!(
-                "yt-dlp.exe not found at {} — downloads cannot start",
+                "{} not found at {} — downloads cannot start",
+                ytdlp_name(),
                 config.ytdlp.display()
             ));
         }
@@ -213,7 +226,8 @@ impl DownloadsService {
     pub fn enqueue_resolved(&self, job: ResolvedJob) -> Result<u64, String> {
         if !self.config.ytdlp.is_file() {
             return Err(format!(
-                "yt-dlp.exe not found at {} — nothing was queued",
+                "{} not found at {} — nothing was queued",
+                ytdlp_name(),
                 self.config.ytdlp.display()
             ));
         }
@@ -419,7 +433,7 @@ mod tests {
     }
 
     fn fake_ytdlp(dir: &Path) -> PathBuf {
-        let p = dir.join("yt-dlp.exe");
+        let p = dir.join(ytdlp_name());
         std::fs::write(&p, b"").unwrap();
         p
     }
@@ -475,7 +489,7 @@ mod tests {
         let cfg = ServiceConfig::from_db_path(&db).unwrap();
         assert_eq!(cfg.configured_fragments, 4);
         assert_eq!(cfg.concurrency, 3);
-        assert!(cfg.ytdlp.ends_with("yt-dlp.exe"));
+        assert!(cfg.ytdlp.ends_with(ytdlp_name()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -502,7 +516,7 @@ mod tests {
             Ok(_) => panic!("expected spawn to fail without yt-dlp"),
             Err(e) => e,
         };
-        assert!(err.contains("yt-dlp.exe not found"), "{err}");
+        assert!(err.contains(&format!("{} not found", ytdlp_name())), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -579,7 +593,7 @@ mod tests {
     fn accessors_expose_the_resolved_config() {
         let dir = tmp("accessors");
         let svc = DownloadsService::inert(cfg(&dir));
-        assert!(svc.ytdlp().ends_with("yt-dlp.exe"));
+        assert!(svc.ytdlp().ends_with(ytdlp_name()));
         assert!(svc.downloads_dir().ends_with("downloads"));
         assert_eq!(svc.configured_fragments(), 8);
         assert_eq!(svc.concurrency(), 2);

@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,8 @@ use crate::downloads::{
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(not(windows))]
+use std::os::unix::process::CommandExt;
 
 /// CREATE_NO_WINDOW — keep child processes from flashing a console window.
 #[cfg(windows)]
@@ -115,7 +117,8 @@ pub fn open_file_command(path: &str) -> (String, Vec<String>) {
     }
 }
 
-/// argv for a forced process-tree kill (`taskkill /PID <pid> /T /F`).
+/// argv for a forced process-tree kill on Windows (`taskkill /PID <pid> /T /F`).
+#[cfg(windows)]
 pub fn taskkill_args(pid: u32) -> Vec<String> {
     vec![
         "/PID".to_string(),
@@ -125,22 +128,56 @@ pub fn taskkill_args(pid: u32) -> Vec<String> {
     ]
 }
 
+/// argv for a forced process-group kill on Unix (`kill -KILL -<pgid>`).
+///
+/// The negative pid targets the whole process group. `run_attempt` spawns
+/// yt-dlp as its own group leader (`process_group(0)`), so this also takes down
+/// yt-dlp's children (ffmpeg, fragment workers) — the Unix equivalent of
+/// Windows' `taskkill /T /F`.
+#[cfg(not(windows))]
+pub fn kill_tree_args(pid: u32) -> Vec<String> {
+    vec!["-KILL".to_string(), format!("-{pid}")]
+}
+
 /// Force-kill a process tree by pid. Never panics.
+///
+/// * Windows: `taskkill /PID <pid> /T /F`.
+/// * Unix: `kill -KILL -<pgid>` against the child's own process group (see
+///   [`kill_tree_args`]). A stale/non-leader pid is a harmless no-op (the
+///   `kill` call simply reports "no such process group").
 pub fn taskkill_tree(pid: u32) {
-    let mut cmd = Command::new("taskkill");
-    cmd.args(taskkill_args(pid))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    match cmd.status() {
-        Ok(s) => {
-            if !s.success() {
-                eprintln!("taskkill pid {pid} exited {s:?}");
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(taskkill_args(pid))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        match cmd.status() {
+            Ok(s) => {
+                if !s.success() {
+                    eprintln!("taskkill pid {pid} exited {s:?}");
+                }
             }
+            Err(e) => eprintln!("taskkill pid {pid} failed to spawn: {e}"),
         }
-        Err(e) => eprintln!("taskkill pid {pid} failed to spawn: {e}"),
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("kill");
+        cmd.args(kill_tree_args(pid))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.status() {
+            Ok(s) => {
+                if !s.success() {
+                    eprintln!("kill pgid {pid} exited {s:?}");
+                }
+            }
+            Err(e) => eprintln!("kill pgid {pid} failed to spawn: {e}"),
+        }
     }
 }
 
@@ -309,9 +346,60 @@ impl JobControl {
 // Process execution
 // ---------------------------------------------------------------------------
 
+/// Resolve the `ffprobe` executable used to verify a finished file's duration.
+///
+/// * Unix: a repo-local `tools/ffprobe` if present, else `ffprobe` on `PATH`,
+///   else the bare name (the OS resolves it / fails honestly).
+/// * Windows: the bundled `tools/ffprobe.exe` (Tauri parity) when present, else
+///   `ffprobe` on `PATH`.
+///
+/// (yt-dlp itself locates `ffmpeg`/`ffprobe` on `PATH` for merging/remuxing; we
+/// only shell out to ffprobe here for the truncation check.)
+pub fn ffprobe_bin() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let bundled = crate::paths::repo_root().join("tools").join("ffprobe.exe");
+        if bundled.is_file() {
+            return bundled;
+        }
+        PathBuf::from("ffprobe")
+    }
+    #[cfg(not(windows))]
+    {
+        let local = crate::paths::repo_root().join("tools").join("ffprobe");
+        if local.is_file() {
+            return local;
+        }
+        crate::paths::which("ffprobe").unwrap_or_else(|| PathBuf::from("ffprobe"))
+    }
+}
+
+/// Resolve the `ffmpeg` executable (bundled `tools/ffmpeg.exe` on Windows when
+/// present, else `ffmpeg` on `PATH`). Kept for parity with [`ffprobe_bin`] and
+/// future `--ffmpeg-location` use; yt-dlp currently finds ffmpeg on `PATH`.
+pub fn ffmpeg_bin() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let bundled = crate::paths::repo_root().join("tools").join("ffmpeg.exe");
+        if bundled.is_file() {
+            return bundled;
+        }
+        PathBuf::from("ffmpeg")
+    }
+    #[cfg(not(windows))]
+    {
+        let local = crate::paths::repo_root().join("tools").join("ffmpeg");
+        if local.is_file() {
+            return local;
+        }
+        crate::paths::which("ffmpeg").unwrap_or_else(|| PathBuf::from("ffmpeg"))
+    }
+}
+
 /// Best-effort media duration (seconds) via ffprobe. `None` = unknown.
 pub fn ffprobe_duration(path: &str) -> Option<f64> {
-    ffprobe_duration_with("ffprobe", path)
+    let program = ffprobe_bin();
+    ffprobe_duration_with(program.to_string_lossy().as_ref(), path)
 }
 
 /// Same as [`ffprobe_duration`] with an injectable program (tests pass a stub).
@@ -351,6 +439,11 @@ pub fn run_attempt(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    // Unix: make yt-dlp its own process-group leader so a pause/cancel can take
+    // down the whole tree (yt-dlp + its ffmpeg children) with one negative-pid
+    // kill — the counterpart of Windows' `taskkill /T`.
+    #[cfg(not(windows))]
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1074,9 +1167,30 @@ mod tests {
         assert_eq!(args, vec!["C:/dl/a&b|c^d.txt".to_string()]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn taskkill_args_kill_tree_forcefully() {
         assert_eq!(taskkill_args(4321), vec!["/PID", "4321", "/T", "/F"]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn kill_tree_args_target_the_process_group() {
+        // Negative pid = whole process group (yt-dlp + its ffmpeg children).
+        assert_eq!(kill_tree_args(4321), vec!["-KILL", "-4321"]);
+    }
+
+    #[test]
+    fn ffprobe_bin_resolves_to_a_usable_program() {
+        // A bare name (OS/PATH resolves it) or an existing file — never empty.
+        let p = ffprobe_bin();
+        assert!(!p.as_os_str().is_empty());
+        #[cfg(not(windows))]
+        assert!(
+            p.file_name().map(|n| n.to_string_lossy().contains("ffprobe")).unwrap_or(false),
+            "{}",
+            p.display()
+        );
     }
 
     #[test]

@@ -7778,10 +7778,12 @@ impl AppView {
         let hero = if let Some(card) = slides.get(idx) {
             self.render_anime_hero(card, n, idx, cx)
         } else {
-            let msg = if matches!(state, CatalogState::Loaded(_)) {
-                "No anime catalog rows to feature yet."
-            } else {
-                "Loading the NEPU anime catalog…"
+            let msg = match &state {
+                CatalogState::Loaded(_) => "No anime catalog rows to feature yet.".to_string(),
+                // An honest failure placeholder: the old branch kept saying
+                // "Loading…" after the browse had already failed.
+                CatalogState::Error(e) => format!("NEPU anime catalog unavailable — {e}"),
+                _ => "Loading the NEPU anime catalog…".to_string(),
             };
             div()
                 .h(px(300.))
