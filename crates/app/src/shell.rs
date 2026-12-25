@@ -1676,17 +1676,17 @@ impl AppView {
             )
             // Skip back 10 s
             .child(
-                icon_btn(("pb-back", 0), "⏮")
+                icon_btn(("pb-back", 0), "◀◀")
                     .on_click(cx.listener(move |this, _, _, cx| this.player_seek(-sk, cx))),
             )
             // Play/pause
             .child(
-                icon_btn(("pb-toggle", 1), if paused { "▶" } else { "⏸" })
+                icon_btn(("pb-toggle", 1), if paused { "▶" } else { "▮▮" })
                     .on_click(cx.listener(|this, _, _, cx| this.player_toggle_pause(cx))),
             )
             // Skip forward 10 s
             .child(
-                icon_btn(("pb-fwd", 2), "⏭")
+                icon_btn(("pb-fwd", 2), "▶▶")
                     .on_click(cx.listener(move |this, _, _, cx| this.player_seek(sk, cx))),
             )
             .child(
@@ -10432,7 +10432,7 @@ impl AppView {
             info = info.child(season);
         }
 
-        let pause_glyph = if paused { "▶" } else { "⏸" };
+        let pause_glyph = if paused { "▶" } else { "▮▮" };
         div()
             .flex()
             .flex_row()
@@ -10689,7 +10689,7 @@ impl AppView {
                     .cursor_pointer()
                     .hover(|s| s.border_color(t.accent).text_color(t.accent))
                     .on_click(cx.listener(|this, _, _, cx| this.dl_toggle_pause_all(cx)))
-                    .child(if paused_all { "▶ resume all" } else { "⏸ pause all" }),
+                    .child(if paused_all { "▶ resume all" } else { "▮▮ pause all" }),
             )
             .child(
                 div()

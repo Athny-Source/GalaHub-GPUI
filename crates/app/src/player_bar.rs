@@ -288,13 +288,13 @@ pub fn control_strip(
         ControlButton { action: ControlAction::Back, glyph: "◀", label: "Back", active: false, enabled: true },
         ControlButton {
             action: ControlAction::TogglePlay,
-            glyph: if paused { "▶" } else { "⏸" },
+            glyph: if paused { "▶" } else { "▮▮" },
             label: if paused { "Play" } else { "Pause" },
             active: false,
             enabled: true,
         },
-        ControlButton { action: ControlAction::SkipBack, glyph: "⏮", label: "Back 10s", active: false, enabled: true },
-        ControlButton { action: ControlAction::SkipForward, glyph: "⏭", label: "Forward 10s", active: false, enabled: true },
+        ControlButton { action: ControlAction::SkipBack, glyph: "◀◀", label: "Back 10s", active: false, enabled: true },
+        ControlButton { action: ControlAction::SkipForward, glyph: "▶▶", label: "Forward 10s", active: false, enabled: true },
         ControlButton { action: ControlAction::VolumeDown, glyph: "−", label: "Volume down", active: false, enabled: true },
         ControlButton {
             action: ControlAction::VolumeUp,
@@ -400,7 +400,7 @@ mod control_tests {
         let toggle = |s: &[ControlButton]| {
             *s.iter().find(|b| b.action == ControlAction::TogglePlay).unwrap()
         };
-        assert_eq!(toggle(&playing).glyph, "⏸");
+        assert_eq!(toggle(&playing).glyph, "▮▮");
         assert_eq!(toggle(&paused).glyph, "▶");
         assert_eq!(toggle(&paused).label, "Play");
     }
