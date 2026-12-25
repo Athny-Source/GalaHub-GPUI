@@ -5990,7 +5990,11 @@ impl AppView {
             .id(("card", id as usize))
             .flex()
             .flex_col()
-            .flex_1()
+            // Fixed 5-across column width (10 px gaps): with `flex_1` a row
+            // holding fewer than POSTER_COLS items let one card stretch across
+            // the whole wall (a single library item became a full-width tile).
+            .flex_none()
+            .w(relative(0.192))
             .min_w(px(0.))
             .rounded(px(theme::RADIUS_CARD))
             .bg(if active { t.bg4 } else { t.bg2 })
