@@ -166,22 +166,12 @@ fn spawn_browser() -> Result<BrowserProc, String> {
     std::fs::create_dir_all(&profile)
         .map_err(|e| format!("create resolver profile {}: {e}", profile.display()))?;
 
-    // A browser left running by a previous app instance (killed/crashed before
-    // its Drop could stop it) still holds this profile. Adopt it when its
-    // DevTools port answers — that keeps the shared Cloudflare clearance.
-    for (pid, port) in find_profile_browsers(&profile) {
-        if let Some(port) = port {
-            if wait_devtools(port, Duration::from_millis(400)).is_ok() {
-                eprintln!(
-                    "[webview-linux] adopting running resolver browser pid {pid} (port {port})"
-                );
-                return Ok(BrowserProc { port, child: None });
-            }
-        }
-    }
-    // A leftover that does NOT answer would make Chromium hand the new launch
-    // off to it (same profile lock) and our DevTools port would never open —
-    // kill the leftovers before spawning fresh.
+    // A browser left running by a previous app instance (killed before its
+    // Drop could stop it) holds this profile. Always stop those and launch a
+    // fresh browser: Chromium would otherwise hand a new launch off to the old
+    // process (same profile lock), and a long-lived browser accumulates dead
+    // page targets across runs. The Cloudflare clearance lives in the profile's
+    // cookies, so it survives the restart either way.
     for (pid, _) in find_profile_browsers(&profile) {
         let _ = Command::new("kill")
             .arg("-9")
@@ -190,7 +180,12 @@ fn spawn_browser() -> Result<BrowserProc, String> {
             .stderr(Stdio::null())
             .status();
     }
-    std::thread::sleep(Duration::from_millis(150));
+    // Give the kernel a moment to reap the killed browser so the profile lock
+    // and the SingletonCookies file are free before the new process opens them.
+    std::thread::sleep(Duration::from_millis(250));
+    let _ = std::fs::remove_file(profile.join("SingletonLock"));
+    let _ = std::fs::remove_file(profile.join("SingletonSocket"));
+    let _ = std::fs::remove_file(profile.join("SingletonCookie"));
 
     let port = free_port()?;
     // First try with the browser sandbox; if DevTools never comes up (some

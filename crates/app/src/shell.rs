@@ -2554,6 +2554,11 @@ impl AppView {
                 .find(|n| n.id == self.page)
                 .map(|n| n.label)
                 .or_else(|| sources_ui::source_tag(self.page))
+                .or_else(|| match self.page {
+                    "rss" => Some("Watchlist RSS"),
+                    "sources" => Some("Sources"),
+                    _ => None,
+                })
                 .unwrap_or("")
         };
         let focused = self.search_focus.is_focused(window);
@@ -9680,6 +9685,9 @@ impl AppView {
             self.ensure_hero_timer(cx);
         }
 
+        // SOURCE HUB TILES (concept H1): quick jumps to the app's real sources.
+        col = col.child(self.render_source_hub_tiles(cx));
+
         // Continue Watching — a single row of cards, 3 visible at a time, paged
         // with ◀ / ▶ buttons by a page index (NOT a nested scroll container, so
         // the mouse wheel only ever scrolls the page vertically).
@@ -10589,6 +10597,77 @@ impl AppView {
             return;
         }
         self.resolve_and_download(window, &q, None, &q, cx);
+    }
+
+    /// SOURCE HUB TILES (concept H1): six quick-jump tiles to the app's real
+    /// sources — NEPU / IPTV / TWITCH open their live Discover tabs; the
+    /// Cinejoy / Movy / Pluto TV lanes open the Sources block in Settings.
+    /// Labels only — no painted art is invented for them.
+    fn render_source_hub_tiles(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let tiles: [(&str, &str, u8); 6] = [
+            ("NEPU", "Movies catalog", 0),
+            ("CINEJOY", "Resolve lane", 1),
+            ("MOVY", "Resolve lane", 1),
+            ("IPTV", "Playlists", 2),
+            ("TWITCH", "Top streams", 3),
+            ("PLUTO TV", "Free channels", 1),
+        ];
+        let mut row = div().flex().flex_row().gap(px(10.)).w(relative(1.));
+        for (ti, (label, sub, action)) in tiles.into_iter().enumerate() {
+            let accented = action == 0;
+            let tile = div()
+                .id(("hub-tile", ti))
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(92.))
+                .rounded(px(16.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(if accented { t.accent } else { t.border })
+                .bg(linear_gradient(
+                    135.,
+                    linear_color_stop(t.bg3, 0.),
+                    linear_color_stop(t.bg2, 1.),
+                ))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .hover(|st| st.border_color(t.accent).bg(t.bg3))
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if accented { t.accent } else { t.text })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_faint)
+                        .child(sub),
+                );
+            let tile = match action {
+                0 => tile.on_click(cx.listener(|this, _, _, cx| {
+                    this.goto_page("movies", cx);
+                    this.set_discover_tab(DiscoverTab::Nepu, cx);
+                })),
+                2 => tile.on_click(cx.listener(|this, _, _, cx| {
+                    this.goto_page("movies", cx);
+                    this.set_discover_tab(DiscoverTab::Iptv, cx);
+                })),
+                3 => tile.on_click(cx.listener(|this, _, _, cx| {
+                    this.goto_page("movies", cx);
+                    this.set_discover_tab(DiscoverTab::Twitch, cx);
+                })),
+                _ => tile.on_click(cx.listener(|this, _, _, cx| this.goto_page("settings", cx))),
+            };
+            row = row.child(tile);
+        }
+        self.home_section("SOURCE HUB TILES", row.into_any_element())
     }
 
     fn home_section(&self, title: &'static str, body: AnyElement) -> AnyElement {
