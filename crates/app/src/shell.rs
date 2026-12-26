@@ -9566,8 +9566,8 @@ impl AppView {
 
     /// The Discover (Movies) page — four tabs at the top (NEPU | TWITCH | IPTV |
     /// HUB) plus the active tab's body. NEPU keeps the existing live catalog
-    /// (`render_discover_nepu`); IPTV is the M3U playlist browser; TWITCH and HUB
-    /// are honest "not ported yet" placeholders.
+    /// (`render_discover_nepu`); TWITCH = live top streams + favourites; IPTV =
+    /// the M3U playlist browser; HUB = watch stats + releases / NEPU picks.
     fn render_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let strip = self.render_discover_tabs(cx);
         let body: AnyElement = match self.discover_tab {
@@ -9641,22 +9641,6 @@ impl AppView {
             self.iptv_tab_reload(cx);
         }
         cx.notify();
-    }
-
-    /// Honest "not ported yet" body for the TWITCH / HUB tabs.
-    fn render_unported_tab(&self, label: &'static str) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(px(10.))
-            .child(self.page_heading(label, Some("not ported yet".into())))
-            .child(self.src_empty(&format!(
-                "{label} is not ported yet — this tab is an honest placeholder and invents no rows. \
-                 The IPTV tab next to it is live."
-            )))
-            .into_any_element()
     }
 
     /// Read the active source's groups + one channel page (or the favourites

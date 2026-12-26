@@ -16,9 +16,9 @@ pub enum DiscoverTab {
     Nepu,
     /// The Twitch directory + favourites (this task).
     Twitch,
-    /// IPTV — filled in by another worker (honest placeholder for now).
+    /// The IPTV playlist browser.
     Iptv,
-    /// The Hub tab (Stats/Releases upstream) — another worker.
+    /// The Hub tab: watch stats from hub.db + TMDB releases / NEPU release picks.
     Hub,
 }
 
@@ -48,17 +48,6 @@ impl DiscoverTab {
             DiscoverTab::Twitch => "disc-tab-twitch",
             DiscoverTab::Iptv => "disc-tab-iptv",
             DiscoverTab::Hub => "disc-tab-hub",
-        }
-    }
-
-    /// The honest placeholder copy for a tab whose panel is not implemented in
-    /// this build (`None` for the two real tabs). Kept here so every surface
-    /// says the same thing — never a fake panel.
-    pub fn placeholder(self) -> Option<&'static str> {
-        match self {
-            DiscoverTab::Nepu | DiscoverTab::Twitch => None,
-            DiscoverTab::Iptv => Some("IPTV — not ported to the GPUI build yet."),
-            DiscoverTab::Hub => Some("HUB — not ported yet."),
         }
     }
 }
@@ -161,17 +150,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), 4);
-    }
-
-    #[test]
-    fn placeholder_only_for_unported_tabs() {
-        assert!(DiscoverTab::Nepu.placeholder().is_none());
-        assert!(DiscoverTab::Twitch.placeholder().is_none());
-        assert!(DiscoverTab::Iptv.placeholder().unwrap().contains("IPTV"));
-        assert!(DiscoverTab::Hub.placeholder().unwrap().contains("HUB"));
-        // The placeholder copy says "not ported" honestly.
-        assert!(DiscoverTab::Iptv.placeholder().unwrap().contains("not ported"));
-        assert!(DiscoverTab::Hub.placeholder().unwrap().contains("not ported"));
     }
 
     #[test]

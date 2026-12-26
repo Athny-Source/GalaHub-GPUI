@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use galahub_core::iptv::{IptvChannel, IptvGroup};
 
 /// The Discover page tab strip: `NEPU | TWITCH | IPTV | HUB`. NEPU is the
-/// existing live catalog; TWITCH and HUB are honest "not ported yet" pages.
+/// existing live catalog; TWITCH, IPTV and HUB are live tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverTab {
     Nepu,

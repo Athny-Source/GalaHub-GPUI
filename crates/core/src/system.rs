@@ -58,8 +58,51 @@ pub fn free_bytes_for(path: &Path) -> Option<u64> {
     }
 }
 
-/// Non-Windows: no live probe ported yet — honest `None` (guard skipped).
-#[cfg(not(windows))]
+/// Linux: `statvfs(3)` — free bytes available to the calling user
+/// (`f_bavail * f_frsize`), the same quantity the Windows probe reports. No
+/// extra crate: the libc binding is local. A missing path fails the call and
+/// yields `None` (honest — the guard is skipped, never a fabricated number).
+#[cfg(target_os = "linux")]
+pub fn free_bytes_for(path: &Path) -> Option<u64> {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+
+    // glibc `struct statvfs` on 64-bit Linux: the five members we read come
+    // first; `_rest` is generously padded so the libc write can never overrun
+    // our buffer on any architecture.
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        _rest: [u8; 256],
+    }
+
+    unsafe extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut Statvfs) -> c_int;
+    }
+
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<Statvfs>::zeroed();
+    // SAFETY: `c` is NUL-terminated and `buf` is a valid, aligned, zeroed
+    // buffer at least as large as glibc's `struct statvfs`.
+    let rc = unsafe { statvfs(c.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `statvfs` returned 0, so it initialised the whole struct.
+    let st = unsafe { buf.assume_init() };
+    let unit = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+    if unit == 0 {
+        return None;
+    }
+    Some(st.f_bavail.saturating_mul(unit))
+}
+
+/// Other non-Windows platforms: no live probe — honest `None` (guard skipped).
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn free_bytes_for(_path: &Path) -> Option<u64> {
     None
 }
@@ -461,7 +504,11 @@ mod tests {
         let dir = std::env::temp_dir();
         match free_bytes_for(&dir) {
             Some(free) => assert!(free > 0, "free bytes must be positive, got {free}"),
-            None => assert!(!cfg!(windows), "Windows must report free space for {}", dir.display()),
+            None => assert!(
+                !cfg!(any(windows, target_os = "linux")),
+                "this platform must report free space for {}",
+                dir.display()
+            ),
         }
     }
 
