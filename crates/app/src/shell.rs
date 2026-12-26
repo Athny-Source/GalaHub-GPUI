@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use galahub_core::arbitration;
 use galahub_core::archiveorg;
@@ -98,6 +98,24 @@ fn now_seed() -> u64 {
     library::seed_from_nanos(now_nanos())
 }
 
+/// An empty [`twitch::PlaySample`] for a probe whose second sample could not be
+/// read (the player went away): reports "nothing loaded", never a fabricated
+/// advancing/frozen timeline.
+fn empty_play_sample() -> twitch::PlaySample {
+    twitch::PlaySample {
+        loaded: false,
+        video_pts: f64::NAN,
+        audio_pts: f64::NAN,
+        fps: 0.0,
+        paused_for_cache: false,
+        paused: false,
+        eof: false,
+        idle: true,
+        time_pos: 0.0,
+        duration: 0.0,
+    }
+}
+
 /// Edit a single-line text buffer from a key event — the same rules as the
 /// top-strip search field (append, Backspace, Escape clears, Space, cap 96).
 /// Returns whether the buffer changed. Shared by the Stremio/Archive source
@@ -159,6 +177,8 @@ enum SourceField {
     IptvSearch,
     /// IPTV tab: the category-sidebar filter (client-side only).
     IptvGroupSearch,
+    /// TWITCH tab: the Shorts source input (blank = the built-in default).
+    TwitchShortsSource,
 }
 
 /// Honest note for a gated favourite toggle (U7c). `want` is the state the
@@ -866,6 +886,36 @@ pub struct AppView {
     /// (login -> local file path). gpui hasn't an HTTP client configured, so
     /// previews are fetched to disk, not loaded from the URL.
     twitch_thumbs: HashMap<String, String>,
+    // ── TWITCH tab: commercial breaks + Shorts (parity with Twitch.tsx) ──
+    /// Auto-check mpv's timelines while a Twitch channel is playing.
+    twitch_ad_auto_check: bool,
+    /// Switch to Shorts automatically after enough suspected-ad probes.
+    twitch_ad_auto_switch: bool,
+    /// The latest ad-detection probe (`None` = idle, never probed).
+    twitch_ad_probe: Option<twitch::AdProbe>,
+    /// A probe (two samples ~0.9 s apart) is in flight.
+    twitch_ad_probe_pending: bool,
+    /// Consecutive suspected-ad probes (the auto-switch streak).
+    twitch_ad_streak: u32,
+    /// The channel currently on the player (what a break returns to).
+    twitch_current_channel: String,
+    /// The ad-break run state.
+    twitch_in_break: bool,
+    twitch_break_channel: String,
+    twitch_break_note: Option<String>,
+    twitch_break_started: Option<Instant>,
+    /// The Shorts queue resolved for a break / browse + the playing index.
+    twitch_shorts: Vec<twitch::ShortsItem>,
+    twitch_short_idx: usize,
+    twitch_shorts_loading: bool,
+    /// The Shorts source input buffer + focus (blank = built-in default).
+    twitch_shorts_source: String,
+    twitch_shorts_focus: FocusHandle,
+    /// The ad/break scheduler loop generation (stops when the tab is left).
+    twitch_ad_gen: u64,
+    twitch_ad_timer_started: bool,
+    /// Whether the Shorts resolve that populated `twitch_shorts` was for a break.
+    twitch_shorts_for_break: bool,
     iptv_add_url: String,
     iptv_add_url_focus: FocusHandle,
     iptv_add_file: String,
@@ -1137,6 +1187,7 @@ impl AppView {
         let archive_focus = cx.focus_handle();
         let twitch_add_focus = cx.focus_handle();
         let twitch_play_focus = cx.focus_handle();
+        let twitch_shorts_focus = cx.focus_handle();
         let iptv_add_url_focus = cx.focus_handle();
         let iptv_add_file_focus = cx.focus_handle();
         let iptv_group_search_focus = cx.focus_handle();
@@ -1255,6 +1306,24 @@ impl AppView {
             twitch_play_focus,
             twitch_tab_note: None,
             twitch_thumbs: HashMap::new(),
+            twitch_ad_auto_check: false,
+            twitch_ad_auto_switch: false,
+            twitch_ad_probe: None,
+            twitch_ad_probe_pending: false,
+            twitch_ad_streak: 0,
+            twitch_current_channel: String::new(),
+            twitch_in_break: false,
+            twitch_break_channel: String::new(),
+            twitch_break_note: None,
+            twitch_break_started: None,
+            twitch_shorts: Vec::new(),
+            twitch_short_idx: 0,
+            twitch_shorts_loading: false,
+            twitch_shorts_source: String::new(),
+            twitch_shorts_focus,
+            twitch_ad_gen: 0,
+            twitch_ad_timer_started: false,
+            twitch_shorts_for_break: false,
             iptv_add_url: iptv_ui::DEFAULT_PLAYLIST.to_string(),
             iptv_add_url_focus,
             iptv_add_file: String::new(),
@@ -5598,6 +5667,7 @@ impl AppView {
             SourceField::IptvFile | SourceField::IptvFileTab => self.iptv_add_file_focus.clone(),
             SourceField::IptvSearch => self.iptv_search_focus.clone(),
             SourceField::IptvGroupSearch => self.iptv_group_search_focus.clone(),
+            SourceField::TwitchShortsSource => self.twitch_shorts_focus.clone(),
         };
         let focused = focus_handle.is_focused(window);
         let empty = text.is_empty();
@@ -5605,6 +5675,7 @@ impl AppView {
         let text_color = if empty { t.text_faint } else { t.text };
         let width = match field {
             SourceField::IptvSearch | SourceField::IptvGroupSearch => 320.,
+            SourceField::TwitchShortsSource => 320.,
             _ => 240.,
         };
         div()
@@ -5618,6 +5689,7 @@ impl AppView {
                 SourceField::IptvFileTab => "iptv-tab-file-input",
                 SourceField::IptvSearch => "iptv-tab-search-input",
                 SourceField::IptvGroupSearch => "iptv-tab-group-search-input",
+                SourceField::TwitchShortsSource => "disc-twitch-shorts-input",
             })
             .track_focus(&focus_handle)
             .flex()
@@ -5642,6 +5714,7 @@ impl AppView {
                     SourceField::IptvFile | SourceField::IptvFileTab => this.iptv_add_file_focus.clone(),
                     SourceField::IptvSearch => this.iptv_search_focus.clone(),
                     SourceField::IptvGroupSearch => this.iptv_group_search_focus.clone(),
+                    SourceField::TwitchShortsSource => this.twitch_shorts_focus.clone(),
                 };
                 window.focus(&f, cx);
                 cx.notify();
@@ -5672,6 +5745,7 @@ impl AppView {
                             this.iptv_load_playlist(false, f, cx);
                         }
                         SourceField::IptvSearch | SourceField::IptvGroupSearch => {}
+                        SourceField::TwitchShortsSource => this.run_twitch_shorts(false, cx),
                     }
                     return;
                 }
@@ -5683,6 +5757,7 @@ impl AppView {
                     SourceField::IptvFile | SourceField::IptvFileTab => &mut this.iptv_add_file,
                     SourceField::IptvSearch => &mut this.iptv_search,
                     SourceField::IptvGroupSearch => &mut this.iptv_group_search,
+                    SourceField::TwitchShortsSource => &mut this.twitch_shorts_source,
                 };
                 if edit_line(buf, ev) {
                     // The channel search is a server-side read (the page query
@@ -6840,6 +6915,261 @@ impl AppView {
             }
         }
         col = col.child(self.src_section("FAVOURITES", favs.into_any_element()));
+
+        // ── Commercial breaks / ad probe (honest heuristic) ──
+        let mut breaks = div().flex().flex_col().gap(px(8.)).w(relative(1.));
+        breaks = breaks.child(
+            div()
+                .text_size(px(11.))
+                .text_color(t.text_dim)
+                .child(
+                    "Honest detection. Twitch gives an unauthenticated viewer no reliable ad signal, \
+                     so this is a heuristic and is always reported as unverified — it samples mpv's \
+                     playback timelines and flags a frozen video timeline while audio keeps advancing \
+                     (the classic unauthenticated-ad glitch). It can be wrong both ways. The manual \
+                     switch always works.",
+                ),
+        );
+        let watching = if self.twitch_current_channel.trim().is_empty() {
+            "Watching: — nothing set (Play a channel)".to_string()
+        } else {
+            format!("Watching: @{}", self.twitch_current_channel)
+        };
+        let auto_check = self.twitch_ad_auto_check;
+        let auto_switch = self.twitch_ad_auto_switch;
+        let pending = self.twitch_ad_probe_pending;
+        let check_label = if pending { "… checking".to_string() } else { "⟳ Check now".to_string() };
+        let ctl_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(div().text_size(px(11.)).text_color(t.text_dim).child(watching))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("disc-twitch-adcheck")
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(if auto_check { t.accent } else { t.text_dim })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = this.twitch_ad_auto_check;
+                        this.twitch_set_auto_check(!on, cx)
+                    }))
+                    .child(if auto_check { "☑ auto-check" } else { "☐ auto-check" }),
+            )
+            .child(
+                div()
+                    .id("disc-twitch-adswitch")
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(if auto_switch { t.accent } else { t.text_faint })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.twitch_ad_auto_check {
+                            let on = this.twitch_ad_auto_switch;
+                            this.twitch_set_auto_switch(!on, cx);
+                        }
+                    }))
+                    .child(if auto_switch { "☑ auto-switch on suspicion" } else { "☐ auto-switch on suspicion" }),
+            )
+            .child(self.src_button(("disc-twitch-checknow", 0), check_label, cx, |this, cx| {
+                this.twitch_check_ad(cx)
+            }));
+        breaks = breaks.child(ctl_row);
+
+        let suspected = twitch_ui::ad_suspected(self.twitch_ad_probe.as_ref());
+        let detection = twitch_ui::ad_detection_line(self.twitch_ad_probe.as_ref());
+        let probe_note = self
+            .twitch_ad_probe
+            .as_ref()
+            .map(|p| p.note.clone())
+            .unwrap_or_else(|| "No probe yet.".to_string());
+        let mut probe_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .max_w(px(720.))
+            .p(px(10.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg3)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(if suspected { t.danger } else { t.text_dim })
+                    .font_weight(if suspected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .child(detection),
+            )
+            .child(div().text_size(px(11.)).text_color(t.text_dim).child(probe_note));
+        if let Some(metrics) = self
+            .twitch_ad_probe
+            .as_ref()
+            .and_then(twitch_ui::ad_metrics_line)
+        {
+            probe_card = probe_card.child(div().text_size(px(11.)).text_color(t.text_faint).child(metrics));
+        }
+        breaks = breaks.child(probe_card);
+
+        let shorts_field = self.source_field(
+            SourceField::TwitchShortsSource,
+            &self.twitch_shorts_source,
+            "Shorts source (optional) — a /shorts URL, ytsearchN:query, or a playlist URL. Default: a Shorts channel tab.",
+            window,
+            cx,
+        );
+        let in_break = self.twitch_in_break;
+        let break_channel = self.twitch_break_channel.clone();
+        let mut break_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(shorts_field);
+        if in_break {
+            break_row = break_row.child(self.src_button(("disc-twitch-back", 0), "⏹ Back to stream".into(), cx, |this, cx| {
+                let ch = this.twitch_break_channel.clone();
+                this.twitch_return_to_stream(ch, cx)
+            }));
+        } else {
+            break_row = break_row.child(self.src_button(("disc-twitch-break", 0), "⏩ Ad break → Shorts".into(), cx, |this, cx| {
+                let ch = this.twitch_current_channel.clone();
+                this.twitch_enter_break(ch, cx)
+            }));
+            if self.twitch_current_channel.trim().is_empty() {
+                break_row = break_row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child("Play a channel first to start a break."),
+                );
+            }
+        }
+        break_row = break_row.child(self.src_button(("disc-twitch-browse", 0), "Shorts browse".into(), cx, |this, cx| {
+            this.run_twitch_shorts(false, cx)
+        }));
+        breaks = breaks.child(break_row);
+
+        if in_break {
+            let elapsed = self.twitch_break_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let note = self.twitch_break_note.clone().unwrap_or_default();
+            let count = self.twitch_shorts.len();
+            let idx = self.twitch_short_idx;
+            let shown_idx = if count > 0 { idx + 1 } else { 0 };
+            let cap_min = twitch_ui::MAX_BREAK_MS / 60_000;
+            breaks = breaks.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg3)
+                    .border_1()
+                    .border_color(t.danger)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text)
+                            .child(format!(
+                                "AD BREAK — Shorts on the player, returns to @{break_channel} when the queue \
+                                 finishes (or after {cap_min} min), or press Back to stream."
+                            )),
+                    )
+                    .child(div().text_size(px(11.)).text_color(t.text_dim).child(format!("elapsed {elapsed}s • {note}")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.src_button(("disc-twitch-next", 0), "⏭ Next Short".into(), cx, |this, cx| {
+                                match twitch_ui::next_short_index(this.twitch_short_idx, this.twitch_shorts.len()) {
+                                    Some(i) => this.twitch_shorts_play(i, cx),
+                                    None => {
+                                        let ch = this.twitch_break_channel.clone();
+                                        this.twitch_return_to_stream(ch, cx);
+                                    }
+                                }
+                            }))
+                            .child(self.src_button(("disc-twitch-back2", 0), "⏹ Back to stream".into(), cx, |this, cx| {
+                                let ch = this.twitch_break_channel.clone();
+                                this.twitch_return_to_stream(ch, cx)
+                            }))
+                            .child(div().text_size(px(11.)).text_color(t.text_faint).child(format!("Short {shown_idx}/{count}"))),
+                    ),
+            );
+        }
+        col = col.child(self.src_section("COMMERCIAL BREAKS", breaks.into_any_element()));
+
+        // ── Shorts (browse the resolved queue + play one) ──
+        let mut shorts_sec = div().flex().flex_col().gap(px(6.)).w(relative(1.));
+        if self.twitch_shorts_loading {
+            shorts_sec = shorts_sec.child(self.src_empty("Resolving Shorts…"));
+        } else if self.twitch_shorts.is_empty() {
+            shorts_sec = shorts_sec.child(self.src_empty(
+                "No Shorts loaded yet — press “Shorts browse” above to resolve a queue from the source.",
+            ));
+        } else {
+            let count = self.twitch_shorts.len();
+            shorts_sec = shorts_sec.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .child(format!("{count} Short(s) resolved — click one to load it into the player.")),
+            );
+            let mut grid = div().flex().flex_row().flex_wrap().gap(px(8.)).w(relative(1.));
+            for (i, item) in self.twitch_shorts.clone().into_iter().enumerate() {
+                let title = if item.title.trim().is_empty() {
+                    item.id.clone()
+                } else {
+                    item.title.clone()
+                };
+                let label = if item.duration > 0.0 {
+                    format!("{title} · {:.0}s", item.duration)
+                } else {
+                    title
+                };
+                grid = grid.child(
+                    div()
+                        .id(("disc-twitch-short", i))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg3)
+                        .border_1()
+                        .border_color(t.border)
+                        .max_w(px(320.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(11.))
+                        .text_color(t.text)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| this.twitch_shorts_play(i, cx)))
+                        .child(label),
+                );
+            }
+            shorts_sec = shorts_sec.child(grid);
+        }
+        col = col.child(self.src_section("SHORTS", shorts_sec.into_any_element()));
+
         col.into_any_element()
     }
 
@@ -7046,11 +7376,13 @@ impl AppView {
                 } else {
                     r.title.clone()
                 };
-                self.twitch_probe.insert(store_key, r);
+                self.twitch_probe.insert(store_key.clone(), r);
                 if play {
                     match url {
                         Some(u) => {
                             self.twitch_tab_note = Some(note.clone());
+                            // The channel now on the player — what an ad break returns to.
+                            self.twitch_current_channel = store_key.clone();
                             eprintln!("[twitch] PLAY {note} — {u}");
                             self.play_path_with_headers(u, headers, Some(title), cx);
                             return; // play_path already notified
@@ -7066,6 +7398,305 @@ impl AppView {
             }
         }
         cx.notify();
+    }
+
+    // ── TWITCH tab: commercial breaks + Shorts ──────────────────────────────
+
+    /// Start the ad/break scheduler if it is not already running. The loop
+    /// ticks every 1.5 s and self-stops when there is nothing to do (the tab is
+    /// left, auto-check is off, or no channel is playing).
+    fn ensure_twitch_ad_timer(&mut self, cx: &mut Context<Self>) {
+        if self.twitch_ad_timer_started {
+            return;
+        }
+        self.twitch_ad_timer_started = true;
+        self.twitch_ad_gen = self.twitch_ad_gen.wrapping_add(1);
+        let gen_id = self.twitch_ad_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.twitch_ad_tick(gen_id, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One scheduler tick. Returns whether to keep the loop alive and performs
+    /// the work it decides on: progress an active break, or run an auto-check
+    /// while a channel is playing.
+    fn twitch_ad_tick(&mut self, gen_id: u64, cx: &mut Context<Self>) -> bool {
+        if gen_id != self.twitch_ad_gen {
+            return false;
+        }
+        if self.discover_tab != DiscoverTab::Twitch {
+            self.twitch_ad_timer_started = false;
+            return false;
+        }
+        if self.twitch_in_break {
+            self.twitch_break_progress(cx);
+            return true;
+        }
+        if self.twitch_ad_auto_check && !self.twitch_current_channel.is_empty() {
+            self.twitch_check_ad(cx);
+            return true;
+        }
+        // Nothing to schedule right now — stop until re-armed (auto-check
+        // toggled on, a break started, or a channel begins playing).
+        self.twitch_ad_timer_started = false;
+        false
+    }
+
+    /// Toggle the "auto-check" option and (re)arm the scheduler so it runs
+    /// while a channel is playing.
+    fn twitch_set_auto_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.twitch_ad_auto_check = on;
+        if on {
+            self.ensure_twitch_ad_timer(cx);
+        }
+        cx.notify();
+    }
+
+    /// Toggle the "auto-switch" option (only meaningful with auto-check on).
+    fn twitch_set_auto_switch(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.twitch_ad_auto_switch = on;
+        cx.notify();
+    }
+
+    /// Manual "Check now": take one timeline sample, wait ~0.9 s off the UI
+    /// thread, take a second, and score them with the core heuristic. Nothing
+    /// blocks the window.
+    fn twitch_check_ad(&mut self, cx: &mut Context<Self>) {
+        if self.twitch_ad_probe_pending {
+            return;
+        }
+        let s0 = match self.player_ctl.as_mut() {
+            Some(ctl) if self.player_state.as_ref().map(|s| s.active).unwrap_or(false) => {
+                ctl.twitch_sample()
+            }
+            _ => {
+                self.twitch_tab_note = Some("Ad probe: nothing playing (no active mpv session).".into());
+                cx.notify();
+                return;
+            }
+        };
+        self.twitch_ad_probe_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let s1 = match view.player_ctl.as_mut() {
+                    Some(ctl) => ctl.twitch_sample(),
+                    None => empty_play_sample(),
+                };
+                view.twitch_ad_probe_finished(s0, s1, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Main-thread completion of an ad probe: store it, advance the suspicion
+    /// streak, and auto-switch to a break when armed and confirmed.
+    fn twitch_ad_probe_finished(
+        &mut self,
+        s0: twitch::PlaySample,
+        s1: twitch::PlaySample,
+        cx: &mut Context<Self>,
+    ) {
+        self.twitch_ad_probe_pending = false;
+        let probe = twitch::analyze(&s0, &s1);
+        self.twitch_ad_streak = if probe.state == "suspected_ad" {
+            self.twitch_ad_streak.saturating_add(1)
+        } else {
+            0
+        };
+        let auto = twitch_ui::auto_switch_fires(
+            self.twitch_ad_streak,
+            self.twitch_ad_auto_switch,
+            self.twitch_in_break,
+            !self.twitch_current_channel.is_empty(),
+        );
+        self.twitch_ad_probe = Some(probe);
+        if auto {
+            self.twitch_ad_streak = 0;
+            let ch = self.twitch_current_channel.clone();
+            self.twitch_tab_note =
+                Some("Heuristic ad suspicion confirmed — switching to Shorts.".into());
+            self.twitch_enter_break(ch, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Enter an ad break: resolve Shorts for the given channel and start them.
+    fn twitch_enter_break(&mut self, channel: String, cx: &mut Context<Self>) {
+        let ch = channel.trim().to_string();
+        if ch.is_empty() {
+            self.twitch_tab_note = Some("Play a channel first, then start an ad break.".into());
+            cx.notify();
+            return;
+        }
+        self.twitch_in_break = true;
+        self.twitch_break_channel = ch;
+        self.twitch_break_started = Some(Instant::now());
+        self.twitch_shorts.clear();
+        self.twitch_short_idx = 0;
+        self.twitch_break_note = Some("Resolving Shorts…".into());
+        self.twitch_tab_note = Some("Ad break — resolving Shorts…".into());
+        self.ensure_twitch_ad_timer(cx);
+        self.run_twitch_shorts(true, cx);
+    }
+
+    /// Leave the break: reset the state and re-resolve/play the channel.
+    fn twitch_return_to_stream(&mut self, channel: String, cx: &mut Context<Self>) {
+        let ch = channel.trim().to_string();
+        self.twitch_in_break = false;
+        self.twitch_break_started = None;
+        self.twitch_break_note = None;
+        if ch.is_empty() {
+            self.twitch_tab_note = Some("Ad break ended — no channel to return to.".into());
+            cx.notify();
+            return;
+        }
+        self.twitch_tab_note = Some(format!("Ad break ended — returning to {ch}…"));
+        cx.notify();
+        self.twitch_resolve_channel(ch, true, cx);
+    }
+
+    /// Advance / cap an active break: enforce the safety cap, and when the
+    /// current Short has ended play the next (or return to the stream).
+    fn twitch_break_progress(&mut self, cx: &mut Context<Self>) {
+        let elapsed = self
+            .twitch_break_started
+            .map(|t| t.elapsed().as_millis())
+            .unwrap_or(0);
+        if twitch_ui::break_capped(elapsed) {
+            self.twitch_tab_note =
+                Some("Ad break hit its time cap — returning to the stream.".into());
+            let ch = self.twitch_break_channel.clone();
+            self.twitch_return_to_stream(ch, cx);
+            return;
+        }
+        if self.twitch_shorts_loading {
+            return;
+        }
+        let ended = self
+            .player_ctl
+            .as_mut()
+            .map(|ctl| {
+                let s = ctl.twitch_sample();
+                s.loaded && (s.eof || (s.duration > 0.0 && s.time_pos >= s.duration - 0.4))
+            })
+            .unwrap_or(false);
+        if !ended {
+            return;
+        }
+        match twitch_ui::next_short_index(self.twitch_short_idx, self.twitch_shorts.len()) {
+            Some(i) => self.twitch_shorts_play(i, cx),
+            None => {
+                let ch = self.twitch_break_channel.clone();
+                self.twitch_return_to_stream(ch, cx);
+            }
+        }
+    }
+
+    /// Resolve the Shorts source (off the UI thread) into the list. When
+    /// `for_break`, the first Short is started immediately; otherwise it is a
+    /// plain browse of the queue.
+    fn run_twitch_shorts(&mut self, for_break: bool, cx: &mut Context<Self>) {
+        if self.twitch_shorts_loading {
+            return;
+        }
+        self.twitch_shorts_loading = true;
+        self.twitch_shorts_for_break = for_break;
+        let source = self.twitch_shorts_source.clone();
+        if for_break {
+            self.twitch_break_note = Some("Resolving Shorts…".into());
+        } else {
+            self.twitch_tab_note = Some("Resolving Shorts…".into());
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let src = Some(source).filter(|s| !s.trim().is_empty());
+                twitch::twitch_shorts_resolve(src, Some(24))
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.twitch_shorts_resolved(res, cx));
+        })
+        .detach();
+    }
+
+    /// Main-thread completion of a Shorts resolve.
+    fn twitch_shorts_resolved(
+        &mut self,
+        res: Result<twitch::ShortsList, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.twitch_shorts_loading = false;
+        match res {
+            Ok(list) => {
+                let n = list.items.len();
+                self.twitch_shorts = list.items;
+                self.twitch_short_idx = 0;
+                if self.twitch_shorts_for_break {
+                    self.twitch_break_note = Some(twitch_ui::shorts_ready_note(n, &list.source));
+                    self.twitch_tab_note = Some(format!("Shorts ready ({n}) — playing."));
+                } else {
+                    self.twitch_tab_note = Some(format!("Shorts ready ({n}) from {}.", list.source));
+                }
+                cx.notify();
+                if self.twitch_shorts_for_break {
+                    self.twitch_shorts_play(0, cx);
+                }
+            }
+            Err(e) => {
+                if self.twitch_shorts_for_break {
+                    self.twitch_break_note = None;
+                    self.twitch_tab_note = Some(format!("Shorts error: {e}"));
+                    cx.notify();
+                    let ch = self.twitch_break_channel.clone();
+                    self.twitch_return_to_stream(ch, cx);
+                } else {
+                    self.twitch_tab_note = Some(format!("Shorts error: {e}"));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Load one Short into the player (mpv's ytdl_hook resolves the YouTube URL
+    /// with yt-dlp's own headers — pre-resolving does not work). Past the end of
+    /// the queue, the break returns to the stream.
+    fn twitch_shorts_play(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.twitch_shorts.len() {
+            if self.twitch_in_break {
+                let ch = self.twitch_break_channel.clone();
+                self.twitch_return_to_stream(ch, cx);
+            }
+            return;
+        }
+        self.twitch_short_idx = idx;
+        let item = self.twitch_shorts[idx].clone();
+        let len = self.twitch_shorts.len();
+        let title = if item.title.trim().is_empty() {
+            item.id.clone()
+        } else {
+            item.title.clone()
+        };
+        if self.twitch_in_break {
+            self.twitch_break_note = Some(twitch_ui::short_playing_note(idx, len, &item.title));
+        }
+        self.twitch_tab_note = Some(twitch_ui::short_playing_note(idx, len, &item.title));
+        self.play_path_with_headers(item.url.clone(), None, Some(title), cx);
     }
 
     /// IPTV add through the gated core door (`iptv_load_*_gated`: WriteGate check +
@@ -10544,6 +11175,9 @@ impl AppView {
         self.discover_tab = tab;
         if tab == DiscoverTab::Twitch && self.twitch_top.is_none() && !self.twitch_top_loading {
             self.run_twitch_top(cx);
+        }
+        if tab == DiscoverTab::Twitch && (self.twitch_ad_auto_check || self.twitch_in_break) {
+            self.ensure_twitch_ad_timer(cx);
         }
         if tab == DiscoverTab::Hub && self.hub_tab == HubTab::Releases {
             self.ensure_hub_media(cx);

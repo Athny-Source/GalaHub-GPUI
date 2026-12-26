@@ -67,6 +67,31 @@ impl MpvCtl {
             .map(|f| f as f32)
             .filter(|f| f.is_finite() && *f > 0.0)
     }
+
+    /// One snapshot of mpv's playback timelines for the Twitch ad-break
+    /// heuristic (`galahub_core::twitch::analyze` consumed it). Best-effort:
+    /// a property mpv cannot answer stays `NaN`/`0`/`false` — never fabricated.
+    /// `loaded` is a non-empty `path`.
+    pub fn twitch_sample(&mut self) -> galahub_core::twitch::PlaySample {
+        use galahub_core::twitch::PlaySample;
+        let loaded = self
+            .ipc
+            .get_string("path")
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        PlaySample {
+            loaded,
+            video_pts: self.ipc.get_f64("video-pts").unwrap_or(f64::NAN),
+            audio_pts: self.ipc.get_f64("audio-pts").unwrap_or(f64::NAN),
+            fps: self.ipc.get_f64("estimated-vf-fps").unwrap_or(0.0),
+            paused_for_cache: self.ipc.get_bool("paused-for-cache").unwrap_or(false),
+            paused: self.ipc.get_bool("pause").unwrap_or(false),
+            eof: self.ipc.get_bool("eof-reached").unwrap_or(false),
+            idle: self.ipc.get_bool("core-idle").unwrap_or(true),
+            time_pos: self.ipc.get_f64("time-pos").unwrap_or(0.0),
+            duration: self.ipc.get_f64("duration").unwrap_or(0.0),
+        }
+    }
 }
 
 /// Second step for the bar skip buttons (`±10 s`) — mirrors
