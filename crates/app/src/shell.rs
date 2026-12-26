@@ -806,6 +806,20 @@ pub struct AppView {
     /// The Discover catalog browse state (a filtered listing, distinct from the
     /// Anime tab's `/anime` state).
     discover_filters_catalog: CatalogState,
+    // ── Nepu.tsx parity: catalog search + title detail ──
+    /// The Discover/Movies catalog search box buffer + its focus handle.
+    catalog_query: String,
+    catalog_query_focus: FocusHandle,
+    /// The last catalog search's browse state + the submitted term (for the
+    /// honest "0 results for …" label). A `non-Idle` state means the search
+    /// results grid is shown instead of the tab catalog.
+    catalog_search: CatalogState,
+    catalog_search_term: String,
+    /// The open NEPU title detail page (a poster click → detail), its honest
+    /// note, and the selected season index for a series.
+    catalog_detail: Option<nepu::NepuPage>,
+    catalog_detail_note: Option<String>,
+    catalog_detail_season: usize,
     // ── Wave 2b: Anime feature hero ──
     /// Which feature slide the Anime hero is showing (index into the loaded
     /// catalog's first few cards).
@@ -863,6 +877,8 @@ enum CatSlot {
     Anime,
     Movie,
     Discover,
+    /// The Discover/Movies catalog search results (Nepu.tsx parity).
+    Search,
 }
 
 impl From<CatalogTab> for CatSlot {
@@ -888,6 +904,7 @@ impl AppView {
         let iptv_search_focus = cx.focus_handle();
         let resolver_focus = cx.focus_handle();
         let downloads_url_focus = cx.focus_handle();
+        let catalog_query_focus = cx.focus_handle();
         // Wave 2b: load the GPUI prefs store and apply the persisted theme
         // process-wide before the first paint (the shell's `theme` mirrors it).
         let prefs = Prefs::load();
@@ -1058,6 +1075,13 @@ impl AppView {
             prefs,
             discover_sel: CatalogSelection::new(catalog_filters::DEFAULT_TAB),
             discover_filters_catalog: CatalogState::Idle,
+            catalog_query: String::new(),
+            catalog_query_focus,
+            catalog_search: CatalogState::Idle,
+            catalog_search_term: String::new(),
+            catalog_detail: None,
+            catalog_detail_note: None,
+            catalog_detail_season: 0,
             anime_hero: 0,
             anime_hero_tick: 0,
             anime_hero_started: false,
@@ -2467,6 +2491,7 @@ impl AppView {
             CatSlot::Anime => &self.anime_catalog,
             CatSlot::Movie => &self.discover_catalog,
             CatSlot::Discover => &self.discover_filters_catalog,
+            CatSlot::Search => &self.catalog_search,
         }
     }
 
@@ -2476,6 +2501,7 @@ impl AppView {
             CatSlot::Anime => self.anime_catalog = state,
             CatSlot::Movie => self.discover_catalog = state,
             CatSlot::Discover => self.discover_filters_catalog = state,
+            CatSlot::Search => self.catalog_search = state,
         }
     }
 
@@ -3335,6 +3361,248 @@ impl AppView {
         cx.notify();
     }
 
+    // ── Nepu.tsx parity: the catalog SEARCH box + title detail view ──
+
+    /// Start a NEPU catalog search for `self.catalog_query` through the same
+    /// off-screen host the catalog browse uses. Non-blocking.
+    fn run_catalog_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.catalog_query.trim().to_string();
+        if q.is_empty() {
+            self.discover_catalog_note = Some("Enter a search term first.".to_string());
+            cx.notify();
+            return;
+        }
+        if !self.resolver_gate.begin() {
+            self.discover_catalog_note = Some(
+                "NEPU search: a resolve/browse is already running — wait for it to finish."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.catalog_search_term = q.clone();
+            self.catalog_search = CatalogState::Error(format!("resolver host unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.catalog_search_term = q.clone();
+                self.catalog_search =
+                    CatalogState::Error("the webview hosts were not available".to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let req = self.next_catalog_req();
+        self.catalog_detail = None;
+        self.catalog_detail_note = None;
+        self.discover_catalog_note = None;
+        self.catalog_search_term = q.clone();
+        self.catalog_search = CatalogState::Loading { req };
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        let base = nepu::DEFAULT_DOMAIN.to_string();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_search(&q, &base)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_search_finished(req, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a catalog search (main thread): store the real result cards
+    /// and start the poster fill. A stale response is dropped.
+    fn catalog_search_finished(
+        &mut self,
+        req: u64,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolver_gate.finish();
+        if self.catalog_search.req() != req {
+            eprintln!("[search] stale response (req {req}) dropped");
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(page) => {
+                let p = catalog::page_from(&page, req);
+                eprintln!(
+                    "[search] “{}” -> {} row(s) from {} (next: {})",
+                    self.catalog_search_term,
+                    p.cards.len(),
+                    page.url,
+                    if p.next_page.is_empty() { "none" } else { &p.next_page }
+                );
+                self.catalog_search = CatalogState::Loaded(p.clone());
+                self.spawn_catalog_posters(CatSlot::Search, req, p.cards, cx);
+            }
+            Err(e) => {
+                eprintln!("[search] FAILED: {e}");
+                self.catalog_search = CatalogState::Error(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open a NEPU title's detail page (a poster-card click) by browsing its href
+    /// through the shared off-screen host. Non-blocking.
+    fn catalog_open_detail(&mut self, href: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.resolver_gate.begin() {
+            self.discover_catalog_note =
+                Some("NEPU detail: a resolve/browse is already running.".to_string());
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.discover_catalog_note = Some(format!("Detail unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.discover_catalog_note =
+                    Some("Detail unavailable — the webview hosts were not available.".to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.discover_catalog_note = None;
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        let browse_href = href.clone();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_browse(&browse_href)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_detail_finished(href, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of a detail browse (main thread): a real title page (streams or
+    /// seasons) opens the detail view; anything else is an honest note.
+    fn catalog_detail_finished(
+        &mut self,
+        href: String,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolver_gate.finish();
+        match res {
+            Ok(page) => {
+                eprintln!(
+                    "[detail] {} kind={} title={:?} streams={} seasons={}",
+                    href,
+                    page.kind,
+                    page.title,
+                    page.streams.len(),
+                    page.seasons.len()
+                );
+                let is_title = page.kind == "detail"
+                    || page.kind == "series"
+                    || !page.streams.is_empty()
+                    || !page.seasons.is_empty();
+                if is_title {
+                    self.catalog_detail_season = 0;
+                    self.catalog_detail_note = None;
+                    self.catalog_detail = Some(page);
+                } else {
+                    self.catalog_detail = None;
+                    let what = if page.title.trim().is_empty() { href } else { page.title };
+                    self.discover_catalog_note = Some(format!(
+                        "“{what}” is not a NEPU title page (kind: {}).",
+                        page.kind
+                    ));
+                }
+            }
+            Err(e) => {
+                self.catalog_detail = None;
+                self.discover_catalog_note = Some(format!("Detail failed — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Play a specific NEPU stream id (a detail page's "Streams" entry) through
+    /// the shared resolver path. Non-blocking.
+    fn catalog_play_stream(
+        &mut self,
+        stream_id: String,
+        page_url: String,
+        title: String,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.resolver_gate.begin() {
+            self.set_resolver_note(format!("Play “{title}”: a resolve/browse is already running."));
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.set_resolver_note(format!("Play “{title}”: resolver host unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.set_resolver_note(format!(
+                    "Play “{title}”: the webview hosts were not available."
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        self.set_resolver_note(format!("Resolving “{title}” ({label})…"));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_play_stream(&stream_id, &page_url, &label)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.catalog_play_finished(title, res, cx));
+        })
+        .detach();
+    }
+
+    /// Play a known NEPU page URL (a series episode's own page) through the same
+    /// catalog-play path the poster cards use.
+    fn catalog_play_href(
+        &mut self,
+        href: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let card = catalog::CatalogCard { href, title, ..Default::default() };
+        self.catalog_play(card, window, cx);
+    }
+
     /// The Library / NEPU-catalog segmented toggle for a TV/Anime tab.
     #[allow(dead_code)] // TV/Anime library-vs-catalog toggle retired in wave 2b
     fn render_catalog_toggle(&self, tab: CatalogTab, view: CatalogView, cx: &mut Context<Self>) -> AnyElement {
@@ -3531,15 +3799,21 @@ impl AppView {
         let year = card.year.clone();
         let pill = catalog::card_pill(card);
         let poster = card.poster_url.trim().to_string();
+        let detail_href = card.href.clone();
         let mut tile = div()
+            .id(("cat-tile", idx))
             .relative()
             .w(relative(1.))
             .aspect_ratio(2. / 3.)
+            .cursor_pointer()
             .bg(linear_gradient(
                 160.,
                 linear_color_stop(t.bg3, 0.),
                 linear_color_stop(t.bg2, 1.),
-            ));
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.catalog_open_detail(detail_href.clone(), window, cx);
+            }));
         if let Some(file) = art::poster_for_url(&self.art_root, &poster) {
             tile = tile.child(
                 img(file)
@@ -3590,6 +3864,7 @@ impl AppView {
                 .cursor_pointer()
                 .hover(|s| s.bg(t.accent_hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
                     this.catalog_play(card_for_click.clone(), window, cx);
                 }))
                 .child("▶ PLAY"),
@@ -7967,6 +8242,525 @@ impl AppView {
     /// real `source_speed` lanes when that table exists — nothing here invents
     /// an "online" status or a count.
     #[allow(dead_code)] // Discover SOURCES pane removed in wave 2b
+    // ── Nepu.tsx parity: search box, results body, and title detail view ──
+
+    /// The catalog SEARCH box shown on the Discover/Movies and Anime catalogs
+    /// (Nepu.tsx's `mh-nepu-search`): a text field (`Enter` searches), a Search
+    /// pill, and a Clear pill while a search is active.
+    fn render_catalog_search_box(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let focused = self.catalog_query_focus.is_focused(window);
+        let empty = self.catalog_query.is_empty();
+        let shown = if empty {
+            "Search NEPU movies, shows, anime…".to_string()
+        } else {
+            self.catalog_query.clone()
+        };
+        let text_color = if empty { t.text_faint } else { t.text };
+        let searching = !matches!(self.catalog_search, CatalogState::Idle);
+        let input = div()
+            .id("catalog-search")
+            .track_focus(&self.catalog_query_focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(320.))
+            .h(px(32.))
+            .px(px(12.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(text_color)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.catalog_query_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.run_catalog_search(window, cx);
+                    return;
+                }
+                if edit_line(&mut this.catalog_query, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .when(focused && !empty, |d| d.child(div().text_color(t.accent).child("▏")));
+        let search_btn = div()
+            .id("catalog-search-btn")
+            .px(px(14.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.accent)
+            .text_color(t.on_accent)
+            .text_size(px(theme::TEXT_UI))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent_hover))
+            .on_click(cx.listener(|this, _, window, cx| this.run_catalog_search(window, cx)))
+            .child("Search");
+        let mut row = div().flex().flex_row().items_center().gap(px(8.)).child(input).child(search_btn);
+        if searching {
+            row = row.child(
+                div()
+                    .id("catalog-search-clear")
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.catalog_search = CatalogState::Idle;
+                        this.catalog_search_term.clear();
+                        cx.notify();
+                    }))
+                    .child("✕ Clear search"),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// The catalog SEARCH results wall (or an honest loading / empty / error
+    /// panel). Reuses the shared catalog card renderer + PLAY path.
+    fn render_search_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let term = self.catalog_search_term.clone();
+        let state = self.catalog_search.clone();
+        let mut wall = div()
+            .id("catalog-search-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        let heading = if term.is_empty() {
+            "Search results".to_string()
+        } else {
+            format!("Results for “{term}”")
+        };
+        wall = wall.child(
+            div()
+                .text_size(px(theme::TEXT_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(heading),
+        );
+        match &state {
+            CatalogState::Loading { .. } => {
+                wall = wall.child(self.catalog_panel(&format!("Searching NEPU for “{term}”…")));
+            }
+            CatalogState::Error(e) => {
+                wall = wall.child(self.catalog_panel(&format!("NEPU search failed — {e}")));
+            }
+            CatalogState::Idle => {}
+            CatalogState::Loaded(page) if page.cards.is_empty() => {
+                wall = wall.child(self.catalog_panel(&format!("0 results for “{term}”.")));
+            }
+            CatalogState::Loaded(page) => {
+                for (ri, chunk) in page.cards.chunks(browse::MOVIE_COLS).enumerate() {
+                    let mut r = div().flex().flex_row().items_start().gap(px(10.)).w(relative(1.));
+                    for (ci, c) in chunk.iter().enumerate() {
+                        r = r.child(self.render_catalog_card(
+                            c,
+                            100_000 + ri * browse::MOVIE_COLS + ci,
+                            cx,
+                        ));
+                    }
+                    wall = wall.child(r);
+                }
+            }
+        }
+        wall.into_any_element()
+    }
+
+    /// The NEPU title DETAIL view (Nepu.tsx's `mh-nepu-detail`): Back, a poster
+    /// hero with title / year / type / quality pill / plot, then either the
+    /// series' season + episode list (each ▶ PLAY resolves that episode's page)
+    /// or the movie's stream list. Only real data is shown — a missing field is
+    /// omitted, never invented.
+    fn render_catalog_detail(&self, page: &nepu::NepuPage, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let title = if page.title.trim().is_empty() {
+            "(untitled)".to_string()
+        } else {
+            page.title.clone()
+        };
+        let mut col = div()
+            .id("catalog-detail")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .id("catalog-detail-back")
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.catalog_detail = None;
+                        this.catalog_detail_note = None;
+                        cx.notify();
+                    }))
+                    .child("← Back to catalog"),
+            );
+
+        // Poster hero with a scrim + meta block.
+        let mut hero = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .min_h(px(260.))
+            .w(relative(1.))
+            .rounded(px(theme::RADIUS_CARD))
+            .overflow_hidden()
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.bg2, 1.),
+            ));
+        if let Some(file) = art::poster_for_url(&self.art_root, &page.poster_url) {
+            hero = hero.child(
+                img(file)
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            );
+        }
+        hero = hero.child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .h(px(200.))
+                .bg(linear_gradient(
+                    0.,
+                    linear_color_stop(rgba(0x00000000), 0.),
+                    linear_color_stop(rgba(0x000000d9), 1.),
+                )),
+        );
+        let kind_label = match page.kind.as_str() {
+            "series" => "Series",
+            "detail" => "Movie",
+            "" => "",
+            other => other,
+        };
+        let meta = if page.year.trim().is_empty() {
+            if kind_label.is_empty() { "NEPU".to_string() } else { format!("NEPU · {kind_label}") }
+        } else if kind_label.is_empty() {
+            page.year.trim().to_string()
+        } else {
+            format!("{} · {}", page.year.trim(), kind_label)
+        };
+        let pill = page
+            .streams
+            .first()
+            .map(|s| s.label.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_default();
+        let plot = page.plot.trim().to_string();
+        let mut meta_block = div()
+            .absolute()
+            .left(px(24.))
+            .right(px(24.))
+            .bottom(px(20.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xffffff))
+                    .line_clamp(2)
+                    .child(title.clone()),
+            );
+        let mut metarow = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(div().text_size(px(theme::TEXT_UI)).text_color(rgb(0xd6dbe6)).child(meta));
+        if !pill.is_empty() {
+            metarow = metarow.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(rgba(0x00000099))
+                    .border_1()
+                    .border_color(rgba(0xffffff33))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(pill),
+            );
+        }
+        meta_block = meta_block.child(metarow);
+        if !plot.is_empty() {
+            meta_block = meta_block.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(0xd6dbe6))
+                    .line_clamp(4)
+                    .child(plot),
+            );
+        }
+        hero = hero.child(meta_block);
+        col = col.child(hero);
+
+        if let Some(note) = &self.catalog_detail_note {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+
+        if page.kind == "series" && !page.seasons.is_empty() {
+            col = col.child(self.render_detail_episodes(page, cx));
+        } else if !page.streams.is_empty() {
+            col = col.child(self.render_detail_streams(page, cx));
+        } else {
+            col = col.child(
+                self.catalog_panel("No playable streams or episodes were found on this NEPU page."),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// The detail view's movie stream list (each ▶ PLAY resolves that stream id).
+    fn render_detail_streams(&self, page: &nepu::NepuPage, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let title = if page.title.trim().is_empty() { "this title".to_string() } else { page.title.clone() };
+        let page_url = page.url.clone();
+        let mut list = div().flex().flex_col().gap(px(6.)).child(
+            div()
+                .text_size(px(theme::TEXT_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(format!("Streams ({})", page.streams.len())),
+        );
+        for (i, s) in page.streams.iter().enumerate() {
+            let sid = s.stream_id.clone();
+            let label = s.label.trim().to_string();
+            let purl = page_url.clone();
+            let ttl = title.clone();
+            let label_for_play = label.clone();
+            list = list.child(
+                div()
+                    .id(("detail-stream", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI))
+                            .text_color(t.text)
+                            .child(if label.is_empty() {
+                                format!("Source {sid}")
+                            } else {
+                                label.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("detail-stream-play", i))
+                            .px(px(14.))
+                            .py(px(5.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.accent)
+                            .text_color(t.on_accent)
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(10.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.accent_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.catalog_play_stream(
+                                    sid.clone(),
+                                    purl.clone(),
+                                    ttl.clone(),
+                                    label_for_play.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("▶ PLAY"),
+                    ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// The detail view's series season + episode list (each ▶ PLAY resolves that
+    /// episode's own page through the shared catalog-play path).
+    fn render_detail_episodes(&self, page: &nepu::NepuPage, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let seasons = &page.seasons;
+        let sel = self.catalog_detail_season.min(seasons.len().saturating_sub(1));
+        let mut col = div().flex().flex_col().gap(px(8.));
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("SEASON"));
+        for (i, s) in seasons.iter().enumerate() {
+            let active = i == sel;
+            let label = if s.label.trim().is_empty() {
+                format!("Season {}", s.number)
+            } else {
+                s.label.clone()
+            };
+            pills = pills.child(
+                div()
+                    .id(("detail-season", i))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_TAG))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.catalog_detail_season = i;
+                        cx.notify();
+                    }))
+                    .child(format!("{label} · {} ep", s.episodes.len())),
+            );
+        }
+        col = col.child(pills);
+
+        let series_title = if page.title.trim().is_empty() { "Series".to_string() } else { page.title.clone() };
+        if let Some(s) = seasons.get(sel) {
+            if s.episodes.is_empty() {
+                col = col.child(self.catalog_panel("No episodes listed for this season."));
+            } else {
+                let mut list = div().flex().flex_col().gap(px(6.));
+                for (i, ep) in s.episodes.iter().enumerate() {
+                    let code = format!("S{:02}E{:02}", ep.season, ep.episode);
+                    let ep_title = if ep.title.trim().is_empty() {
+                        format!("Episode {}", ep.episode)
+                    } else {
+                        ep.title.clone()
+                    };
+                    let href = ep.href.clone();
+                    let label = format!("{series_title} {code} · {ep_title}");
+                    let mut row = div()
+                        .id(("detail-ep", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .child(code),
+                                )
+                                .child(div().text_size(px(theme::TEXT_UI)).text_color(t.text).child(ep_title)),
+                        );
+                    if href.trim().is_empty() {
+                        row = row.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(t.text_faint)
+                                .child("no episode page"),
+                        );
+                    } else {
+                        row = row.child(
+                            div()
+                                .id(("detail-ep-play", i))
+                                .px(px(14.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(10.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.catalog_play_href(href.clone(), label.clone(), window, cx);
+                                }))
+                                .child("▶ PLAY"),
+                        );
+                    }
+                    list = list.child(row);
+                }
+                col = col.child(list);
+            }
+        }
+        col.into_any_element()
+    }
+
+    /// Discover / Movies (owner wave 2b): the NEPU catalog **hub**. There are no
+    /// library rows and no SOURCES pane — the live NEPU catalog is the whole
+    /// page. Five tabs (Movies / Series / Cartoons / 4K / 3D) drive a filtered
+    /// browse; Sort / Quality / Genre cycle as pills plus a Clear-filters pill,
+    /// and an honest "Catalog sources" row names NEPU (active) and the
+    /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
+
     fn render_discover_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let now = SystemTime::now()
@@ -9376,7 +10170,10 @@ impl AppView {
     /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
     fn render_discover_nepu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-
+        // Nepu.tsx parity: an open title detail replaces the whole catalog view.
+        if let Some(page) = self.catalog_detail.clone() {
+            return self.render_catalog_detail(&page, cx);
+        }
         self.ensure_discover_catalog(window, cx);
         let state = self.slot_state(CatSlot::Discover).clone();
         let sub = self.discover_status();
@@ -9456,6 +10253,8 @@ impl AppView {
             if supported {
                 p = p.cursor_pointer().on_click(cx.listener(
                     move |this, _, window, cx| {
+                        this.catalog_search = CatalogState::Idle;
+                        this.catalog_search_term.clear();
                         if this.discover_sel.set_tab(&tab_id) {
                             this.discover_reload(window, cx);
                         }
@@ -9495,6 +10294,8 @@ impl AppView {
                             .hover(|s| s.border_color(t.border_strong).text_color(t.text))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.catalog_search = CatalogState::Idle;
+                        this.catalog_search_term.clear();
                         this.discover_sel.cycle(&key);
                         this.discover_reload(window, cx);
                     }))
@@ -9535,7 +10336,11 @@ impl AppView {
                 .text_color(t.text_dim)
                 .cursor_pointer()
                 .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                .on_click(cx.listener(|this, _, window, cx| this.discover_reload(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.catalog_search = CatalogState::Idle;
+                    this.catalog_search_term.clear();
+                    this.discover_reload(window, cx);
+                }))
                 .child("↻ Reload catalog"),
         );
 
@@ -9562,7 +10367,11 @@ impl AppView {
                     .child(note.clone()),
             );
         }
-        col = col.child(self.render_discover_body(&state, cx));
+        if matches!(self.catalog_search, CatalogState::Idle) {
+            col = col.child(self.render_discover_body(&state, cx));
+        } else {
+            col = col.child(self.render_search_body(cx));
+        }
 
         div()
             .flex()
@@ -9574,6 +10383,7 @@ impl AppView {
             .child(self.page_heading("Discover", Some(sub)))
             .child(self.render_discover_tabs(cx))
             .child(sources)
+            .child(self.render_catalog_search_box(window, cx))
             .child(col)
             .into_any_element()
     }
@@ -12894,6 +13704,75 @@ mod tests {
                 eprintln!("[live-resolver] PLAYABLE from={resolved_from} source={source:?} quality={quality:?} url={url}");
             }
             ResolveOutcome::Failed { attempts } => panic!("resolve failed: {attempts:?}"),
+        }
+    }
+
+    /// Live: the Rust NEPU search parse over the Linux CDP host — navigate to the
+    /// canonical `/search/<query>` URL, read the page HTML, parse the cards. The
+    /// same host/pump the catalog uses. Ignored normally (launches a browser).
+    #[test]
+    #[ignore = "live: launches the CDP resolver host and searches NEPU"]
+    fn live_nepu_search_over_cdp() {
+        use crate::resolver_host::{HostId, IpcInbox, ResolverPump, ResolverService};
+        use crate::webview::{WebviewHost, WebviewOpts};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let mk = |init: &str| -> (std::rc::Rc<WebviewHost>, IpcInbox) {
+            let inbox = IpcInbox::new();
+            let opts = WebviewOpts {
+                init_script: Some(init.to_string()),
+                ipc: Some(Box::new(inbox.handler())),
+                ..Default::default()
+            };
+            let host = WebviewHost::build_offscreen("about:blank", opts).expect("build_offscreen");
+            (std::rc::Rc::new(host), inbox)
+        };
+        let (nepu_h, nepu_i) = mk(galahub_core::nepu::INIT_JS);
+        let (seed_h, seed_i) = mk(galahub_core::movy::INIT_JS);
+        let (lane_h, lane_i) = mk(galahub_core::movy::INIT_JS);
+        let pump = ResolverPump::new(nepu_h, seed_h, lane_h, nepu_i, seed_i, lane_i);
+        let nepu = pump.bridge(HostId::Nepu);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<Result<galahub_core::nepu::NepuPage, String>>>> =
+            Arc::new(Mutex::new(None));
+        let (d, r) = (done.clone(), result.clone());
+        std::thread::spawn(move || {
+            let mut svc = ResolverService::default();
+            svc.nepu_host = Some(Box::new(nepu));
+            let out = svc.nepu_search("dune", galahub_core::nepu::DEFAULT_DOMAIN);
+            *r.lock().unwrap() = Some(out);
+            d.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(120) {
+            pump.drain();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("search did not finish within 120 s");
+        match out {
+            Ok(page) => {
+                eprintln!(
+                    "[live-search] ok: kind={} items={} title={:?}",
+                    page.kind,
+                    page.items.len(),
+                    page.title
+                );
+                for it in page.items.iter().take(5) {
+                    eprintln!(
+                        "[live-search]   {:?} ({}) {} [{}]",
+                        it.title, it.year, it.href, it.quality
+                    );
+                }
+                assert!(!page.items.is_empty(), "search returned no items");
+            }
+            Err(e) => panic!("live search failed: {e}"),
         }
     }
 

@@ -1408,6 +1408,51 @@ impl ResolverService {
             page_title,
         })
     }
+
+    /// Search the NEPU catalog by query (`GET /search/<query>`) through the NEPU
+    /// page host — the same host the catalog browse uses. The page's cards are
+    /// parsed in Rust ([`nepu::search_page_with`], with the page's own structured
+    /// `__nepuBrowse()` parser as a fallback). Blocking; drive from
+    /// `cx.background_spawn`.
+    pub fn nepu_search(&mut self, query: &str, base: &str) -> Result<nepu::NepuPage, String> {
+        let base = self.overrides.nepu_base(base);
+        eprintln!("[resolve] nepu search base host: {base}");
+        let to = self.timeouts.clone();
+        let host = self
+            .nepu_host
+            .as_mut()
+            .ok_or_else(|| "nepu: no page host configured".to_string())?;
+        let mut nh = NepuHost::new(host.as_mut());
+        nepu::search_page_with(&mut nh, query, &base, &to)
+    }
+
+    /// Resolve a specific NEPU stream id (a detail page's "Streams" entry) into a
+    /// fresh playable manifest. Blocking; drive it from `cx.background_spawn`.
+    pub fn nepu_play_stream(
+        &mut self,
+        stream_id: &str,
+        page_url: &str,
+        label: &str,
+    ) -> Result<NepuPlayable, String> {
+        let page_url = self.overrides.nepu_url(page_url);
+        let to = self.timeouts.clone();
+        let host = self
+            .nepu_host
+            .as_mut()
+            .ok_or_else(|| "nepu: no page host configured".to_string())?;
+        let mut nh = NepuHost::new(host.as_mut());
+        let resolved = nepu::resolve_with(&mut nh, stream_id, &page_url, &to)?;
+        Ok(NepuPlayable {
+            url: resolved.m3u8_url,
+            headers: nepu::mpv_header_fields(&resolved.referer),
+            label: if label.trim().is_empty() {
+                stream_id.to_string()
+            } else {
+                dedupe_stream_label(label)
+            },
+            page_title: String::new(),
+        })
+    }
 }
 
 /// A playable NEPU stream resolved straight from a catalog/detail page URL
@@ -1528,6 +1573,38 @@ mod tests {
         assert_eq!(out, "2");
         assert_eq!(host.navigated, vec!["https://nepu.us/movies"]);
         assert_eq!(host.evals, vec!["1+1"]);
+    }
+
+    #[test]
+    fn nepu_search_parses_the_search_page_html() {
+        let html = r#"<div class="list-movie"><a class="list-media" href="/movie/a">A</a><div class="list-caption"><a class="list-title" href="/movie/a">Alpha</a><div class="list-year">2020</div></div><div class="list-media-attr"><div class="quality">HD</div><div class="imdb"><span>7.1</span></div></div></div>"#;
+        let host = FakeHost::new()
+            .reply(Ok(r#"{"ready":true,"blocked":false,"kind":"","title":"","href":""}"#.to_string()))
+            .reply(Ok(serde_json::to_string(html).unwrap()));
+        let mut svc = ResolverService::default();
+        svc.nepu_host = Some(Box::new(host));
+        let page = svc.nepu_search("alpha", nepu::DEFAULT_DOMAIN).unwrap();
+        assert_eq!(page.kind, "listing");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Alpha");
+        assert_eq!(page.items[0].href, "https://nepu.us/movie/a");
+        assert_eq!(page.title, "Search: alpha");
+    }
+
+    #[test]
+    fn nepu_play_stream_resolves_a_specific_stream() {
+        let out = serde_json::json!({"m3u8_url":"https://nepu.us/ajax/hls?relay=1&id=9","manifest":"#EXTM3U\n","referer":"https://nepu.us/movie/x","stream_id":"9"}).to_string();
+        let host = FakeHost::new()
+            .reply(Ok(r#"{"ready":true,"blocked":false,"kind":"","title":"","href":""}"#.to_string()))
+            .reply(Ok("{\"started\":true}".to_string()))
+            .reply(Ok(serde_json::json!({"state":"done","out":out}).to_string()));
+        let mut svc = ResolverService::default();
+        svc.nepu_host = Some(Box::new(host));
+        let p = svc.nepu_play_stream("9", "https://nepu.us/movie/x", "Full HD").unwrap();
+        assert!(p.url.contains("/ajax/hls"), "{}", p.url);
+        assert!(p.headers.contains("Referer: https://nepu.us/"), "{}", p.headers);
+        assert_eq!(p.label, "Full HD");
+        assert_eq!(p.page_title, "");
     }
 
     #[test]

@@ -1,0 +1,70 @@
+<!--
+  Real NEPU series-page structure (nepu.us), captured live 2026-12-05 from the
+  "Dexter (2006)" show page. Trimmed to the first 2 seasons / 3 episodes each.
+  This pins the DOM contract the injected `__nepuSeasons` parser in nepu.rs
+  relies on:
+
+    .season-list > .seasons > ul.nav > li > a.nav-link[href="#season-N"]
+    .episodes.tab-content > .tab-pane[id="season-N"]
+        > a[href="…/season/<S>/episode/<E>"] > .episode ("Episode E") + .name
+
+  NOTE: an episode PAGE reuses the same .seasons/.episodes sidebar, so the
+  parser only treats a page as a SERIES when these exist AND there is no
+  playable embed (`.embed-play`).
+-->
+<div class="season-list">
+    <div class="seasons">
+        <ul class="nav" role="tablist">
+            <li class="nav-item">
+                <a class="nav-link active" id="season-1-tab" data-toggle="tab" href="#season-1" role="tab" aria-controls="season-1" aria-selected="true">
+                    Season 1</a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link " id="season-2-tab" data-toggle="tab" href="#season-2" role="tab" aria-controls="season-2" aria-selected="false">
+                    Season 2</a>
+            </li>
+        </ul>
+    </div>
+</div>
+<div class="episodes tab-content">
+    <div class="tab-pane show active" id="season-1" role="tabpanel" aria-labelledby="season-1-tab">
+        <a href="/show/OTEuOTIuMzUuNjI-0ea8ed6b7dc836bd2f3c26e1e5c81b30-dexter-2006-2006-233644/season/1/episode/1">
+            <div class="episode">
+                Episode 1                            </div>
+            <div class="name">
+                Dexter                            </div>
+        </a>
+        <a href="/show/OTEuOTIuMzUuNjI-0ea8ed6b7dc836bd2f3c26e1e5c81b30-dexter-2006-2006-233644/season/1/episode/2">
+            <div class="episode">
+                Episode 2                            </div>
+            <div class="name">
+                Crocodile                            </div>
+        </a>
+        <a href="/show/OTEuOTIuMzUuNjI-0ea8ed6b7dc836bd2f3c26e1e5c81b30-dexter-2006-2006-233644/season/1/episode/3">
+            <div class="episode">
+                Episode 3                            </div>
+            <div class="name">
+                Popping Cherry                            </div>
+        </a>
+    </div>
+    <div class="tab-pane" id="season-2" role="tabpanel" aria-labelledby="season-2-tab">
+        <a href="/show/OTEuOTIuMzUuNjI-0ea8ed6b7dc836bd2f3c26e1e5c81b30-dexter-2006-2006-233644/season/2/episode/1">
+            <div class="episode">
+                Episode 1                            </div>
+            <div class="name">
+                It's Alive!                            </div>
+        </a>
+        <a href="/show/OTEuOTIuMzUuNjI-0ea8ed6b7dc836bd2f3c26e1e5c81b30-dexter-2006-2006-233644/season/2/episode/2">
+            <div class="episode">
+                Episode 2                            </div>
+            <div class="name">
+                Waiting to Exhale                            </div>
+        </a>
+        <a href="/show/OTEuOTIuMzUuNjI-0ea8ed6b7dc836bd2f3c26e1e5c81b30-dexter-2006-2006-233644/season/2/episode/3">
+            <div class="episode">
+                Episode 3                            </div>
+            <div class="name">
+                An Inconvenient Lie                            </div>
+        </a>
+    </div>
+</div>

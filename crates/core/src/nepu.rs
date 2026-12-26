@@ -1214,46 +1214,7 @@ pub fn browse_with(
 ) -> Result<NepuPage, String> {
     host.navigate(url)?;
     wait_ready(host, to)?;
-
-    let start = Instant::now();
-    let mut result: Value;
-    let mut attempts = 0u32;
-    loop {
-        attempts += 1;
-        let raw = host.eval(browse_js(), to.eval)?;
-        let v: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("parse browse result: {e}"))?;
-        if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
-            return Err(v
-                .get("error")
-                .and_then(|s| s.as_str())
-                .unwrap_or("browse failed")
-                .to_string());
-        }
-        if v.get("blocked").and_then(|b| b.as_bool()).unwrap_or(false) {
-            let kind = v.get("block_kind").and_then(|k| k.as_str()).unwrap_or("");
-            return Err(block_page_error(kind));
-        }
-        let kind = v.get("kind").and_then(|s| s.as_str()).unwrap_or("");
-        let items = v.get("items").and_then(|a| a.as_array()).map(|a| a.len()).unwrap_or(0);
-        let streams = v
-            .get("streams")
-            .and_then(|a| a.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let seasons = v
-            .get("seasons")
-            .and_then(|a| a.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let complete =
-            items > 0 || streams > 0 || seasons > 0 || kind == "detail" || kind == "series";
-        result = v;
-        if complete || start.elapsed() > Duration::from_secs(10) || attempts > 40 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    let result = browse_value_at(host, to)?;
     Ok(page_from_value(&result, url))
 }
 
@@ -2732,5 +2693,711 @@ mod catalog_tests {
         let genre = &fs[2];
         assert!(genre.options.iter().any(|(v, _)| v == CAT_CARTOONS));
         assert!(genre.options.iter().any(|(v, _)| v == "31"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure listing/search HTML parsing (NEPU catalog search)
+// ---------------------------------------------------------------------------
+//
+// The live catalog BROWSE parses NEPU's DOM inside the resolver page (the
+// injected `__nepuCards` in [`INIT_JS`]). The catalog SEARCH, by contrast, reads
+// the search page's HTML through the same resolver host and parses its cards in
+// Rust, so the parse is a pure, unit-testable function (see [`search_page_with`]
+// and the fixtures below). These helpers mirror the exact selector contract
+// `__nepuCards` uses (pinned by `nepu_listing_fixture.html`):
+//
+//   div.list-movie
+//     > a.list-media[href] | a.list-title[href] | a[href]
+//     > .list-title (title)  ; /shows: .list-caption > a (title)
+//     > .list-year (year) ; .quality ; .imdb span (rating)
+//     > .media-cover style url(...) | data-src (poster)
+//
+// Only real content hrefs (`/(movie|show|shows|serie|series|anime|film)/`) are
+// kept; nav/genre/auth anchors are dropped — exactly like the JS parser.
+
+/// The value of attribute `name` in an opening-tag string (`<a class="x" …>`).
+/// Single-/double-quoted and bare values are all handled. `None` when absent.
+/// Only a real attribute boundary matches (so `data-class` never matches
+/// `class`, and an attribute *value* of `class` is skipped).
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let n = name.as_bytes();
+    if n.is_empty() || bytes.len() < n.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= bytes.len() {
+        let boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'<' | b'/' | b'='
+            );
+        if boundary && bytes[i..i + n.len()].eq_ignore_ascii_case(n) {
+            let mut j = i + n.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len() && bytes[j] != q {
+                        j += 1;
+                    }
+                    return Some(decode_entities(&String::from_utf8_lossy(&bytes[start..j])));
+                }
+                let start = j;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                return Some(decode_entities(&String::from_utf8_lossy(&bytes[start..j])));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The tag name of an opening-tag string (`<div class=…>` -> `div`).
+fn tag_name(open_tag: &str) -> String {
+    let s = open_tag.strip_prefix('<').unwrap_or(open_tag);
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .unwrap_or(s.len());
+    s[..end].to_ascii_lowercase()
+}
+
+/// The raw `class` attribute tokens on an opening tag.
+fn class_tokens(open_tag: &str) -> Vec<String> {
+    attr_value(open_tag, "class")
+        .map(|v| v.split_whitespace().map(|s| s.to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether an opening tag carries `class` as a whitespace-separated token.
+fn has_class_token(open_tag: &str, class: &str) -> bool {
+    class_tokens(open_tag).iter().any(|c| c == class)
+}
+
+fn is_tag_boundary(b: Option<&u8>) -> bool {
+    matches!(
+        b,
+        None | Some(b' ') | Some(b'>') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
+    )
+}
+
+/// Given `rest` (everything after an opening `<tag …>`), the byte offset of the
+/// matching closing `</tag>` within `rest`, or `None` when it never closes.
+/// Nested same-name tags are balanced; a `<tagx` longer name is ignored.
+fn matching_close(rest: &str, tag: &str) -> Option<usize> {
+    let lower = rest.to_ascii_lowercase();
+    let open_needle = format!("<{tag}");
+    let close_needle = format!("</{tag}>");
+    let bytes = lower.as_bytes();
+    let mut depth = 1i32;
+    let mut i = 0usize;
+    while i < lower.len() {
+        let next_open = lower[i..].find(&open_needle).map(|p| i + p);
+        let next_close = lower[i..].find(&close_needle).map(|p| i + p);
+        match (next_open, next_close) {
+            (None, None) => return None,
+            (Some(o), Some(c)) if o < c => {
+                if is_tag_boundary(bytes.get(o + open_needle.len())) {
+                    depth += 1;
+                }
+                i = o + open_needle.len();
+            }
+            (Some(_), Some(c)) | (None, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(c);
+                }
+                i = c + close_needle.len();
+            }
+            (Some(o), None) => {
+                if is_tag_boundary(bytes.get(o + open_needle.len())) {
+                    depth += 1;
+                }
+                i = o + open_needle.len();
+            }
+        }
+    }
+    None
+}
+
+/// Every element whose `class` token list contains `class`, as
+/// `(opening_tag, inner_html)` in document order.
+fn find_all_class_elements<'a>(html: &'a str, class: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = html[i..].find('<') {
+        let start = i + rel;
+        let after = &html[start + 1..];
+        if after.starts_with('/') || after.starts_with('!') || after.starts_with('?') {
+            i = start + 1;
+            continue;
+        }
+        let Some(tag_end) = html[start..].find('>').map(|p| start + p) else {
+            break;
+        };
+        let open = &html[start..=tag_end];
+        let name = tag_name(open);
+        if !name.is_empty() && has_class_token(open, class) {
+            let inner_start = tag_end + 1;
+            match matching_close(&html[inner_start..], &name) {
+                Some(cl) => {
+                    out.push((open, &html[inner_start..inner_start + cl]));
+                    i = inner_start + cl;
+                }
+                None => {
+                    out.push((open, &html[inner_start..]));
+                    break;
+                }
+            }
+        } else {
+            i = start + 1;
+        }
+    }
+    out
+}
+
+/// The first element with `class`, as `(opening_tag, inner_html)`.
+fn find_class_element<'a>(html: &'a str, class: &str) -> Option<(&'a str, &'a str)> {
+    find_all_class_elements(html, class).into_iter().next()
+}
+
+fn decode_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The visible text of an HTML fragment (tags removed, entities decoded,
+/// whitespace collapsed).
+fn strip_text(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let mut in_tag = false;
+    for c in fragment.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    collapse_ws(&decode_entities(&out))
+}
+
+fn text_of_class(html: &str, class: &str) -> String {
+    find_class_element(html, class)
+        .map(|(_, inner)| strip_text(inner))
+        .unwrap_or_default()
+}
+
+/// Every `<a …>…</a>` as `(href, text)` in document order.
+fn anchors(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = html[i..].find("<a") {
+        let start = i + rel;
+        if !is_tag_boundary(html.as_bytes().get(start + 2)) {
+            i = start + 2;
+            continue;
+        }
+        let Some(tag_end) = html[start..].find('>').map(|p| start + p) else {
+            break;
+        };
+        let open = &html[start..=tag_end];
+        let inner_start = tag_end + 1;
+        match matching_close(&html[inner_start..], "a") {
+            Some(cl) => {
+                out.push((
+                    attr_value(open, "href").unwrap_or_default(),
+                    strip_text(&html[inner_start..inner_start + cl]),
+                ));
+                i = inner_start + cl + 4; // past the closing "</a>"
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn first_anchor(html: &str) -> Option<(String, String)> {
+    anchors(html).into_iter().next()
+}
+
+/// The URL inside a `background-image: url(...)` (or bare `url(...)`) declaration.
+fn poster_url_from_style(style: &str) -> Option<String> {
+    let idx = style.to_ascii_lowercase().find("url(")?;
+    let rest = &style[idx + 4..];
+    let end = rest.find(')')?;
+    let raw = rest[..end]
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn poster_of_class(html: &str, class: &str) -> String {
+    let Some((open, _)) = find_class_element(html, class) else {
+        return String::new();
+    };
+    if let Some(style) = attr_value(open, "style") {
+        if let Some(u) = poster_url_from_style(&style) {
+            return u;
+        }
+    }
+    attr_value(open, "data-src").unwrap_or_default()
+}
+
+fn elem_href(block: &str, class: &str) -> Option<String> {
+    find_class_element(block, class).and_then(|(open, _)| attr_value(open, "href"))
+}
+
+/// A `/shows`-style card's title: the first `<a>` inside `.list-caption`, else
+/// the caption's own text.
+fn caption_title(block: &str) -> String {
+    let Some((_, inner)) = find_class_element(block, "list-caption") else {
+        return String::new();
+    };
+    let a = first_anchor(inner).map(|(_, t)| t).unwrap_or_default();
+    if !a.is_empty() {
+        a
+    } else {
+        strip_text(inner)
+    }
+}
+
+/// Whether `href` points at a real NEPU content page (mirrors the JS gate).
+fn is_content_href(href: &str) -> bool {
+    let path = href.split(['?', '#']).next().unwrap_or(href);
+    ["/movie/", "/show/", "/shows/", "/serie/", "/series/", "/anime/", "/film/"]
+        .iter()
+        .any(|seg| path.contains(seg))
+}
+
+/// Parse the poster cards out of a NEPU listing/search page's HTML, exactly as
+/// the injected `__nepuCards` does. Only real content rows are kept (a card
+/// needs a matching href); duplicates are dropped. Titles are returned raw —
+/// junk-title filtering happens in the app's `catalog::card_from_item`.
+pub fn parse_listing_html(html: &str, base: &str) -> Vec<NepuItem> {
+    let mut items = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, block) in find_all_class_elements(html, "list-movie") {
+        let href = elem_href(block, "list-media")
+            .or_else(|| elem_href(block, "list-title"))
+            .or_else(|| first_anchor(block).map(|(h, _)| h))
+            .unwrap_or_default();
+        let href = absolute_manifest_url(base, href.trim());
+        if href.is_empty() || !is_content_href(&href) || !seen.insert(href.clone()) {
+            continue;
+        }
+        let title = {
+            let t = text_of_class(block, "list-title");
+            if !t.is_empty() {
+                t
+            } else {
+                let c = caption_title(block);
+                if !c.is_empty() {
+                    c
+                } else {
+                    first_anchor(block).map(|(_, t)| t).unwrap_or_default()
+                }
+            }
+        };
+        let poster = {
+            let p = poster_of_class(block, "media-cover");
+            let p = if p.is_empty() { poster_of_class(block, "media") } else { p };
+            if p.is_empty() {
+                String::new()
+            } else {
+                absolute_manifest_url(base, &p)
+            }
+        };
+        items.push(NepuItem {
+            href,
+            title,
+            year: text_of_class(block, "list-year"),
+            poster_url: poster,
+            rating: text_of_class(block, "imdb"),
+            quality: text_of_class(block, "quality"),
+        });
+    }
+    items
+}
+
+/// The absolute URL of the pagination "Next" link (empty when absent).
+fn next_page_link(html: &str, base: &str) -> String {
+    let scope = find_class_element(html, "pagination")
+        .map(|(_, inner)| inner)
+        .unwrap_or(html);
+    for (href, text) in anchors(scope) {
+        let h = href.trim();
+        if !h.is_empty() && text.to_ascii_lowercase().contains("next") {
+            return absolute_manifest_url(base, h);
+        }
+    }
+    String::new()
+}
+
+/// Parse a NEPU search/listing page's HTML into a [`NepuPage`] (kind
+/// `"listing"`). The title is left empty (the caller labels a search by its
+/// query); the next-page link comes from the page's own pagination.
+pub fn parse_search_page_html(html: &str, base: &str) -> NepuPage {
+    NepuPage {
+        url: base.to_string(),
+        title: String::new(),
+        kind: "listing".to_string(),
+        items: parse_listing_html(html, base),
+        next_page: next_page_link(html, base),
+        categories: default_categories(),
+        ..Default::default()
+    }
+}
+
+/// Classify a Cloudflare block page from a raw HTML body: `"ratelimit"`
+/// (Error 1015), `"challenge"`, or `""` for real content. Mirrors the injected
+/// `__nepuBlockInfo` (scans the head of the document text).
+pub fn block_kind_in_html(html: &str) -> &'static str {
+    let lower = html.to_ascii_lowercase();
+    let head = &lower[..lower.len().min(8000)];
+    if head.contains("error 1015")
+        || head.contains("you are being rate limited")
+        || head.contains("being rate limited")
+        || head.contains("too many requests")
+    {
+        return "ratelimit";
+    }
+    if head.contains("just a moment")
+        || head.contains("checking your browser")
+        || head.contains("cf-challenge")
+        || head.contains("challenge-platform")
+        || head.contains("cf-browser-verification")
+        || head.contains("verify you are human")
+        || head.contains("performing security verification")
+    {
+        return "challenge";
+    }
+    ""
+}
+
+/// Decode a JSON-serialized string eval result (`"…html…"`) back to its text.
+fn decode_html_eval(raw: &str) -> String {
+    serde_json::from_str::<String>(raw)
+        .unwrap_or_else(|_| raw.trim_matches('"').to_string())
+}
+
+fn finish_search_page(mut page: NepuPage, url: String, query: &str) -> NepuPage {
+    page.url = url;
+    page.kind = "listing".to_string();
+    if page.title.trim().is_empty() {
+        page.title = format!("Search: {query}");
+    }
+    page
+}
+
+/// Fetch the canonical NEPU search page (`GET /search/<query>`) through the
+/// host and parse it. Navigates, waits for Cloudflare readiness, then parses the
+/// page's HTML in Rust ([`parse_search_page_html`]); when that yields no rows it
+/// falls back to the page's own structured `__nepuBrowse()` parser, so a real
+/// listing is never mis-reported as empty. A Cloudflare block is surfaced as an
+/// honest transient error (never a false empty result).
+pub fn search_page_with(
+    host: &mut dyn ResolverHost,
+    query: &str,
+    base_url: &str,
+    to: &Timeouts,
+) -> Result<NepuPage, String> {
+    let url = search_url(base_url, query)?;
+    host.navigate(&url)?;
+    wait_ready(host, to)?;
+
+    // 1. Parse the page's own HTML in Rust.
+    if let Ok(raw) = host.eval("document.documentElement.outerHTML", to.eval) {
+        let html = decode_html_eval(&raw);
+        if !html.is_empty() {
+            let kind = block_kind_in_html(&html);
+            if !kind.is_empty() {
+                return Err(block_page_error(kind));
+            }
+            let page = parse_search_page_html(&html, &url);
+            if !page.items.is_empty() {
+                return Ok(finish_search_page(page, url, query));
+            }
+        }
+    }
+
+    // 2. Fall back to the injected structured parser (same DOM, JSON contract).
+    let v = browse_value_at(host, to)?;
+    let page = page_from_value(&v, &url);
+    Ok(finish_search_page(page, url, query))
+}
+
+/// Poll `__nepuBrowse()` until the page reports content (or ~10 s), returning
+/// the last browse JSON value. Assumes the host is already navigated + ready.
+fn browse_value_at(host: &mut dyn ResolverHost, to: &Timeouts) -> Result<Value, String> {
+    let start = Instant::now();
+    let mut result: Value;
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let raw = host.eval(browse_js(), to.eval)?;
+        let v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("parse browse result: {e}"))?;
+        if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return Err(v
+                .get("error")
+                .and_then(|s| s.as_str())
+                .unwrap_or("browse failed")
+                .to_string());
+        }
+        if v.get("blocked").and_then(|b| b.as_bool()).unwrap_or(false) {
+            let kind = v.get("block_kind").and_then(|k| k.as_str()).unwrap_or("");
+            return Err(block_page_error(kind));
+        }
+        let kind = v.get("kind").and_then(|s| s.as_str()).unwrap_or("");
+        let items = v.get("items").and_then(|a| a.as_array()).map(|a| a.len()).unwrap_or(0);
+        let streams = v
+            .get("streams")
+            .and_then(|a| a.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let seasons = v
+            .get("seasons")
+            .and_then(|a| a.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let complete =
+            items > 0 || streams > 0 || seasons > 0 || kind == "detail" || kind == "series";
+        result = v;
+        if complete || start.elapsed() > Duration::from_secs(10) || attempts > 40 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod html_parse_tests {
+    use super::*;
+    use serde_json::json;
+
+    const LISTING_HTML: &str = include_str!("nepu_listing_fixture.html");
+    const SERIES_HTML: &str = include_str!("nepu_series_fixture.html");
+
+    fn fast_timeouts() -> Timeouts {
+        Timeouts {
+            ready: Duration::from_secs(2),
+            op: Duration::from_secs(2),
+            poll: Duration::ZERO,
+            eval: Duration::from_secs(1),
+        }
+    }
+
+    fn ready_ok() -> String {
+        json!({"ready": true, "blocked": false, "kind": "", "title": "", "href": ""}).to_string()
+    }
+
+    #[test]
+    fn listing_fixture_has_the_card_contract_markers() {
+        for needle in [
+            r#"class="list-movie""#,
+            r#"class="list-media""#,
+            r#"class="media-cover""#,
+            r#"class="list-title""#,
+            r#"class="list-year""#,
+            r#"class="quality""#,
+            r#"class="imdb""#,
+            "background-image: url(",
+        ] {
+            assert!(LISTING_HTML.contains(needle), "fixture missing {needle}");
+        }
+    }
+
+    #[test]
+    fn parse_listing_html_reads_cards_absolutizes_and_drops_nav() {
+        let items = parse_listing_html(LISTING_HTML, "https://nepu.us/movies");
+        assert_eq!(items.len(), 2, "the nav anchor must be dropped: {items:?}");
+        assert_eq!(items[0].title, "Spider-Man: Across the Spider-Verse");
+        assert_eq!(items[0].year, "2023");
+        assert_eq!(items[0].quality, "Full HD");
+        assert_eq!(items[0].rating, "8.4");
+        assert_eq!(
+            items[0].href,
+            "https://nepu.us/movie/spider-man-across-the-spider-verse-2023"
+        );
+        assert_eq!(
+            items[0].poster_url,
+            "https://image.tmdb.org/t/p/w300/8Vt6mWEReuy4Of61Lnj5Xj704m8.jpg"
+        );
+        assert_eq!(items[1].title, "Dune: Part Two");
+        assert_eq!(items[1].year, "2024");
+        assert_eq!(items[1].quality, "Ultra HD");
+        assert_eq!(items[1].rating, "8.2");
+        // The bare (unquoted) url(...) form is parsed too.
+        assert_eq!(
+            items[1].poster_url,
+            "https://image.tmdb.org/t/p/w300/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg"
+        );
+    }
+
+    #[test]
+    fn parse_listing_html_handles_shows_style_caption_title() {
+        let html = r#"<div class="list-movie">
+            <a class="list-media" href="/show/severance">Full HD 8.4</a>
+            <div class="list-caption"><a href="/show/severance">Severance</a><div class="list-year">2022</div></div>
+        </div>"#;
+        let items = parse_listing_html(html, "https://nepu.us/shows");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Severance");
+        assert_eq!(items[0].year, "2022");
+        assert_eq!(items[0].href, "https://nepu.us/show/severance");
+    }
+
+    #[test]
+    fn parse_listing_html_drops_junk_and_dedupes() {
+        let html = r#"<div class="list-movie"><a class="list-media" href="/genre/action">x</a></div>
+                      <div class="list-movie"><a class="list-media" href="/movie/a">A</a></div>
+                      <div class="list-movie"><a class="list-media" href="/movie/a">A dup</a></div>"#;
+        let items = parse_listing_html(html, "https://nepu.us");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].href, "https://nepu.us/movie/a");
+    }
+
+    #[test]
+    fn parse_search_page_sets_kind_next_and_categories() {
+        let page = parse_search_page_html(LISTING_HTML, "https://nepu.us/search/dune");
+        assert_eq!(page.kind, "listing");
+        assert!(page.title.is_empty());
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next_page, "https://nepu.us/movies?filter=[]&page=2");
+        assert_eq!(page.categories.len(), 6);
+    }
+
+    #[test]
+    fn block_kind_in_html_classifies_cloudflare_pages() {
+        assert_eq!(
+            block_kind_in_html(
+                "<html><title>nepu.us | 1015: You are being rate limited</title></html>"
+            ),
+            "ratelimit"
+        );
+        assert_eq!(
+            block_kind_in_html("<html><title>Just a moment...</title></html>"),
+            "challenge"
+        );
+        assert_eq!(block_kind_in_html(LISTING_HTML), "");
+    }
+
+    #[test]
+    fn series_fixture_pins_the_seasons_contract() {
+        assert!(SERIES_HTML.contains(r#"class="seasons""#));
+        assert!(SERIES_HTML.contains(r##"href="#season-1""##));
+        assert!(SERIES_HTML.contains(r#"class="episodes tab-content""#));
+        assert!(SERIES_HTML.contains(r#"class="episode""#));
+        assert!(SERIES_HTML.contains(r#"class="name""#));
+        assert_eq!(SERIES_HTML.matches("/season/1/episode/").count(), 3);
+        assert_eq!(SERIES_HTML.matches("/season/2/episode/").count(), 3);
+    }
+
+    // ---- search_page_with over a scripted host ----------------------------
+
+    struct HtmlHost {
+        ready: String,
+        html: String,
+        browse: Option<String>,
+        outerhtml_calls: usize,
+    }
+
+    impl ResolverHost for HtmlHost {
+        fn navigate(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn eval(&mut self, js: &str, _t: Duration) -> Result<String, String> {
+            if js.contains("__nepuReady") {
+                return Ok(self.ready.clone());
+            }
+            if js.contains("outerHTML") {
+                self.outerhtml_calls += 1;
+                return Ok(serde_json::to_string(&self.html).unwrap());
+            }
+            if js.contains("__nepuBrowse") {
+                return Ok(self
+                    .browse
+                    .clone()
+                    .unwrap_or_else(|| json!({"ok": true, "kind": "listing", "items": []}).to_string()));
+            }
+            Ok("{}".into())
+        }
+    }
+
+    #[test]
+    fn search_page_with_parses_the_rust_html() {
+        let mut host = HtmlHost {
+            ready: ready_ok(),
+            html: LISTING_HTML.to_string(),
+            browse: None,
+            outerhtml_calls: 0,
+        };
+        let to = fast_timeouts();
+        let page = search_page_with(&mut host, "dune", "https://nepu.us", &to).unwrap();
+        assert_eq!(page.kind, "listing");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.title, "Search: dune");
+        assert_eq!(host.outerhtml_calls, 1);
+    }
+
+    #[test]
+    fn search_page_with_falls_back_to_the_structured_parser() {
+        let browse = json!({
+            "ok": true, "url": "https://nepu.us/search/x", "title": "", "kind": "listing",
+            "items": [{"href":"https://nepu.us/movie/z","title":"Z","year":"2020","poster_url":"","rating":"","quality":""}],
+            "streams": [], "seasons": [], "plot": "", "poster_url": "", "year": "", "next_page": ""
+        })
+        .to_string();
+        let mut host = HtmlHost {
+            ready: ready_ok(),
+            html: "<html>no cards here</html>".to_string(),
+            browse: Some(browse),
+            outerhtml_calls: 0,
+        };
+        let to = fast_timeouts();
+        let page = search_page_with(&mut host, "z", "https://nepu.us", &to).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Z");
+    }
+
+    #[test]
+    fn search_page_with_surfaces_a_block_page() {
+        let mut host = HtmlHost {
+            ready: ready_ok(),
+            html: "<html><title>Just a moment...</title></html>".to_string(),
+            browse: None,
+            outerhtml_calls: 0,
+        };
+        let to = fast_timeouts();
+        let e = search_page_with(&mut host, "x", "https://nepu.us", &to).unwrap_err();
+        assert!(e.starts_with("cloudflare-challenge:"), "{e}");
     }
 }

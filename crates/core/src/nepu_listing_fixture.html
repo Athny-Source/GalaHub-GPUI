@@ -1,0 +1,51 @@
+<!--
+  Real NEPU listing-card structure (nepu.us), the DOM contract the injected
+  `__nepuCards` parser in nepu.rs reads (and the Rust `parse_listing_html`
+  mirrors). Captured from a real `/movies` (and `/shows`) listing page and
+  trimmed to two cards plus a non-content nav anchor. Pins the selectors:
+
+    div.list-movie
+      > a.list-media[href]              (cover link; its text is quality+rating)
+      > .media-cover                    (poster: style background-image url(...))
+      > .list-caption > a / .list-title (title) + .list-year (year)
+      > .quality                        (quality badge)
+      > .imdb > span                    (rating)
+
+  On /shows there is NO `.list-title`; the title lives in `.list-caption > a`.
+  A non-content anchor (`/genre/...`) must be dropped (the href must match
+  `/(movie|show|shows|serie|series|anime|film)/`).
+-->
+<div class="movies-list">
+  <div class="list-movie">
+    <a class="list-media" href="/movie/spider-man-across-the-spider-verse-2023" title="Spider-Man: Across the Spider-Verse">
+      <div class="media-cover" style="background-image: url('https://image.tmdb.org/t/p/w300/8Vt6mWEReuy4Of61Lnj5Xj704m8.jpg');"></div>
+      <span class="quality-pill">Full HD</span>
+    </a>
+    <div class="list-caption">
+      <a class="list-title" href="/movie/spider-man-across-the-spider-verse-2023">Spider-Man: Across the Spider-Verse</a>
+      <div class="list-year">2023</div>
+    </div>
+    <div class="list-media-attr">
+      <div class="quality">Full HD</div>
+      <div class="imdb"><span>8.4</span></div>
+    </div>
+  </div>
+  <div class="list-movie">
+    <a class="list-media" href="/movie/dune-part-two-2024" title="Dune: Part Two">
+      <div class="media-cover" style="background-image: url(https://image.tmdb.org/t/p/w300/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg);"></div>
+    </a>
+    <div class="list-caption">
+      <a class="list-title" href="/movie/dune-part-two-2024">Dune: Part Two</a>
+      <div class="list-year">2024</div>
+    </div>
+    <div class="list-media-attr">
+      <div class="quality">Ultra HD</div>
+      <div class="imdb"><span>8.2</span></div>
+    </div>
+  </div>
+  <a class="genre-link" href="/genre/action">Action</a>
+</div>
+<div class="pagination">
+  <a class="page-link" href="/movies?filter=[]&amp;page=1">1</a>
+  <a class="page-link" href="/movies?filter=[]&amp;page=2">Next</a>
+</div>
