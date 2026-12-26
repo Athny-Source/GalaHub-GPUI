@@ -3268,7 +3268,7 @@ impl AppView {
         let req = self.next_catalog_req();
         self.set_catalog_note(tab, None);
         self.set_catalog_state(tab, CatalogState::Loading { req });
-        self.set_resolver_note(format!("Loading NEPU catalog ({url})…"));
+        self.set_resolver_note(format!("Loading NEPU catalog (catalog::short_source(&url))…"));
         cx.notify();
         self.ensure_resolver_pump_tick(cx);
         cx.spawn(async move |this, cx| {
@@ -3747,7 +3747,7 @@ impl AppView {
         let req = self.next_catalog_req();
         self.discover_catalog_note = None;
         self.set_slot_state(CatSlot::Discover, CatalogState::Loading { req });
-        self.set_resolver_note(format!("Loading NEPU catalog ({url})…"));
+        self.set_resolver_note(format!("Loading NEPU catalog (catalog::short_source(&url))…"));
         cx.notify();
         self.ensure_resolver_pump_tick(cx);
         cx.spawn(async move |this, cx| {
@@ -4635,7 +4635,7 @@ impl AppView {
             .overflow_y_scroll();
         match state {
             CatalogState::Idle | CatalogState::Loading { .. } => {
-                let msg = format!("Loading NEPU catalog ({})…", tab.base_url());
+                let msg = format!("Loading NEPU catalog ({})…", catalog::short_source(tab.base_url()));
                 wall = wall.child(self.catalog_panel(&msg));
             }
             CatalogState::Error(e) => {
@@ -9566,7 +9566,7 @@ impl AppView {
             let msg = if searching {
                 format!("No items match “{search_text}”.")
             } else {
-                "Nothing in your library yet — the Tauri app adds rows to hub.db; this view only reads.".to_string()
+                "Nothing in your library yet — add local files or finish a download and they show up here.".to_string()
             };
             wall = wall.child(
                 div()
@@ -11502,6 +11502,11 @@ impl AppView {
     /// the M3U playlist browser; HUB = watch stats + releases / NEPU picks.
     fn render_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let strip = self.render_discover_tabs(cx);
+        let sub = if self.discover_tab == DiscoverTab::Nepu {
+            Some(self.discover_status())
+        } else {
+            None
+        };
         let body: AnyElement = match self.discover_tab {
             DiscoverTab::Nepu => self.render_discover_nepu(window, cx),
             DiscoverTab::Iptv => self.render_iptv_tab(window, cx),
@@ -11515,6 +11520,7 @@ impl AppView {
             .min_w(px(0.))
             .min_h(px(0.))
             .gap(px(10.))
+            .child(self.page_heading("Discover", sub))
             .child(strip)
             .child(body)
             .into_any_element()
@@ -13126,7 +13132,6 @@ impl AppView {
         }
         self.ensure_discover_catalog(window, cx);
         let state = self.slot_state(CatSlot::Discover).clone();
-        let sub = self.discover_status();
 
         // ── Catalog sources row (honest placeholders, no fake rows) ──
         let mut sources = div()
@@ -13330,7 +13335,7 @@ impl AppView {
             .min_w(px(0.))
             .min_h(px(0.))
             .gap(px(10.))
-            .child(self.page_heading("Discover", Some(sub)))
+
             .child(sources)
             .child(self.render_catalog_search_box(window, cx))
             .child(col)
@@ -13355,7 +13360,7 @@ impl AppView {
             .overflow_y_scroll();
         match state {
             CatalogState::Idle | CatalogState::Loading { .. } => {
-                wall = wall.child(self.catalog_panel(&format!("Loading NEPU catalog ({})…", self.discover_sel.tab_id)));
+                wall = wall.child(self.catalog_panel(&format!("Loading NEPU catalog ({})…", catalog::short_source(&self.discover_sel.tab_id))));
             }
             CatalogState::Error(e) => {
                 wall = wall.child(self.catalog_panel(&format!(

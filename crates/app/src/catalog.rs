@@ -248,22 +248,38 @@ pub fn status_line_for(
         CatalogState::Idle => format!(
             "Library view · press “{browse_label}” to browse the live NEPU {label} catalog."
         ),
-        CatalogState::Loading { .. } => format!("Loading NEPU catalog ({base_url})…"),
+        CatalogState::Loading { .. } => format!("Loading NEPU {label} catalog…"),
         CatalogState::Loaded(p) if p.appending => format!(
-            "{} NEPU catalog row{} · loading more from {base_url}…",
+            "{} NEPU catalog row{} · loading more from {}…",
             p.cards.len(),
             if p.cards.len() == 1 { "" } else { "s" },
+            short_source(base_url),
         ),
         CatalogState::Loaded(p) => {
             let more = if has_more(p) { " · more available" } else { "" };
             format!(
-                "{} NEPU catalog row{} · live from {base_url}{more}",
+                "{} NEPU catalog row{} · live from {}{more}",
                 p.cards.len(),
                 if p.cards.len() == 1 { "" } else { "s" },
+                short_source(base_url),
             )
         }
         CatalogState::Error(e) => format!("NEPU catalog failed — {e}"),
     }
+}
+
+/// A compact, human-readable source for status lines: the host + path with
+/// the scheme and the (often percent-encoded JSON) filter query dropped —
+/// `https://nepu.us/movies?filter=%7B…%7D` → `nepu.us/movies`.
+pub fn short_source(url: &str) -> String {
+    let u = url.trim();
+    let no_scheme = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .unwrap_or(u);
+    let no_query = no_scheme.split(['?', '#']).next().unwrap_or(no_scheme);
+    let out = no_query.trim_end_matches('/');
+    if out.is_empty() { u.to_string() } else { out.to_string() }
 }
 
 /// The feature-hero candidates for a catalog (the Anime page): the first `max`
@@ -371,8 +387,9 @@ mod tests {
         let idle = status_line(&CatalogState::Idle, CatalogTab::Tv);
         assert!(idle.contains("Browse NEPU shows"), "{idle}");
         let loading = status_line(&CatalogState::Loading { req: 1 }, CatalogTab::Anime);
-        assert!(loading.contains("Loading NEPU catalog"), "{loading}");
-        assert!(loading.contains("https://nepu.us/anime"), "{loading}");
+        assert!(loading.contains("Loading NEPU Anime catalog"), "{loading}");
+        // The status line stays readable: no raw encoded-URL spew.
+        assert!(!loading.contains("http"), "{loading}");
         let one = status_line(
             &CatalogState::Loaded(page_from(&page(vec![item("h", "T", "", "", "")]), 1)),
             CatalogTab::Tv,
@@ -537,7 +554,7 @@ mod tests {
             1,
         ));
         let s = status_line_for(&loaded, "Series", "https://nepu.us/shows?filter=[]", "Browse NEPU series");
-        assert!(s.contains("live from https://nepu.us/shows?filter=[]"), "{s}");
+        assert!(s.contains("live from nepu.us/shows"), "{s}");
         assert!(s.contains("more available"), "{s}");
         // The fixed-tab form delegates to it, so both agree.
         assert_eq!(status_line(&CatalogState::Loading { req: 1 }, CatalogTab::Anime), status_line_for(&CatalogState::Loading { req: 1 }, "Anime", "https://nepu.us/anime", "Browse NEPU anime"));
@@ -566,4 +583,12 @@ mod tests {
         assert_eq!(feature_slide(3, 3), 0);
         assert_eq!(feature_slide(3, 10), 1);
     }
+    #[test]
+    fn short_source_strips_scheme_and_query() {
+        assert_eq!(short_source("https://nepu.us/movies?filter=%7B%22sorting%22%3A%22popular%22%7D"), "nepu.us/movies");
+        assert_eq!(short_source("http://nepu.us/shows?page=2#top"), "nepu.us/shows");
+        assert_eq!(short_source("https://nepu.us/anime/"), "nepu.us/anime");
+        assert_eq!(short_source(""), "");
+    }
+
 }
