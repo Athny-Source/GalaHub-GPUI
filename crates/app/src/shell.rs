@@ -2462,7 +2462,7 @@ impl AppView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.accent)
             .cursor_pointer()
-            .hover(|s| s.bg(t.accent).text_color(t.on_accent))
+            .hover(|s| s.bg(t.bg3))
             .on_click(cx.listener(move |this, _, window, cx| this.refresh_recommendations(window, cx)))
             .child(label)
             .into_any_element()
@@ -10685,6 +10685,11 @@ impl AppView {
                             ),
                     );
                 }
+                // Spacers keep a short row at the full 5-slot rhythm, so one
+                // pick does not stretch across the entire row.
+                for _ in recs.iter().take(PICKS_PER_ROW).count()..PICKS_PER_ROW {
+                    row = row.child(div().flex_1().min_w(px(0.)));
+                }
                 row.into_any_element()
             }
             Err(msg) => self.home_error_card("Could not read recommendations", msg),
@@ -11019,6 +11024,7 @@ impl AppView {
                 .flex_1()
                 .flex()
                 .flex_col()
+                .items_start()
                 .justify_end()
                 .gap(px(10.))
                 .p(px(28.))

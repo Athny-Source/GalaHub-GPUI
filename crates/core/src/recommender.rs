@@ -666,6 +666,34 @@ are not in the lists.";
     (system.to_string(), u)
 }
 
+/// No-TMDB prompt: picks are NOT validated against TMDB; the app resolves each
+/// title on the NEPU streaming catalogue (by plain title match) to fetch a real
+/// poster + play page. So the model may recommend well-known real films / TV /
+/// anime beyond the user's lists — they still have to be genuine titles.
+pub fn build_nepu_prompt(history: &[String], library: &[String]) -> (String, String) {
+    let system = "You are the background recommender in a personal media hub (a local video player). Given the user's real library and watch history, recommend what to watch next. You MUST recommend ONLY feature films, TV shows, or anime — NEVER YouTube videos, Twitch channels, live streams, podcasts, music videos, or any other non-film media. Every pick is searched by its plain title on NEPU (a streaming catalogue) to fetch its poster and play page, so use clean, standard titles with no extra tags (e.g. Dune Part Two, not Dune Part Two [4K]). Draw from the LIBRARY where the titles are films/shows, and you MAY suggest other real, well-known films/shows/anime even when the library is small or empty — never return an empty array. Aim for 5 to 10 entries. Give each entry a one-sentence reason (<=120 characters). Output STRICT JSON ONLY: a JSON array of objects, each {\"title\": string, \"reason\": string, \"source\": \"library\"|\"tmdb\"}. No prose, no markdown code fences, nothing before or after the array.".to_string();
+    let mut u = String::new();
+    if history.is_empty() {
+        u.push_str("WATCH HISTORY (most recent first): none recorded yet.\n");
+    } else {
+        u.push_str(&format!(
+            "WATCH HISTORY (most recent first): {}.\n",
+            history.join(", ")
+        ));
+    }
+    if library.is_empty() {
+        u.push_str("LIBRARY (titles the user owns): none.\n");
+    } else {
+        u.push_str(&format!(
+            "LIBRARY (titles the user owns, {} total): {}.\n",
+            library.len(),
+            library.join(", ")
+        ));
+    }
+    u.push_str("Recommend 5 to 10 films/shows the user would likely enjoy next.");
+    (system, u)
+}
+
 // ---------------------------------------------------------------------------
 // Model calls
 // ---------------------------------------------------------------------------
@@ -1258,9 +1286,9 @@ fn plan_inner(db_path: &Path) -> Result<NepuPlan, String> {
     let (history, library) = read_inputs(&read)?;
     check_inputs(&history, &library)?;
 
-    // No TMDB seed in this path: the candidates come from the model alone, then
-    // each title is resolved through NEPU by the app.
-    let (system, user) = build_prompt(&history, &library, &[]);
+    // No TMDB key: the NEPU-flavoured prompt tells the model picks are matched
+    // on the NEPU catalogue (it may suggest real titles beyond the lists).
+    let (system, user) = build_nepu_prompt(&history, &library);
     let (raw, used) = run_model(&read, llama.as_deref(), has_openrouter, &system, &user)?;
 
     let recs = parse_recommendations(&raw);
