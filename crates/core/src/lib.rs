@@ -28,6 +28,7 @@ pub mod poster_store;
 pub mod posters;
 pub mod recommender;
 pub mod releases;
+pub mod rss_watch;
 pub mod schema;
 pub mod release_watch;
 pub mod stremio;

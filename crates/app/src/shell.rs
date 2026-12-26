@@ -39,6 +39,7 @@ use galahub_core::posters;
 use galahub_core::poster_store;
 use galahub_core::watch_stats;
 use galahub_core::recommender;
+use galahub_core::rss_watch;
 use galahub_core::stremio;
 use galahub_core::system::{self, SystemSnapshot};
 use galahub_core::twitch;
@@ -63,6 +64,7 @@ use crate::downloads_ui::{
     counts_line, download_action, finished_ticks, DownloadAction, JobCard, QueueView, Section,
 };
 use crate::releases::{self, CalendarChip};
+use crate::rss_ui;
 use crate::resolver_host::{self, HostId, IpcInbox, ResolveGate, ResolveOutcome, ResolverPump, ResolverService};
 use crate::settings;
 use crate::sources_ui::{self, SpeedSample};
@@ -258,6 +260,7 @@ const WATCHLIST_PER_PAGE: usize = 3;
 pub fn page_tag(page: &'static str) -> String {
     match NAV.iter().find(|n| n.id == page) {
         Some(n) => format!("{TAG_ROOT} / {}", n.label.to_uppercase()),
+        None if page == "rss" => format!("{TAG_ROOT} / WATCHLIST RSS"),
         None => TAG_ROOT.to_string(),
     }
 }
@@ -1134,6 +1137,23 @@ pub struct AppView {
     playlist_export_focus: FocusHandle,
     /// Honest note from a Playlists-tab action (write gate, result, error).
     playlist_note: Option<String>,
+    // ── RSS Watch (rss_watch) ──
+    /// The read model: feeds + selected feed's items + counts, or the read
+    /// error. `Err` while hub.db is unreadable.
+    rss: Result<rss_watch::RssSnapshot, String>,
+    /// The feed whose items are shown (`None` = all recorded items).
+    rss_selected: Option<i64>,
+    /// Add-feed form buffers + focus handles.
+    rss_url: String,
+    rss_url_focus: FocusHandle,
+    rss_name: String,
+    rss_name_focus: FocusHandle,
+    /// The new feed's auto-download default (reference checkbox).
+    rss_auto: bool,
+    /// Honest note from the last RSS action (add / poll / remove / play error).
+    rss_note: Option<String>,
+    /// An add/poll round-trip is in flight (drives the loading labels).
+    rss_busy: bool,
 }
 
 
@@ -1209,6 +1229,8 @@ impl AppView {
         let playlist_add_focus = cx.focus_handle();
         let playlist_import_focus = cx.focus_handle();
         let playlist_export_focus = cx.focus_handle();
+        let rss_url_focus = cx.focus_handle();
+        let rss_name_focus = cx.focus_handle();
         // Wave 2b: load the GPUI prefs store and apply the persisted theme
         // process-wide before the first paint (the shell's `theme` mirrors it).
         let prefs = Prefs::load();
@@ -1434,6 +1456,19 @@ impl AppView {
             playlist_export: String::new(),
             playlist_export_focus,
             playlist_note: None,
+            rss: Ok(rss_watch::RssSnapshot {
+                feeds: Vec::new(),
+                items: Vec::new(),
+                status: rss_watch::RssStatus { feeds: 0, enabled: 0, items: 0, last_check: None },
+            }),
+            rss_selected: None,
+            rss_url: String::new(),
+            rss_url_focus,
+            rss_name: String::new(),
+            rss_name_focus,
+            rss_auto: true,
+            rss_note: None,
+            rss_busy: false,
         };
         view.load();
         view.ensure_posters(cx);
@@ -5288,6 +5323,10 @@ impl AppView {
         } else {
             self.showcase_gen = self.showcase_gen.wrapping_add(1);
             self.showcase_timer_started = false;
+        }
+        if page == "rss" {
+            // Build the read model on arrival (feeds + selected feed's items).
+            self.rss_reload(cx);
         }
         cx.notify();
     }
@@ -13643,6 +13682,21 @@ impl AppView {
             );
         }
         let month_pill = releases::month_label(my, mm);
+        let rss_btn = div()
+            .id("cal-rss")
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent)
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.accent)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent).text_color(t.on_accent))
+            .on_click(cx.listener(|this, _, _, cx| this.goto_page("rss", cx)))
+            .child("⌁ Watchlist RSS");
         let chips = div()
             .flex()
             .flex_row()
@@ -13652,25 +13706,33 @@ impl AppView {
             .child(chip_row)
             .child(
                 div()
-                    .id("cal-month-pill")
-                    .px(px(12.))
-                    .py(px(6.))
-                    .rounded(px(theme::RADIUS_PILL))
-                    .bg(t.bg2)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(px(theme::TEXT_TAG))
-                    .text_color(t.text_dim)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cal_month_offset = 0;
-                        cx.notify();
-                    }))
-                    // A1-08: no "▾" — there is no month dropdown. The ‹ › nav in
-                    // the panel shifts the month; this pill jumps back to the
-                    // current month.
-                    .child(month_pill.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(rss_btn)
+                    .child(
+                        div()
+                            .id("cal-month-pill")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_dim)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cal_month_offset = 0;
+                                cx.notify();
+                            }))
+                            // A1-08: no "▾" — there is no month dropdown. The ‹ › nav in
+                            // the panel shifts the month; this pill jumps back to the
+                            // current month.
+                            .child(month_pill.clone()),
+                    ),
             );
 
         // Left: the (now larger) month panel.
@@ -14736,6 +14798,732 @@ impl AppView {
     /// (U7): gate closed -> every click says nothing changed; gate open -> a
     /// backup is taken first, the row is written and the page reloads from
     /// hub.db (no optimistic UI).
+    // ── RSS Watch (galahub_core::rss_watch + rss_ui) ────────────────────
+
+    /// Reload the RSS read model off the UI thread (network never on the UI
+    /// thread; a plain hub.db read is cheap but goes to the worker anyway so the
+    /// negative path is uniform).
+    fn rss_reload(&mut self, cx: &mut Context<Self>) {
+        let Ok(dbp) = paths::default_db_path() else {
+            self.rss = Err("hub.db path could not be resolved".into());
+            cx.notify();
+            return;
+        };
+        let sel = self.rss_selected;
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                rss_watch::load(&dbp, sel, rss_watch::DEFAULT_ITEM_LIMIT)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.rss = res;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Select the feed whose items to show (or `None` for all recorded items).
+    fn rss_select(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        self.rss_selected = id;
+        self.rss_reload(cx);
+    }
+
+    /// Subscribe to the feed typed in the add row, then do a first poll (which
+    /// records the baseline — nothing is auto-grabbed). Gate-closed and every
+    /// failure surface an honest note; nothing is written when the gate is shut.
+    fn rss_add(&mut self, cx: &mut Context<Self>) {
+        let url = self.rss_url.trim().to_string();
+        if !rss_ui::is_submittable(&url) {
+            self.rss_note = Some("Feed URL must start with http:// or https://".into());
+            cx.notify();
+            return;
+        }
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            self.rss_note = Some(format!(
+                "Writes are disabled — set {}=1 and restart to subscribe.",
+                writes::ALLOW_ENV
+            ));
+            cx.notify();
+            return;
+        }
+        let Ok(dbp) = paths::default_db_path() else {
+            self.rss_note = Some("hub.db path could not be resolved".into());
+            cx.notify();
+            return;
+        };
+        let name = self.rss_name.trim().to_string();
+        let auto = self.rss_auto;
+        self.rss_busy = true;
+        self.rss_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let now = writes::now_unix();
+                let added = rss_watch::add_feed(&dbp, gate, &url, Some(&name), auto, now);
+                match added {
+                    Ok(id) => {
+                        // First poll records the baseline (no auto-grab).
+                        let poll = rss_watch::check_now(&dbp, gate, now);
+                        let snap = rss_watch::load(&dbp, Some(id), rss_watch::DEFAULT_ITEM_LIMIT);
+                        let (count, last_err) = match &snap {
+                            Ok(s) => match s.feeds.iter().find(|f| f.id == id) {
+                                Some(f) => (f.item_count, f.last_error.clone()),
+                                None => (0, None),
+                            },
+                            Err(_) => (0, None),
+                        };
+                        let mut note = rss_ui::add_result_line(count, last_err.as_deref());
+                        if let Ok(p) = &poll {
+                            if !p.errors.is_empty() {
+                                note.push_str(&format!(" ({} poll error(s))", p.errors.len()));
+                            }
+                        }
+                        (snap, note, Some(id))
+                    }
+                    Err(e) => (
+                        rss_watch::load(&dbp, None, rss_watch::DEFAULT_ITEM_LIMIT),
+                        format!("Add failed: {e}"),
+                        None,
+                    ),
+                }
+            });
+            let (snap, note, sel) = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.rss = snap;
+                if sel.is_some() {
+                    view.rss_selected = sel;
+                }
+                view.rss_note = Some(note);
+                view.rss_busy = false;
+                view.rss_url.clear();
+                view.rss_name.clear();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Force a poll of every enabled feed (gated) and reload. The fetch runs on
+    /// the worker thread.
+    fn rss_poll_now(&mut self, cx: &mut Context<Self>) {
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            self.rss_note = Some(format!(
+                "Writes are disabled — set {}=1 and restart to record polled items.",
+                writes::ALLOW_ENV
+            ));
+            cx.notify();
+            return;
+        }
+        let Ok(dbp) = paths::default_db_path() else {
+            self.rss_note = Some("hub.db path could not be resolved".into());
+            cx.notify();
+            return;
+        };
+        let sel = self.rss_selected;
+        self.rss_busy = true;
+        self.rss_note = Some("Polling feeds…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let now = writes::now_unix();
+                let summary = rss_watch::check_now(&dbp, gate, now);
+                let snap = rss_watch::load(&dbp, sel, rss_watch::DEFAULT_ITEM_LIMIT);
+                (summary, snap)
+            });
+            let (summary, snap) = work.await;
+            let note = match summary {
+                Ok(s) => rss_ui::poll_summary_line(&s),
+                Err(e) => format!("Poll failed: {e}"),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.rss = snap;
+                view.rss_note = Some(note);
+                view.rss_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Enable/disable a feed (gated), then reload.
+    fn rss_set_enabled(&mut self, id: i64, enabled: bool, cx: &mut Context<Self>) {
+        self.rss_write_then_reload(cx, move |dbp, gate, now| {
+            let r = rss_watch::set_enabled(&dbp, gate, id, enabled, now);
+            r.map(|_| format!("Feed #{} {}", id, if enabled { "enabled" } else { "disabled" }))
+        });
+    }
+
+    /// Toggle a feed's auto-download flag (gated), then reload.
+    fn rss_set_auto(&mut self, id: i64, auto: bool, cx: &mut Context<Self>) {
+        self.rss_write_then_reload(cx, move |dbp, gate, now| {
+            let r = rss_watch::set_auto_download(&dbp, gate, id, auto, now);
+            r.map(|_| format!("Feed #{} auto-download {}", id, if auto { "on" } else { "off" }))
+        });
+    }
+
+    /// Remove a feed and its items (gated), then reload.
+    fn rss_remove(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.rss_selected == Some(id) {
+            self.rss_selected = None;
+        }
+        self.rss_write_then_reload(cx, move |dbp, gate, now| {
+            let r = rss_watch::remove_feed(&dbp, gate, id, now);
+            r.map(|_| format!("Feed #{id} removed"))
+        });
+    }
+
+    /// Run a gated feed mutation off the UI thread and reload afterwards. The
+    /// closure gets the resolved db path, the gate and `now`, and returns the
+    /// honest note (or a `WriteError` to show).
+    fn rss_write_then_reload<F>(&mut self, cx: &mut Context<Self>, job: F)
+    where
+        F: FnOnce(std::path::PathBuf, writes::WriteGate, i64) -> Result<String, writes::WriteError>
+            + Send
+            + 'static,
+    {
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            self.rss_note = Some(format!(
+                "Writes are disabled — set {}=1 and restart to change feeds.",
+                writes::ALLOW_ENV
+            ));
+            cx.notify();
+            return;
+        }
+        let Ok(dbp) = paths::default_db_path() else {
+            self.rss_note = Some("hub.db path could not be resolved".into());
+            cx.notify();
+            return;
+        };
+        let sel = self.rss_selected;
+        self.rss_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let now = writes::now_unix();
+                let note = match job(dbp.clone(), gate, now) {
+                    Ok(n) => n,
+                    Err(e) => format!("Nothing changed: {e}"),
+                };
+                (
+                    note,
+                    rss_watch::load(&dbp, sel, rss_watch::DEFAULT_ITEM_LIMIT),
+                )
+            });
+            let (note, snap) = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.rss = snap;
+                view.rss_note = Some(note);
+                view.rss_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Play a recorded entry's link in mpv (an http(s) link; torrent links have
+    /// no client wired here). Honest note either way.
+    fn rss_play_item(&mut self, item: rss_watch::RssItem, cx: &mut Context<Self>) {
+        let note = rss_ui::item_action_note(&item);
+        self.rss_note = Some(note);
+        let link = item.link.clone().unwrap_or_default();
+        let torrent = link.starts_with("magnet:") || link.to_ascii_lowercase().contains(".torrent");
+        if !link.is_empty() && !torrent && (link.starts_with("http://") || link.starts_with("https://")) {
+            self.player_return_page = "rss";
+            self.play_path(link, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The Watchlist RSS page (rss_watch port of the reference `RssWatch.tsx`):
+    /// the feeds list, an add-feed row, Force poll, and the recorded/matched
+    /// items with play actions. Reached from the Calendar page; the rail keeps
+    /// its locked 7 destinations.
+    fn render_rss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let now = writes::now_unix();
+
+        let back = div()
+            .id("rss-back")
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(theme::TEXT_TAG))
+            .text_color(t.text_dim)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+            .on_click(cx.listener(|this, _, _, cx| this.goto_page("calendar", cx)))
+            .child("◀ CALENDAR");
+
+        let (feeds, items, status, read_err) = match &self.rss {
+            Ok(s) => (s.feeds.clone(), s.items.clone(), Some(s.status.clone()), None),
+            Err(e) => (Vec::new(), Vec::new(), None, Some(e.clone())),
+        };
+
+        // Header: title + status count + Force poll.
+        let sub = Some(
+            "Subscribe to RSS/Atom feeds — new entries are matched against your tracked releases and recorded honestly. The first poll of a feed records a baseline (nothing is auto-grabbed)."
+                .to_string(),
+        );
+        let mut header_actions = div().flex().flex_row().items_center().gap(px(12.));
+        if let Some(st) = &status {
+            header_actions = header_actions.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.text_faint)
+                    .child(rss_ui::status_line(st, now)),
+            );
+        }
+        let poll_btn = div()
+            .id("rss-poll")
+            .px(px(14.))
+            .py(px(7.))
+            .rounded(px(theme::RADIUS_PILL))
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(self.rss_busy, |d| d.bg(t.bg3).text_color(t.text_dim))
+            .when(!self.rss_busy, |d| {
+                d.bg(t.accent)
+                    .text_color(t.on_accent)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.accent_hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.rss_poll_now(cx)))
+            })
+            .child(if self.rss_busy { "Working…" } else { "⟳ Force poll" });
+        header_actions = header_actions.child(poll_btn);
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(back);
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .justify_between()
+                .gap(px(12.))
+                .child(self.page_heading("Watchlist RSS", sub))
+                .child(header_actions),
+        );
+
+        if let Some(err) = read_err {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.danger)
+                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("RSS backend unavailable"))
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(err)),
+            );
+        }
+
+        // Add-feed row.
+        let url_focused = self.rss_url_focus.is_focused(window);
+        let name_focused = self.rss_name_focus.is_focused(window);
+        let url_empty = self.rss_url.is_empty();
+        let name_empty = self.rss_name.is_empty();
+        let url_shown = if url_empty {
+            "https://nyaa.si/?page=rss&q=show+name&c=1_2&f=0".to_string()
+        } else {
+            self.rss_url.clone()
+        };
+        let name_shown = if name_empty { "name (optional)".to_string() } else { self.rss_name.clone() };
+        let url_input = div()
+            .id("rss-url-input")
+            .track_focus(&self.rss_url_focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(360.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if url_focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if url_empty { t.text_faint } else { t.text })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.rss_url_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.rss_add(cx);
+                    return;
+                }
+                if edit_line(&mut this.rss_url, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(url_shown)
+            .when(url_focused && !url_empty, |d| d.child(div().text_color(t.accent).child("▏")));
+        let name_input = div()
+            .id("rss-name-input")
+            .track_focus(&self.rss_name_focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(180.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if name_focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if name_empty { t.text_faint } else { t.text })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.rss_name_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if edit_line(&mut this.rss_name, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(name_shown)
+            .when(name_focused && !name_empty, |d| d.child(div().text_color(t.accent).child("▏")));
+        let auto_on = self.rss_auto;
+        let auto_toggle = div()
+            .id("rss-auto")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .border_1()
+            .border_color(if auto_on { t.accent } else { t.border })
+            .bg(if auto_on { t.accent_soft } else { t.bg3 })
+            .text_size(px(theme::TEXT_TAG))
+            .text_color(if auto_on { t.accent } else { t.text_dim })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.rss_auto = !this.rss_auto;
+                cx.notify();
+            }))
+            .child(format!("{} Auto-match", if auto_on { "☑" } else { "☐" }));
+        let can_submit = rss_ui::is_submittable(&self.rss_url) && !self.rss_busy;
+        let subscribe = div()
+            .id("rss-subscribe")
+            .px(px(15.))
+            .py(px(7.))
+            .rounded(px(theme::RADIUS_PILL))
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(can_submit, |d| {
+                d.bg(t.accent)
+                    .text_color(t.on_accent)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.accent_hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.rss_add(cx)))
+            })
+            .when(!can_submit, |d| d.bg(t.bg3).text_color(t.text_faint))
+            .child(if self.rss_busy { "Adding…" } else { "Subscribe" });
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(url_input)
+                .child(name_input)
+                .child(auto_toggle)
+                .child(subscribe),
+        );
+
+        if let Some(note) = self.rss_note.clone() {
+            col = col.child(self.source_note_bar(&note));
+        }
+
+        // Two-pane body: feeds | items.
+        let mut feeds_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w(px(340.))
+            .flex_none()
+            .min_h(px(0.));
+        feeds_col = feeds_col.child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_faint)
+                .child(format!("FEEDS ({})", feeds.len())),
+        );
+        if feeds.is_empty() {
+            feeds_col = feeds_col.child(
+                div().text_size(px(12.5)).text_color(t.text_faint).child("No feeds yet — add one above."),
+            );
+        }
+        for f in &feeds {
+            let id = f.id;
+            let active = self.rss_selected == Some(id);
+            let offline = f.last_error.is_some();
+            let enabled = f.enabled;
+            let auto = f.auto_download;
+            let mut card = div()
+                .id(("rss-feed", id as usize))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .p(px(11.))
+                .rounded(px(14.))
+                .bg(t.bg2)
+                .border_1()
+                .border_color(if offline {
+                    t.danger
+                } else if active {
+                    t.accent
+                } else {
+                    t.border
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg3))
+                .on_click(cx.listener(move |this, _, _, cx| this.rss_select(Some(id), cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(rss_ui::feed_title(&f.name, &f.url)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(8.))
+                                .h(px(8.))
+                                .rounded(px(4.))
+                                .bg(if enabled { t.ok } else { t.text_faint }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .overflow_hidden()
+                        .child(f.url.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_faint)
+                        .child(format!(
+                            "{} item(s) · checked {}",
+                            f.item_count,
+                            rss_ui::fmt_when(f.last_check, now)
+                        )),
+                );
+            if let Some(err) = &f.last_error {
+                card = card.child(
+                    div().text_size(px(11.)).text_color(t.danger).child(format!("● not connected — {err}")),
+                );
+            }
+            // Action buttons.
+            let mut acts = div().flex().flex_row().gap(px(6.)).flex_wrap();
+            let mk_mini = |label: String, mid: (&'static str, usize)| {
+                let tt = t.clone();
+                div()
+                    .id(mid)
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(tt.border)
+                    .bg(tt.bg3)
+                    .text_size(px(11.))
+                    .text_color(tt.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(tt.accent))
+                    .child(label)
+            };
+            let en = mk_mini(if enabled { "Disable".into() } else { "Enable".into() }, ("rss-en", id as usize));
+            let en = en.on_click(cx.listener(move |this, _, _, cx| this.rss_set_enabled(id, !enabled, cx)));
+            acts = acts.child(en);
+            let au = mk_mini(if auto { "Auto-match on".into() } else { "Auto-match off".into() }, ("rss-au", id as usize));
+            let au = au.on_click(cx.listener(move |this, _, _, cx| this.rss_set_auto(id, !auto, cx)));
+            acts = acts.child(au);
+            let rm = mk_mini("Remove".into(), ("rss-rm", id as usize));
+            let rm = rm.on_click(cx.listener(move |this, _, _, cx| this.rss_remove(id, cx)));
+            acts = acts.child(rm);
+            card = card.child(acts);
+            feeds_col = feeds_col.child(card);
+        }
+
+        let mut items_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.));
+        let sel_label = self
+            .rss_selected
+            .and_then(|id| feeds.iter().find(|f| f.id == id))
+            .map(|f| rss_ui::feed_title(&f.name, &f.url))
+            .unwrap_or_else(|| "All feeds".to_string());
+        items_col = items_col.child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_faint)
+                .child(format!("ITEMS — {} ({})", sel_label, items.len())),
+        );
+        if items.is_empty() {
+            items_col = items_col.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.text_faint)
+                    .child(if self.rss_selected.is_some() {
+                        "No items recorded for this feed yet."
+                    } else {
+                        "No items recorded yet — add a feed and press Force poll."
+                    }),
+            );
+        }
+        for (idx, it) in items.iter().enumerate() {
+            let action = it.action.clone();
+            let active = rss_ui::action_is_active(&action);
+            let it_for_click = it.clone();
+            let mut row = div()
+                .id(("rss-item", idx))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.))
+                .p(px(10.))
+                .rounded(px(12.))
+                .bg(t.bg2)
+                .border_1()
+                .border_color(t.border)
+                .hover(|s| s.border_color(t.border_strong).bg(t.bg3))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .overflow_hidden()
+                                .child(if it.title.is_empty() { "(untitled)".to_string() } else { it.title.clone() }),
+                        )
+                        .child(div().text_size(px(11.)).text_color(t.text_faint).child(format!(
+                            "{}{}",
+                            it.pub_date.as_deref().map(|p| format!("{p} · ")).unwrap_or_default(),
+                            rss_ui::fmt_when(Some(it.seen_at), now)
+                        )))
+                        .when_some(it.action_detail.clone(), |d, det| {
+                            d.child(div().text_size(px(11.)).text_color(t.text_dim).child(det))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg3)
+                                .border_1()
+                                .border_color(if active { t.accent } else { t.border })
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active { t.accent } else { t.text_faint })
+                                .child(rss_ui::action_label(&action)),
+                        ),
+                );
+            // Play button for a non-torrent http(s) link.
+            let link = it.link.clone().unwrap_or_default();
+            let is_torrent = link.starts_with("magnet:") || link.to_ascii_lowercase().contains(".torrent");
+            if !link.is_empty() && !is_torrent && (link.starts_with("http://") || link.starts_with("https://")) {
+                let play = div()
+                    .id(("rss-play", idx))
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.bg3)
+                    .text_size(px(11.))
+                    .text_color(t.text)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.rss_play_item(it_for_click.clone(), cx)))
+                    .child("▶ Play");
+                row = row.child(play);
+            }
+            items_col = items_col.child(row);
+        }
+
+        let feeds_scroll = div()
+            .id("rss-feeds-scroll")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h(px(0.))
+            .child(feeds_col);
+        let items_scroll = div()
+            .id("rss-items-scroll")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h(px(0.))
+            .child(items_col);
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(16.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(feeds_scroll)
+                .child(items_scroll),
+        );
+        col.into_any_element()
+    }
+
     fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let map = match &self.settings_map {
@@ -16389,6 +17177,8 @@ impl AppView {
             self.render_calendar(cx)
         } else if page == "settings" {
             self.render_settings(window, cx)
+        } else if page == "rss" {
+            self.render_rss(window, cx)
         } else if page == "sources" {
             self.render_sources(window, cx)
         } else if page == "downloads" {
