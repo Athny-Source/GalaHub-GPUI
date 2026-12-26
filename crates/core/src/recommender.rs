@@ -169,6 +169,99 @@ pub fn tmdb_key(conn: &Connection) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Enrichment decision (pure — unit-tested). The recommender asks the model
+// every run; HOW a pick's poster + play target are obtained depends only on
+// whether a TMDB key is configured:
+//   * a TMDB key  -> today's TMDB-validated path (search/multi poster gate);
+//   * no TMDB key -> the NEPU-catalogue path: the app resolves each candidate
+//     title through the EXISTING NEPU resolver host (the same off-screen host
+//     the catalog/RELEASES use) and keeps the picks that are genuinely on NEPU
+//     or already in the library — dropping the rest honestly.
+// ---------------------------------------------------------------------------
+
+/// Which poster/play-target enrichment a run uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enrichment {
+    /// A TMDB key is configured — the TMDB-validated poster gate.
+    Tmdb,
+    /// No TMDB key — enrich picks through the NEPU catalogue.
+    Nepu,
+}
+
+/// Decide the enrichment path from the configured TMDB key. Pure.
+pub fn enrichment_for(tmdb_key: Option<&str>) -> Enrichment {
+    match tmdb_key {
+        Some(k) if !k.trim().is_empty() => Enrichment::Tmdb,
+        _ => Enrichment::Nepu,
+    }
+}
+
+/// One parsed model pick before any poster/play-target resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPick {
+    pub title: String,
+    pub reason: String,
+    /// The model's own `source` (`library` | `tmdb`). Re-mapped to a stored
+    /// source by [`pick_source`] once the pick is classified.
+    pub source: String,
+}
+
+/// The model's parsed picks PLUS the real inputs the app layer needs to
+/// classify them (the library titles already read for the prompt).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NepuPlan {
+    pub picks: Vec<ModelPick>,
+    pub library: Vec<String>,
+    /// Human label for the model that produced the picks (for
+    /// `recommend_model_used`).
+    pub model_used: String,
+}
+
+/// True when `title` matches a title the user already owns (fuzzy on normalised
+/// titles — containment either direction, the same rule as [`is_new_title`]).
+/// Pure. Used by the no-TMDB path to keep an owned title even when NEPU has no
+/// card for it.
+pub fn title_in_library(title: &str, library: &[String]) -> bool {
+    let n = norm_title(title);
+    if n.len() < 2 {
+        return false;
+    }
+    library.iter().any(|raw| {
+        let h = norm_title(raw);
+        h.len() >= 3 && (h == n || h.contains(&n) || n.contains(&h))
+    })
+}
+
+/// The `source` a no-TMDB pick is stored under, or `None` to drop it:
+///  * a title the user already owns stays `"library"`;
+///  * a title only found on NEPU becomes `"taste"` (never a false `"tmdb"`
+///    claim — nothing was TMDB-validated in this path);
+///  * a title that is neither owned nor on NEPU returns `None` — the honest
+///    "drop" decision the app reports in its status note.
+pub fn pick_source(in_library: bool, nepu_resolved: bool) -> Option<&'static str> {
+    if in_library {
+        Some("library")
+    } else if nepu_resolved {
+        Some("taste")
+    } else {
+        None
+    }
+}
+
+/// One row the no-TMDB (NEPU-enriched) path stores: the model's title/reason
+/// plus the real poster URL and play target the app layer resolved from NEPU
+/// (or, for an owned pick, the library's own row with no NEPU target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrichedRow {
+    pub title: String,
+    pub reason: String,
+    pub source: String,
+    pub poster: Option<String>,
+    pub play_url: Option<String>,
+    pub play_stream_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Model detection
 // ---------------------------------------------------------------------------
 
@@ -883,6 +976,72 @@ pub fn store_recommendations(
     Ok(())
 }
 
+/// Replace the model-generated rows with the NEPU-enriched `rows`, including
+/// each row's real `play_url` / `play_stream_id` and poster. `nepu-release` rows
+/// are kept (the release watcher owns those). Caps at [`MAX_RECS`]. Returns the
+/// number of rows written.
+pub fn store_enriched_recommendations(
+    conn: &Connection,
+    rows: &[EnrichedRow],
+    now: i64,
+) -> Result<usize, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("begin tx: {e}"))?;
+    tx.execute("DELETE FROM recommendations WHERE source <> 'nepu-release'", [])
+        .map_err(|e| format!("clear recommendations: {e}"))?;
+    let mut n = 0usize;
+    for r in rows.iter().take(MAX_RECS) {
+        tx.execute(
+            "INSERT INTO recommendations
+                 (title, reason, source, poster, created_at, play_url, play_stream_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                r.title,
+                r.reason,
+                r.source,
+                r.poster,
+                now,
+                r.play_url,
+                r.play_stream_id
+            ],
+        )
+        .map_err(|e| format!("insert enriched recommendation: {e}"))?;
+        n += 1;
+    }
+    tx.commit().map_err(|e| format!("commit: {e}"))?;
+    Ok(n)
+}
+
+/// Persist a no-TMDB (NEPU-enriched) run: write the surviving `rows` through the
+/// write gate + pre-write backup, stamp `recommend_last_run` / `recommend_model_used`
+/// on the same connection, and return the number of rows stored. Returns
+/// [`WRITES_DISABLED`] (storing nothing) when the gate is closed.
+pub fn save_enriched(
+    db_path: &Path,
+    gate: WriteGate,
+    model_used: &str,
+    rows: &[EnrichedRow],
+    now: i64,
+) -> Result<usize, String> {
+    if !gate.is_allowed() {
+        return Err(WRITES_DISABLED.to_string());
+    }
+    let (conn, _backup) = writes::open_write_session(db_path, gate, now).map_err(|e| e.to_string())?;
+    let n = store_enriched_recommendations(&conn, rows, now)?;
+    set_setting(&conn, "recommend_last_run", &now.to_string(), now)?;
+    set_setting(&conn, "recommend_model_used", model_used, now)?;
+    Ok(n)
+}
+
+/// The stored `nepu-release` recommendation rows (the watcher's real NEPU
+/// new-release picks), newest first. Used by the no-TMDB Calendar to list the
+/// real "on NEPU now" picks. Missing table -> empty.
+pub fn nepu_release_rows(conn: &Connection) -> Result<Vec<Recommendation>, String> {
+    let all = list_recommendations_raw(conn)?;
+    Ok(all.into_iter().filter(|r| r.source == "nepu-release").collect())
+}
+
 /// Record a dismissal so the title is excluded from every future ranking. Keyed
 /// on the same normalised title the ranking/dedupe uses (`pick_key`). Idempotent.
 pub fn dismiss_recommendation(conn: &Connection, title: &str, now: i64) -> Result<(), String> {
@@ -1025,6 +1184,100 @@ pub fn add_nepu_release(
 }
 
 // ---------------------------------------------------------------------------
+// Model call (shared by the TMDB path in `run_inner` and the no-TMDB `refresh_plan`)
+// ---------------------------------------------------------------------------
+
+/// Ask the best available model: a local llama-server when one answers, else the
+/// OpenRouter fallback (only when `has_openrouter`). Returns `(raw_text, label)`.
+/// Extracted so the TMDB-validated path and the no-TMDB NEPU plan share exactly
+/// the same model selection + error text.
+fn run_model(
+    read: &Connection,
+    llama: Option<&str>,
+    has_openrouter: bool,
+    system: &str,
+    user: &str,
+) -> Result<(String, String), String> {
+    match llama {
+        Some(base) => match chat_llama(base, system, user) {
+            Ok(t) => Ok((t, format!("llama-server ({base})"))),
+            Err(e) => {
+                if has_openrouter {
+                    let key = openrouter_key(read).ok_or_else(|| {
+                        "OpenRouter key vanished between probe and call".to_string()
+                    })?;
+                    match chat_openrouter(&key, system, user) {
+                        Ok(t) => Ok((t, format!("openrouter ({OPENROUTER_MODEL})"))),
+                        Err(eo) => Err(format!(
+                            "llama-server failed: {e}; OpenRouter fallback failed: {eo}"
+                        )),
+                    }
+                } else {
+                    Err(e)
+                }
+            }
+        },
+        None => {
+            let key = openrouter_key(read)
+                .ok_or_else(|| "no OpenRouter API key configured".to_string())?;
+            Ok((
+                chat_openrouter(&key, system, user)?,
+                format!("openrouter ({OPENROUTER_MODEL})"),
+            ))
+        }
+    }
+}
+
+/// The no-TMDB plan: run the model (grounded on real watch history + library),
+/// parse the JSON picks and return them for the app layer to enrich through the
+/// NEPU resolver. NOTHING is stored here and no TMDB key is required — the app
+/// stores the surviving picks via [`save_enriched`]. Errors honestly (and stores
+/// nothing) when the write gate is closed, no model is reachable, the inputs are
+/// empty, or the model returned no parseable picks.
+///
+/// Uses the manual REFRESH semantics: OpenRouter is allowed as a fallback
+/// (unlike [`refresh_local`], which is the paid-model-free idle path).
+pub fn refresh_plan(db_path: &Path, gate: WriteGate) -> Result<NepuPlan, String> {
+    if !gate.is_allowed() {
+        return Err(WRITES_DISABLED.to_string());
+    }
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("a recommendation run is already in progress".to_string());
+    }
+    let result = plan_inner(db_path);
+    RUNNING.store(false, Ordering::SeqCst);
+    result
+}
+
+fn plan_inner(db_path: &Path) -> Result<NepuPlan, String> {
+    let read = crate::db::open_read_only(db_path).map_err(|e| e.to_string())?;
+    let llama = detect_llama();
+    let has_openrouter = openrouter_configured(&read);
+    check_model(llama.as_deref(), has_openrouter)?;
+
+    let (history, library) = read_inputs(&read)?;
+    check_inputs(&history, &library)?;
+
+    // No TMDB seed in this path: the candidates come from the model alone, then
+    // each title is resolved through NEPU by the app.
+    let (system, user) = build_prompt(&history, &library, &[]);
+    let (raw, used) = run_model(&read, llama.as_deref(), has_openrouter, &system, &user)?;
+
+    let recs = parse_recommendations(&raw);
+    if recs.is_empty() {
+        return Err(format!(
+            "model returned no parseable recommendations: {}",
+            short(&raw)
+        ));
+    }
+    let picks = recs
+        .into_iter()
+        .map(|(title, reason, source)| ModelPick { title, reason, source })
+        .collect();
+    Ok(NepuPlan { picks, library, model_used: used })
+}
+
+// ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
 
@@ -1102,36 +1355,7 @@ fn run_inner(
     let (system, user) = build_prompt(&history, &library, &candidates);
 
     // Preferred model = local llama-server; fall back to OpenRouter.
-    let (raw, used) = match &llama {
-        Some(base) => match chat_llama(base, &system, &user) {
-            Ok(t) => (t, format!("llama-server ({base})")),
-            Err(e) => {
-                if has_openrouter {
-                    let key = openrouter_key(&read).ok_or_else(|| {
-                        "OpenRouter key vanished between probe and call".to_string()
-                    })?;
-                    match chat_openrouter(&key, &system, &user) {
-                        Ok(t) => (t, format!("openrouter ({OPENROUTER_MODEL})")),
-                        Err(eo) => {
-                            return Err(format!(
-                                "llama-server failed: {e}; OpenRouter fallback failed: {eo}"
-                            ))
-                        }
-                    }
-                } else {
-                    return Err(e);
-                }
-            }
-        },
-        None => {
-            let key = openrouter_key(&read)
-                .ok_or_else(|| "no OpenRouter API key configured".to_string())?;
-            (
-                chat_openrouter(&key, &system, &user)?,
-                format!("openrouter ({OPENROUTER_MODEL})"),
-            )
-        }
-    };
+    let (raw, used) = run_model(&read, llama.as_deref(), has_openrouter, &system, &user)?;
 
     let recs = parse_recommendations(&raw);
     if recs.is_empty() {
@@ -1143,9 +1367,12 @@ fn run_inner(
 
     // Hard gate: every pick must resolve to a real TMDB movie/TV title WITH a
     // poster. This is what enforces "TV & movies only" and "each card shows a
-    // real poster".
+    // real poster". The manual REFRESH button never reaches here without a key
+    // (it routes to the NEPU envelope instead); only the idle auto-refresh —
+    // which has no UI window to run the NEPU host — lands on this honest error.
     let key = tmdb_key(&read).ok_or_else(|| {
-        "a TMDB API key is required to fetch recommendation posters — add one in Settings"
+        "idle auto-refresh needs a TMDB API key to fetch posters — press REFRESH to \
+         enrich picks through NEPU instead (no TMDB key required)"
             .to_string()
     })?;
     let cli = client()?;
@@ -1407,6 +1634,161 @@ mod tests {
         assert_eq!(source_priority("tmdb"), 2);
         assert_eq!(source_priority("library"), 1);
         assert_eq!(source_priority("taste"), 0);
+    }
+
+    // ── no-TMDB decision path (pure) ─────────────────────────────────────
+
+    #[test]
+    fn enrichment_is_nepu_without_a_tmdb_key() {
+        assert_eq!(enrichment_for(None), Enrichment::Nepu);
+        assert_eq!(enrichment_for(Some("")), Enrichment::Nepu);
+        assert_eq!(enrichment_for(Some("   ")), Enrichment::Nepu);
+        assert_eq!(enrichment_for(Some("tmdb-key-123")), Enrichment::Tmdb);
+    }
+
+    #[test]
+    fn title_in_library_matches_owned_titles_fuzzily() {
+        let lib = vec!["Dune 2021".to_string(), "Hospital Playlist S01E01.mkv".to_string()];
+        assert!(title_in_library("Dune", &lib));
+        assert!(title_in_library("Hospital Playlist", &lib));
+        assert!(!title_in_library("Severance", &lib));
+        // Empty / too-short titles never match.
+        assert!(!title_in_library("", &lib));
+        assert!(!title_in_library("D", &lib));
+        assert!(!title_in_library("Dune", &[]));
+    }
+
+    #[test]
+    fn pick_source_keeps_owned_drops_unresolved() {
+        // Owned title -> library (regardless of NEPU).
+        assert_eq!(pick_source(true, false), Some("library"));
+        assert_eq!(pick_source(true, true), Some("library"));
+        // Only on NEPU -> taste (never a false tmdb claim).
+        assert_eq!(pick_source(false, true), Some("taste"));
+        // Neither owned nor on NEPU -> drop.
+        assert_eq!(pick_source(false, false), None);
+    }
+
+    #[test]
+    fn parsed_picks_map_into_model_picks() {
+        let out = parse_recommendations(
+            r#"[{"title":"Dune","reason":"you liked sci-fi","source":"tmdb"}]"#,
+        );
+        let pick = ModelPick {
+            title: out[0].0.clone(),
+            reason: out[0].1.clone(),
+            source: out[0].2.clone(),
+        };
+        assert_eq!(pick.title, "Dune");
+        assert_eq!(pick.source, "tmdb");
+    }
+
+    #[test]
+    fn store_enriched_writes_play_targets_and_keeps_nepu_release() {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c);
+        add_nepu_release(&c, "New on NEPU", "release", None, "https://nepu/x", "42", 10).unwrap();
+        let rows = vec![
+            EnrichedRow {
+                title: "Dune".into(),
+                reason: "sci-fi".into(),
+                source: "taste".into(),
+                poster: Some("https://nepu/p/dune.jpg".into()),
+                play_url: Some("https://nepu/movie/dune".into()),
+                play_stream_id: Some("7".into()),
+            },
+            EnrichedRow {
+                title: "Owned Film".into(),
+                reason: "you own it".into(),
+                source: "library".into(),
+                poster: None,
+                play_url: None,
+                play_stream_id: None,
+            },
+        ];
+        assert_eq!(store_enriched_recommendations(&c, &rows, 100).unwrap(), 2);
+        let all = list_recommendations_raw(&c).unwrap();
+        // 3 rows: the 2 enriched + the surviving nepu-release.
+        assert_eq!(all.len(), 3);
+        let dune = all.iter().find(|r| r.title == "Dune").unwrap();
+        assert_eq!(dune.source, "taste");
+        assert_eq!(dune.poster.as_deref(), Some("https://nepu/p/dune.jpg"));
+        assert_eq!(dune.play_url.as_deref(), Some("https://nepu/movie/dune"));
+        assert_eq!(dune.play_stream_id.as_deref(), Some("7"));
+        assert!(all.iter().any(|r| r.title == "New on NEPU" && r.source == "nepu-release"));
+
+        // A second run replaces the enriched rows but keeps nepu-release.
+        let rows2 = vec![EnrichedRow {
+            title: "Severance".into(),
+            reason: "new".into(),
+            source: "taste".into(),
+            poster: None,
+            play_url: Some("https://nepu/movie/sev".into()),
+            play_stream_id: None,
+        }];
+        assert_eq!(store_enriched_recommendations(&c, &rows2, 200).unwrap(), 1);
+        let all = list_recommendations_raw(&c).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|r| r.title == "New on NEPU"));
+        assert!(all.iter().any(|r| r.title == "Severance" && r.play_stream_id.is_none()));
+        assert!(!all.iter().any(|r| r.title == "Dune"));
+    }
+
+    #[test]
+    fn store_enriched_caps_at_max_recs() {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c);
+        let rows: Vec<EnrichedRow> = (0..20)
+            .map(|i| EnrichedRow {
+                title: format!("T{i}"),
+                reason: "r".into(),
+                source: "taste".into(),
+                poster: None,
+                play_url: None,
+                play_stream_id: None,
+            })
+            .collect();
+        assert_eq!(store_enriched_recommendations(&c, &rows, 1).unwrap(), MAX_RECS);
+        assert_eq!(stored_count(&c), MAX_RECS as i64);
+    }
+
+    #[test]
+    fn nepu_release_rows_filters_by_source() {
+        let c = Connection::open_in_memory().unwrap();
+        schema(&c);
+        store_enriched_recommendations(
+            &c,
+            &[EnrichedRow {
+                title: "Model Pick".into(),
+                reason: "r".into(),
+                source: "taste".into(),
+                poster: None,
+                play_url: None,
+                play_stream_id: None,
+            }],
+            5,
+        )
+        .unwrap();
+        add_nepu_release(&c, "On NEPU", "release", None, "https://nepu/1", "9", 6).unwrap();
+        let rows = nepu_release_rows(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "On NEPU");
+        assert_eq!(rows[0].play_url.as_deref(), Some("https://nepu/1"));
+    }
+
+    #[test]
+    fn refresh_plan_and_save_enriched_are_honest_when_gate_closed() {
+        let e = refresh_plan(Path::new("/nonexistent/hub.db"), WriteGate::Disabled).unwrap_err();
+        assert_eq!(e, WRITES_DISABLED);
+        let e = save_enriched(
+            Path::new("/nonexistent/hub.db"),
+            WriteGate::Disabled,
+            "llama-server",
+            &[],
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(e, WRITES_DISABLED);
     }
 
     // ── dismissal filtering ──────────────────────────────────────────────
