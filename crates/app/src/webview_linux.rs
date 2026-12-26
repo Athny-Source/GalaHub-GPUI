@@ -188,11 +188,15 @@ fn spawn_browser() -> Result<BrowserProc, String> {
     let _ = std::fs::remove_file(profile.join("SingletonCookie"));
 
     let port = free_port()?;
+    let t0 = Instant::now();
     // First try with the browser sandbox; if DevTools never comes up (some
     // distros/the installed fork cannot sandbox), retry once with `--no-sandbox`.
     let mut child = launch(&bin, port, &profile, false)?;
     match wait_devtools(port, BROWSER_READY_TIMEOUT) {
-        Ok(()) => Ok(BrowserProc { port, child: Some(child) }),
+        Ok(()) => {
+            eprintln!("[webview-linux] browser ready in {:.2}s (port {port})", t0.elapsed().as_secs_f64());
+            Ok(BrowserProc { port, child: Some(child) })
+        }
         Err(first) => {
             let _ = child.kill();
             let _ = child.wait();

@@ -1346,7 +1346,14 @@ impl ResolverService {
             .as_mut()
             .ok_or_else(|| "nepu: no page host configured".to_string())?;
         let mut nh = NepuHost::new(host.as_mut());
-        nepu::browse_with(&mut nh, &url, &to)
+        let t0 = std::time::Instant::now();
+        let r = nepu::browse_with(&mut nh, &url, &to);
+        eprintln!(
+            "[resolve] nepu browse {} in {:.2}s",
+            if r.is_ok() { "ok" } else { "failed" },
+            t0.elapsed().as_secs_f64()
+        );
+        r
     }
 
     /// Resolve a playable NEPU stream starting from a known page URL (a catalog

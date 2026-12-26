@@ -17,11 +17,11 @@ use crate::discover::quality_pill;
 use crate::library;
 
 /// TV page wall columns (I1 concept: 5-col).
-pub const TV_COLS: usize = 5;
+pub const TV_COLS: usize = 6;
 /// Anime page wall columns (I2 concept: dense 6-col).
 pub const ANIME_COLS: usize = 6;
 /// Movies (Discover) catalog wall columns — same density as the Discover wall.
-pub const MOVIE_COLS: usize = 5;
+pub const MOVIE_COLS: usize = 6;
 
 /// TV tab chips (I1 concept: Series first). Unwatched comes from real
 /// `watch_history` progress.
@@ -200,6 +200,6 @@ mod tests {
         assert_eq!(anime_badge(&film), "4K");
         assert_eq!(anime_badge(&series), "ANIME");
         assert_eq!(ANIME_COLS, 6);
-        assert_eq!(TV_COLS, 5);
+        assert_eq!(TV_COLS, 6);
     }
 }

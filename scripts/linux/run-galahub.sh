@@ -114,6 +114,14 @@ fi
 export WINIT_UNIX_BACKEND="${WINIT_UNIX_BACKEND:-x11}"
 
 # --------------------------------------------------------------------------
+# 3b. Enable hub.db writes by default (settings, tracking, playlists, the
+#     recommender, IPTV playlists, RSS feeds, auto-download). The write gate is
+#     a Linux-port safety switch; on the owner's desktop it should be on unless
+#     explicitly overridden with GALAHUB_ALLOW_WRITES=0.
+# --------------------------------------------------------------------------
+export GALAHUB_ALLOW_WRITES="${GALAHUB_ALLOW_WRITES:-1}"
+
+# --------------------------------------------------------------------------
 # 4. Locate the binary.
 # --------------------------------------------------------------------------
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
