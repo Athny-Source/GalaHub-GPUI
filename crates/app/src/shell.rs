@@ -11412,7 +11412,6 @@ impl AppView {
             .min_h(px(0.))
             .gap(px(10.))
             .child(self.page_heading("Discover", Some(sub)))
-            .child(self.render_discover_tabs(cx))
             .child(sources)
             .child(self.render_catalog_search_box(window, cx))
             .child(col)
