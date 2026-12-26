@@ -236,6 +236,30 @@ pub fn rec_status_line(status: Option<&RecommendStatus>) -> Option<String> {
     })
 }
 
+/// The Home note after a pick is dismissed ("× Not interested"). Reference
+/// `Dismissed “title”` — states exactly what happened, nothing more.
+pub fn dismiss_note(title: &str) -> String {
+    format!("Dismissed “{title}” — it won't appear in future picks.")
+}
+
+/// The Home note after every dismissal is cleared.
+pub fn restore_note() -> String {
+    "Restored dismissed picks.".to_string()
+}
+
+/// The section-header link label for the dismissed-picks restore control:
+/// `Some("Restore dismissed (N)")` when any dismissal exists, else `None`.
+pub fn dismissed_link_label(count: usize) -> Option<String> {
+    (count > 0).then(|| format!("Restore dismissed ({count})"))
+}
+
+/// The Home note after an idle auto-refresh stored `n` picks. The count is a
+/// real stored-row count from the finished run (never a guess).
+pub fn auto_refresh_note(n: usize) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("Auto-refreshed while idle (local model) — {n} pick{plural} stored.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +465,28 @@ mod tests {
         assert_eq!(
             rec_status_line(Some(&s)).unwrap(),
             "Recommender: last run 2023-11-14 · unknown model · OpenRouter key set (no llama-server) · 3 pick(s) stored"
+        );
+    }
+
+    #[test]
+    fn dismiss_restore_and_auto_notes_are_honest() {
+        assert_eq!(
+            dismiss_note("Dune"),
+            "Dismissed “Dune” — it won't appear in future picks."
+        );
+        assert_eq!(restore_note(), "Restored dismissed picks.");
+        // The restore link only shows when dismissals actually exist.
+        assert_eq!(dismissed_link_label(0), None);
+        assert_eq!(dismissed_link_label(1).unwrap(), "Restore dismissed (1)");
+        assert_eq!(dismissed_link_label(7).unwrap(), "Restore dismissed (7)");
+        // The auto-refresh note carries the real stored pick count.
+        assert_eq!(
+            auto_refresh_note(1),
+            "Auto-refreshed while idle (local model) — 1 pick stored."
+        );
+        assert_eq!(
+            auto_refresh_note(5),
+            "Auto-refreshed while idle (local model) — 5 picks stored."
         );
     }
 }

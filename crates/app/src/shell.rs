@@ -695,6 +695,16 @@ pub struct AppView {
     rec_note: Option<String>,
     /// Whether a background recommender refresh is in flight (guards a dup click).
     rec_refreshing: bool,
+    /// Whether the idle auto-refresh timer is running (started once from the
+    /// shell; it lives for the whole app session).
+    auto_refresh_timer_started: bool,
+    /// Epoch seconds of the last playback activity — the idle clock the auto
+    /// refresh measures its 30-min no-playback window against. Seeded at startup
+    /// and refreshed while a player is genuinely active.
+    rec_last_active: i64,
+    /// Number of titles currently in `dismissed_recommendations` (drives the
+    /// "Restore dismissed (N)" link). Refreshed with every `load()`.
+    dismissed_count: usize,
     /// Real unfinished `watch_history` rows, newest per path (Home).
     continue_rows: Result<Vec<HistoryEntry>, String>,
     /// Real `source_speed` rows for the Discover lane pane (empty when the
@@ -1148,6 +1158,9 @@ impl AppView {
             rec_status: None,
             rec_note: None,
             rec_refreshing: false,
+            auto_refresh_timer_started: false,
+            rec_last_active: writes::now_unix(),
+            dismissed_count: 0,
             continue_rows: Ok(Vec::new()),
             speeds: Ok(Vec::new()),
             discover_chip: DiscoverChip::Movie,
@@ -1316,6 +1329,7 @@ impl AppView {
         view.ensure_release_posters(cx);
         view.ensure_library_posters(cx);
         view.ensure_rec_status(cx);
+        view.ensure_auto_refresh_timer(cx);
         view
     }
 
@@ -1501,8 +1515,33 @@ impl AppView {
                         self.progress.clear();
                     }
                 }
-                self.rec = db::top_recommendation(&conn).map_err(|e| e.to_string());
-                self.recs = db::recommendations(&conn).map_err(|e| e.to_string());
+                // Home picks: the SAME ranked/deduped/new-first/dismissal-filtered
+                // list the reference renders (`recommender::rank_picks`), capped
+                // at `MAX_PICKS`. A dismissed title is gone here and everywhere.
+                match db::recommendations(&conn) {
+                    Ok(raw) => {
+                        let (watched, owned) = recommender::read_seen_sets(&conn);
+                        let dismissed = recommender::read_dismissed_keys(&conn);
+                        self.dismissed_count = dismissed.len();
+                        self.recs = Ok(recommender::rank_picks(
+                            raw,
+                            &watched,
+                            &owned,
+                            &dismissed,
+                            recommender::MAX_PICKS,
+                        ));
+                    }
+                    Err(e) => {
+                        self.recs = Err(e.to_string());
+                        self.dismissed_count = 0;
+                    }
+                }
+                // The Spotlight hero fallback is the first ranked pick (never a
+                // dismissed one); the raw error is kept for the honest error card.
+                self.rec = match &self.recs {
+                    Ok(v) => Ok(v.first().cloned()),
+                    Err(e) => Err(e.clone()),
+                };
                 self.continue_rows = db::continue_watching(&conn, 12).map_err(|e| e.to_string());
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
                 self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
@@ -1553,6 +1592,7 @@ impl AppView {
                 self.progress.clear();
                 self.rec = Err(e.clone());
                 self.recs = Err(e.clone());
+                self.dismissed_count = 0;
                 self.continue_rows = Err(e.clone());
                 self.speeds = Err(e.clone());
                 self.watchlist = Err(e.clone());
@@ -1662,6 +1702,217 @@ impl AppView {
         cx.notify();
     }
 
+    /// Dismiss one Home pick ("× Not interested"): persist the dismissal through
+    /// the write gate on a background thread (the same gate + pre-write backup
+    /// path REFRESH uses), then reload so the pick disappears. A closed gate or an
+    /// empty title surface an honest note; nothing is written.
+    fn dismiss_pick(&mut self, title: String, cx: &mut Context<Self>) {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let dbp = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.rec_note = Some(format!("Dismiss: nothing saved — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            self.rec_note = Some(recommender::WRITES_DISABLED.to_string());
+            cx.notify();
+            return;
+        }
+        self.rec_note = Some(format!("Dismissing “{title}”…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = cx
+                .background_spawn(async move {
+                    let now = writes::now_unix();
+                    let (conn, _backup) =
+                        writes::open_write_session(&dbp, gate, now).map_err(|e| e.to_string())?;
+                    recommender::dismiss_recommendation(&conn, &title, now)?;
+                    Ok::<String, String>(title)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| view.dismiss_finished(out, cx));
+        })
+        .detach();
+    }
+
+    /// Apply a finished dismissal: reload the ranked picks (the title is now
+    /// filtered out everywhere) and set the honest note.
+    fn dismiss_finished(&mut self, out: Result<String, String>, cx: &mut Context<Self>) {
+        match out {
+            Ok(title) => {
+                self.rec_note = Some(home::dismiss_note(&title));
+                self.hero_slide = 0;
+                self.load();
+            }
+            Err(e) => {
+                self.rec_note = Some(format!("Dismiss: nothing saved — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Bring every dismissed pick back ("Restore dismissed (N)"): clear the
+    /// `dismissed_recommendations` rows through the write gate on a background
+    /// thread, then reload so the picks return.
+    fn restore_dismissed(&mut self, cx: &mut Context<Self>) {
+        let dbp = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.rec_note = Some(format!("Restore: nothing saved — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            self.rec_note = Some(recommender::WRITES_DISABLED.to_string());
+            cx.notify();
+            return;
+        }
+        self.rec_note = Some("Restoring dismissed picks…".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = cx
+                .background_spawn(async move {
+                    let now = writes::now_unix();
+                    let (conn, _backup) =
+                        writes::open_write_session(&dbp, gate, now).map_err(|e| e.to_string())?;
+                    recommender::clear_dismissals(&conn)?;
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| view.restore_finished(out, cx));
+        })
+        .detach();
+    }
+
+    /// Apply a finished restore: reload so the dismissed picks return.
+    fn restore_finished(&mut self, out: Result<(), String>, cx: &mut Context<Self>) {
+        match out {
+            Ok(()) => {
+                self.rec_note = Some(home::restore_note());
+                self.hero_slide = 0;
+                self.load();
+            }
+            Err(e) => {
+                self.rec_note = Some(format!("Restore: nothing saved — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Start the idle auto-refresh timer once (it lives for the whole app
+    /// session): every [`recommender::AUTO_REFRESH_POLL_SECS`] it re-checks the
+    /// idle condition and, when a LOCAL llama-server answers, runs
+    /// [`recommender::refresh_local`] off the UI thread. It NEVER uses OpenRouter.
+    fn ensure_auto_refresh_timer(&mut self, cx: &mut Context<Self>) {
+        if self.auto_refresh_timer_started {
+            return;
+        }
+        self.auto_refresh_timer_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(recommender::AUTO_REFRESH_POLL_SECS))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.auto_refresh_tick(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One idle auto-refresh poll on the main thread. Cheap local guards first,
+    /// then the blocking llama-server probe + the run go OFF the UI thread.
+    /// Always returns `true` (the timer lives for the whole session).
+    fn auto_refresh_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        // Never overlap a manual refresh; the core `RUNNING` guard covers any
+        // remaining race.
+        if self.rec_refreshing {
+            return true;
+        }
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            return true; // a run could store nothing anyway
+        }
+        let now = writes::now_unix();
+        let last_run = self.rec_status.as_ref().map(|s| s.last_run).unwrap_or(0);
+        let last_active = self.rec_last_active;
+        // Cheap local pre-check (no network): only probe the llama ports when the
+        // idle + interval windows already pass with what we know. The real gate
+        // re-runs with the actual probe result in the background.
+        if !recommender::should_auto_refresh(now, last_run, last_active, true) {
+            return true;
+        }
+        let Ok(dbp) = paths::default_db_path() else {
+            return true;
+        };
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let llama = recommender::probe_llama();
+                let db_last_run = recommender::last_run_secs(&dbp).unwrap_or(last_run);
+                if recommender::should_auto_refresh(now, db_last_run, last_active, llama.is_some()) {
+                    let res = recommender::refresh_local(&dbp, gate);
+                    let status = recommender::status(&dbp).ok();
+                    Some((res, status))
+                } else {
+                    None
+                }
+            });
+            let out = work.await;
+            let _ = this.update(cx, |view, cx| view.auto_refresh_finished(out, cx));
+        })
+        .detach();
+        true
+    }
+
+    /// Apply a finished idle auto-refresh. `None` means the window was not met or
+    /// no llama-server answered — nothing happened, so no note. A run that raced
+    /// a manual REFRESH leaves the manual note/status alone.
+    fn auto_refresh_finished(
+        &mut self,
+        out: Option<(
+            Result<Vec<Recommendation>, String>,
+            Option<recommender::RecommendStatus>,
+        )>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((res, status)) = out else {
+            return;
+        };
+        if self.rec_refreshing {
+            return; // a manual run owns the note/status line right now
+        }
+        if let Some(s) = status {
+            self.rec_status = Some(s);
+        }
+        match res {
+            Ok(picks) => {
+                self.rec_note = Some(home::auto_refresh_note(picks.len()));
+                self.hero_slide = 0;
+                self.load();
+            }
+            Err(e) if e.contains("already in progress") => {
+                // A manual run won the race; leave its status alone.
+            }
+            Err(e) => {
+                self.rec_note = Some(format!("Auto-refresh: nothing stored — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
     /// The honest status line for the Home status area: last run, model used, and
     /// the live model availability (a real llama-server probe + the OpenRouter
     /// setting). Delegates the formatting to the pure [`home::rec_status_line`];
@@ -1707,26 +1958,39 @@ impl AppView {
     fn picked_section(&self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let line = self.rec_note.clone().or_else(|| self.rec_status_line());
+        let mut head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .child("PICKED FOR YOU"),
+            )
+            .child(self.rec_refresh_button(cx));
+        // "Restore dismissed (N)" — shown only while real dismissals exist.
+        if let Some(label) = home::dismissed_link_label(self.dismissed_count) {
+            head = head.child(
+                div()
+                    .id("picked-restore")
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.restore_dismissed(cx)))
+                    .child(label),
+            );
+        }
         let mut col = div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .w(relative(1.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_TAG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_dim)
-                            .child("PICKED FOR YOU"),
-                    )
-                    .child(self.rec_refresh_button(cx)),
-            );
+            .child(head);
         if let Some(note) = line {
             col = col.child(
                 div()
@@ -2311,6 +2575,8 @@ impl AppView {
             return;
         }
         self.player_label = label;
+        // The recommender's idle clock: a playback request counts as activity.
+        self.rec_last_active = writes::now_unix();
         let exe = player_bar::mpv_exe_path();
         if !exe.is_file() {
             if let Some(mut s) = self.player.take() {
@@ -4539,6 +4805,9 @@ impl AppView {
                 self.player_playing = now;
                 if now {
                     self.player_idle_ticks = 0;
+                    // Playing = active: keep the recommender's idle clock fresh so
+                    // an auto-refresh never fires mid-playback.
+                    self.rec_last_active = writes::now_unix();
                 } else {
                     self.player_idle_ticks = self.player_idle_ticks.saturating_add(1);
                 }
@@ -7926,10 +8195,14 @@ impl AppView {
         // from each row's `poster` TMDB URL (gradient tile when a poster is not
         // yet on disk). A card hover shows the ▶ PLAY / ⤓ overlay.
         let picked: AnyElement = match &self.recs {
-            Ok(recs) if recs.is_empty() => self.home_empty_card(
-                "",
-                "No picks stored yet. Press REFRESH to ask the model for suggestions grounded in your real watch history and library.",
-            ),
+            Ok(recs) if recs.is_empty() => {
+                let msg = if self.dismissed_count > 0 {
+                    "No picks right now — press REFRESH to ask the model, or use “Restore dismissed” above to bring picks back."
+                } else {
+                    "No picks stored yet. Press REFRESH to ask the model for suggestions grounded in your real watch history and library."
+                };
+                self.home_empty_card("", msg)
+            }
             Ok(recs) => {
                 let mut row = div().flex().flex_row().gap(px(12.)).w(relative(1.));
                 for (i, r) in recs.iter().take(PICKS_PER_ROW).cloned().enumerate() {
@@ -8044,6 +8317,34 @@ impl AppView {
                                             .line_clamp(2)
                                             .child(r.reason.clone()),
                                     ),
+                            )
+                            // Per-pick "× Not interested" (reference dismiss): a
+                            // gated hub.db write off the UI thread, then the pick
+                            // disappears from every ranking. stop_propagation keeps
+                            // the card's own play click from also firing.
+                            .child(
+                                div().flex().flex_row().child(
+                                    div()
+                                        .id(("pick-dismiss", i))
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(px(theme::TEXT_TAG))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_dim)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.bg4).text_color(t.accent))
+                                        .on_click({
+                                            let dt = r.title.clone();
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.dismiss_pick(dt.clone(), cx);
+                                            })
+                                        })
+                                        .child("× Not interested"),
+                                ),
                             ),
                     );
                 }
