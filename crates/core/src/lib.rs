@@ -22,6 +22,7 @@ pub mod nepu;
 pub mod organize;
 pub mod paths;
 pub mod player;
+pub mod playlists;
 pub mod plutotv;
 pub mod poster_store;
 pub mod posters;

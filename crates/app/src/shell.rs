@@ -33,6 +33,7 @@ use galahub_core::mpv_window::{self, MpvWindow};
 use galahub_core::nepu;
 use galahub_core::paths;
 use galahub_core::player::{PlayerSession, PlayState};
+use galahub_core::playlists;
 use galahub_core::plutotv;
 use galahub_core::posters;
 use galahub_core::poster_store;
@@ -44,7 +45,7 @@ use galahub_core::twitch;
 use galahub_core::writes;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    AnyElement, AppContext as _, Context, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Render,
     ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement as _,
     Styled, StyledImage as _, Window, div, img, linear_color_stop, linear_gradient, px, relative,
@@ -72,6 +73,7 @@ use crate::iptv_ui::{self, IptvView};
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::player_bar;
 use crate::player_bar::{ControlAction, MpvCtl};
+use crate::playlists_ui::{self, LibraryTab, PlaylistField};
 use crate::prefs::Prefs;
 use crate::theme::{self, Theme};
 use crate::twitch_ui::{self, DiscoverTab};
@@ -1049,6 +1051,29 @@ pub struct AppView {
     hub_note: Option<String>,
     /// Whether the NEPU hearted-release check is running (guards a re-click).
     hub_check_running: bool,
+    // ── Playlists tab (Library page, parity with reference Playlists.tsx) ──
+    /// Library page sub-tab: the poster wall or the Playlists tab.
+    lib_tab: LibraryTab,
+    /// Read-only `playlists` rows (each with its item count) or the read error.
+    playlists: Result<Vec<playlists::Playlist>, String>,
+    /// Selected playlist id in the Playlists tab (None = none selected).
+    playlist_sel: Option<i64>,
+    /// The selected playlist's items (refreshed on select and after a write).
+    playlist_items: Vec<playlists::PlaylistItem>,
+    /// New-playlist name buffer + focus.
+    playlist_new: String,
+    playlist_new_focus: FocusHandle,
+    /// Add-path/URL buffer + focus for the selected playlist.
+    playlist_add: String,
+    playlist_add_focus: FocusHandle,
+    /// Import-file path buffer + focus.
+    playlist_import: String,
+    playlist_import_focus: FocusHandle,
+    /// Export-path buffer + focus (blank = default location).
+    playlist_export: String,
+    playlist_export_focus: FocusHandle,
+    /// Honest note from a Playlists-tab action (write gate, result, error).
+    playlist_note: Option<String>,
 }
 
 
@@ -1119,6 +1144,10 @@ impl AppView {
         let resolver_focus = cx.focus_handle();
         let downloads_url_focus = cx.focus_handle();
         let catalog_query_focus = cx.focus_handle();
+        let playlist_new_focus = cx.focus_handle();
+        let playlist_add_focus = cx.focus_handle();
+        let playlist_import_focus = cx.focus_handle();
+        let playlist_export_focus = cx.focus_handle();
         // Wave 2b: load the GPUI prefs store and apply the persisted theme
         // process-wide before the first paint (the shell's `theme` mirrors it).
         let prefs = Prefs::load();
@@ -1310,6 +1339,19 @@ impl AppView {
             hub_media_loading: false,
             hub_note: None,
             hub_check_running: false,
+            lib_tab: LibraryTab::Library,
+            playlists: Ok(Vec::new()),
+            playlist_sel: None,
+            playlist_items: Vec::new(),
+            playlist_new: String::new(),
+            playlist_new_focus,
+            playlist_add: String::new(),
+            playlist_add_focus,
+            playlist_import: String::new(),
+            playlist_import_focus,
+            playlist_export: String::new(),
+            playlist_export_focus,
+            playlist_note: None,
         };
         view.load();
         view.ensure_posters(cx);
@@ -1522,6 +1564,13 @@ impl AppView {
                     .map(|p| p.items)
                     .unwrap_or_default();
                 self.twitch_favs = twitch::twitch_list_favorites(&conn).map_err(|e| e.to_string());
+                // Playlists tab: real rows (each with its item count) + the
+                // selected playlist's items (empty when none selected).
+                self.playlists = playlists::list_playlists(&conn).map_err(|e| e.to_string());
+                self.playlist_items = match self.playlist_sel {
+                    Some(id) => playlists::list_playlist_items(&conn, id).unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 // Prefer the arbitration reader; fall back to the read-only-safe
                 // `db::source_speeds` when the `source_speed` table is absent
                 // (load_all's `ensure_schema` cannot create it on a read-only db).
@@ -1549,6 +1598,8 @@ impl AppView {
                 self.iptv_fav_groups.clear();
                 self.iptv_fav_channels.clear();
                 self.twitch_favs = Err(e.clone());
+                self.playlists = Err(e.clone());
+                self.playlist_items.clear();
                 self.library = Err(e.clone());
                 self.progress.clear();
                 self.rec = Err(e.clone());
@@ -7630,23 +7681,887 @@ impl AppView {
             .into_any_element()
     }
 
-    fn render_library(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    // ── Playlists tab (Library page) ───────────────────────────────────
+
+    /// The Library page's sub-tab strip (`LIBRARY | PLAYLISTS`), matching the
+    /// reference Playlists-as-a-Library-tab placement.
+    fn render_library_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-        let items: Vec<LibraryItem> = match &self.library {
-            Ok(v) => v.clone(),
-            Err(msg) => {
-                return div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(14.))
-                    .rounded(px(theme::RADIUS_CARD))
+        let mut row = div().flex().flex_row().items_center().gap(px(8.));
+        for (i, tab) in LibraryTab::ALL.iter().enumerate() {
+            let tab = *tab;
+            let active = self.lib_tab == tab;
+            row = row.child(
+                div()
+                    .id(("lib-tab", i))
+                    .px(px(14.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.lib_tab != tab {
+                            this.lib_tab = tab;
+                            this.playlist_note = None;
+                            if tab == LibraryTab::Playlists {
+                                this.load();
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+        div().flex().flex_row().items_center().child(row).into_any_element()
+    }
+
+    /// A pill button for the Playlists tab. `on_click` runs on the main thread;
+    /// a disabled button keeps its place but attaches no handler.
+    fn pl_btn<F, I>(
+        &self,
+        id: I,
+        label: &str,
+        primary: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: F,
+    ) -> AnyElement
+    where
+        F: Fn(&mut Self, &mut Context<Self>) + 'static,
+        I: Into<ElementId>,
+    {
+        let t = self.theme.clone();
+        let mut d = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .text_size(px(theme::TEXT_UI))
+            .child(label.to_string());
+        if enabled {
+            d = d.cursor_pointer();
+            if primary {
+                d = d
+                    .bg(t.accent)
+                    .text_color(t.on_accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|s| s.bg(t.accent_hover));
+            } else {
+                d = d
                     .bg(t.bg2)
                     .border_1()
                     .border_color(t.border)
-                    .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
-                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg.clone()))
-                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path)))
+                    .text_color(t.text)
+                    .hover(|s| s.bg(t.hover_bg).border_color(t.border_strong));
+            }
+            d = d.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)));
+        } else {
+            d = d
+                .bg(t.bg3)
+                .border_1()
+                .border_color(t.border)
+                .text_color(t.text_faint);
+        }
+        d.into_any_element()
+    }
+
+    /// A single-line text field for the Playlists tab (Enter submits).
+    fn pl_text_input(
+        &self,
+        window: &Window,
+        id: &'static str,
+        field: PlaylistField,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let focus = self.pl_focus(field).clone();
+        let focused = focus.is_focused(window);
+        let value = self.pl_buf(field).to_string();
+        let empty = value.is_empty();
+        let shown = if empty {
+            playlists_ui::placeholder(field).to_string()
+        } else {
+            value
+        };
+        div()
+            .id(id)
+            .track_focus(&focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(width))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if empty { t.text_faint } else { t.text })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.pl_focus(field).clone(), cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.playlist_submit(field, cx);
+                    return;
+                }
+                if this.playlist_field_edit(field, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .into_any_element()
+    }
+
+    fn pl_focus(&self, field: PlaylistField) -> &FocusHandle {
+        match field {
+            PlaylistField::New => &self.playlist_new_focus,
+            PlaylistField::Add => &self.playlist_add_focus,
+            PlaylistField::Import => &self.playlist_import_focus,
+            PlaylistField::Export => &self.playlist_export_focus,
+        }
+    }
+
+    fn pl_buf(&self, field: PlaylistField) -> &str {
+        match field {
+            PlaylistField::New => &self.playlist_new,
+            PlaylistField::Add => &self.playlist_add,
+            PlaylistField::Import => &self.playlist_import,
+            PlaylistField::Export => &self.playlist_export,
+        }
+    }
+
+    fn pl_buf_mut(&mut self, field: PlaylistField) -> &mut String {
+        match field {
+            PlaylistField::New => &mut self.playlist_new,
+            PlaylistField::Add => &mut self.playlist_add,
+            PlaylistField::Import => &mut self.playlist_import,
+            PlaylistField::Export => &mut self.playlist_export,
+        }
+    }
+
+    /// Edit a Playlists-tab buffer from a key event (the same rules as the
+    /// top-strip search field, but a longer cap for file paths).
+    fn playlist_field_edit(&mut self, field: PlaylistField, ev: &KeyDownEvent) -> bool {
+        let cap = match field {
+            PlaylistField::New => 64,
+            _ => 400,
+        };
+        let ks = &ev.keystroke;
+        let buf = self.pl_buf_mut(field);
+        match ks.key.as_str() {
+            "backspace" => buf.pop().is_some(),
+            "escape" => {
+                if buf.is_empty() {
+                    false
+                } else {
+                    buf.clear();
+                    true
+                }
+            }
+            "enter" | "tab" | "up" | "down" | "left" | "right" | "home" | "end" | "delete" => false,
+            "space" => {
+                if !ks.modifiers.control && !ks.modifiers.alt && buf.chars().count() < cap {
+                    buf.push(' ');
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                    let typed = ks.key_char.as_deref().or_else(|| {
+                        if ks.key.chars().count() == 1 {
+                            Some(ks.key.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(s) = typed {
+                        if buf.chars().count() < cap && !s.chars().any(|c| c.is_control()) {
+                            buf.push_str(s);
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Enter in a Playlists-tab field dispatches the matching action.
+    fn playlist_submit(&mut self, field: PlaylistField, cx: &mut Context<Self>) {
+        match field {
+            PlaylistField::New => self.playlist_create(cx),
+            PlaylistField::Add => self.playlist_add(cx),
+            PlaylistField::Import => self.playlist_import(cx),
+            PlaylistField::Export => self.playlist_export(cx),
+        }
+    }
+
+    /// The body of the Playlists tab: a playlist list + the selected detail
+    /// (reference `Playlists.tsx` two-pane layout).
+    fn render_playlists_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut col = div().flex().flex_col().flex_1().min_h(px(0.)).gap(px(12.));
+
+        let count = match &self.playlists {
+            Ok(v) => v.len(),
+            Err(_) => 0,
+        };
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(t.text).child("Playlists"))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TAG))
+                        .text_color(t.text_faint)
+                        .child(playlists_ui::header_label(count)),
+                ),
+        );
+
+        // A persistent honest line when the write gate is closed (nothing can be
+        // created / added / removed until it is opened).
+        if !writes::WriteGate::from_env().is_allowed() {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(11.5))
+                    .text_color(t.text_dim)
+                    .child(playlists_ui::gate_note()),
+            );
+        }
+
+        // Create row: name input + Create.
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(self.pl_text_input(window, "pl-new", PlaylistField::New, 240., cx))
+                .child(self.pl_btn("pl-create", "Create", true, true, cx, |this, cx| this.playlist_create(cx))),
+        );
+
+        // Import row: path input + Import.
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(self.pl_text_input(window, "pl-import", PlaylistField::Import, 320., cx))
+                .child(self.pl_btn("pl-import-btn", "Import…", false, true, cx, |this, cx| this.playlist_import(cx))),
+        );
+
+        // Action note / error (reference `.mh-pl-status` / `.mh-pl-error`).
+        if let Some(note) = self.playlist_note.clone() {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(note),
+            );
+        }
+
+        // Playlist list (left) — the read error, an honest empty state, or rows.
+        let list: AnyElement = {
+            let mut l = div()
+                .id("pl-list")
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .w(px(280.))
+                .flex_none()
+                .h(relative(1.))
+                .min_h(px(0.))
+                .overflow_y_scroll();
+            match &self.playlists {
+                Err(e) => {
+                    l = l.child(self.src_empty(&format!("Could not read playlists: {e}")));
+                }
+                Ok(v) if v.is_empty() => {
+                    l = l.child(self.src_empty(playlists_ui::no_playlists_label()));
+                }
+                Ok(v) => {
+                    for (i, p) in v.iter().enumerate() {
+                        let id = p.id;
+                        let active = self.playlist_sel == Some(id);
+                        let name = p.name.clone();
+                        let count = p.count;
+                        l = l.child(
+                            div()
+                                .id(("pl-row", i))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .cursor_pointer()
+                                .when(active, |d| {
+                                    d.bg(t.accent_soft).border_1().border_color(t.accent).text_color(t.text)
+                                })
+                                .when(!active, |d| {
+                                    d.bg(t.bg2)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_color(t.text_dim)
+                                        .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| this.playlist_select(id, cx)))
+                                .child(div().overflow_hidden().child(name))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(theme::TEXT_TAG))
+                                        .text_color(t.text_faint)
+                                        .child(playlists_ui::items_label(count as usize)),
+                                ),
+                        );
+                    }
+                }
+            }
+            l.into_any_element()
+        };
+
+        // Detail (right): the selected playlist's head, add row and items.
+        let sel = self
+            .playlist_sel
+            .and_then(|id| self.playlists.as_ref().ok().and_then(|v| v.iter().find(|p| p.id == id).cloned()));
+
+        let detail: AnyElement = match sel {
+            None => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .child(self.src_empty(playlists_ui::select_label()))
+                .into_any_element(),
+            Some(sel) => {
+                let sel_name = sel.name.clone();
+                let n_items = self.playlist_items.len();
+                let mut d = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(relative(1.))
+                    .min_h(px(0.))
+                    .gap(px(10.));
+
+                // Head: name + Play / Export / Delete.
+                d = d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(sel_name.clone()),
+                        )
+                        .child(self.pl_btn("pl-play", "▶ Play", true, n_items > 0, cx, |this, cx| {
+                            this.playlist_play(cx)
+                        }))
+                        .child(self.pl_btn("pl-export", "Export…", false, n_items > 0, cx, |this, cx| {
+                            this.playlist_export(cx)
+                        }))
+                        .child(self.pl_btn("pl-delete", "Delete", false, true, cx, |this, cx| {
+                            this.playlist_delete(cx)
+                        })),
+                );
+
+                // Export path field (blank = default location).
+                d = d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(self.pl_text_input(window, "pl-export-path", PlaylistField::Export, 320., cx)),
+                );
+
+                // Add row: path/URL input + Add.
+                d = d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(self.pl_text_input(window, "pl-add", PlaylistField::Add, 320., cx))
+                        .child(self.pl_btn("pl-add-btn", "Add", false, true, cx, |this, cx| this.playlist_add(cx))),
+                );
+
+                // Items.
+                if n_items == 0 {
+                    d = d.child(self.src_empty(playlists_ui::empty_playlist_label()));
+                } else {
+                    let mut items = div()
+                        .id("pl-items")
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll();
+                    for (i, it) in self.playlist_items.iter().enumerate() {
+                        let item_id = it.id;
+                        let up = it.position - 1;
+                        let down = it.position + 1;
+                        let is_first = i == 0;
+                        let is_last = i + 1 == n_items;
+                        let path = it.path.clone();
+                        let title = it.title.clone();
+                        let kind = it.kind.clone();
+                        let pos = i + 1;
+                        items = items.child(
+                            div()
+                                .id(("pl-item", i))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .bg(t.bg2)
+                                .border_1()
+                                .border_color(t.border)
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(20.))
+                                        .text_size(px(theme::TEXT_TAG))
+                                        .text_color(t.text_faint)
+                                        .child(format!("{pos}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .text_color(t.text)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .text_size(px(theme::TEXT_TAG))
+                                                .text_color(t.text_faint)
+                                                .child(path),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(px(theme::RADIUS_PILL))
+                                        .bg(t.bg3)
+                                        .text_size(px(theme::TEXT_TAG))
+                                        .text_color(t.text_dim)
+                                        .child(playlists_ui::kind_label(&kind)),
+                                )
+                                .child(self.pl_btn(
+                                    ("pl-up", i),
+                                    "↑",
+                                    false,
+                                    !is_first,
+                                    cx,
+                                    move |this, cx| this.playlist_move_item(item_id, up, true, cx),
+                                ))
+                                .child(self.pl_btn(
+                                    ("pl-down", i),
+                                    "↓",
+                                    false,
+                                    !is_last,
+                                    cx,
+                                    move |this, cx| this.playlist_move_item(item_id, down, false, cx),
+                                ))
+                                .child(self.pl_btn(
+                                    ("pl-rm", i),
+                                    "✕",
+                                    false,
+                                    true,
+                                    cx,
+                                    move |this, cx| this.playlist_remove_item(item_id, cx),
+                                )),
+                        );
+                    }
+                    d = d.child(items);
+                }
+                d.into_any_element()
+            }
+        };
+
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(16.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(list)
+                .child(detail),
+        );
+        col.into_any_element()
+    }
+
+    /// Select a playlist in the Playlists tab (reloads its items).
+    fn playlist_select(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.playlist_sel = Some(id);
+        self.playlist_note = None;
+        self.load();
+        cx.notify();
+    }
+
+    /// Create a playlist (gated; reloads the tab).
+    fn playlist_create(&mut self, cx: &mut Context<Self>) {
+        let name = self.playlist_new.trim().to_string();
+        if name.is_empty() {
+            self.playlist_note = Some("Enter a playlist name first.".into());
+            cx.notify();
+            return;
+        }
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.playlist_note = Some(playlists_ui::gate_note().into());
+            cx.notify();
+            return;
+        }
+        let opened = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((conn, _backup)) => match playlists::create_playlist_gated(&conn, &writes::WriteGate::Allowed, &name) {
+                Ok(pl) => {
+                    self.playlist_new.clear();
+                    self.playlist_note = Some(playlists_ui::created_note(&pl.name));
+                    self.playlist_sel = Some(pl.id);
+                    self.load();
+                }
+                Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+            },
+            Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+        }
+        cx.notify();
+    }
+
+    /// Add a path/URL to the selected playlist (gated; reloads the tab).
+    fn playlist_add(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.playlist_sel else {
+            self.playlist_note = Some("Select a playlist first.".into());
+            cx.notify();
+            return;
+        };
+        let path = self.playlist_add.trim().to_string();
+        if path.is_empty() {
+            self.playlist_note = Some("Enter a path or URL first.".into());
+            cx.notify();
+            return;
+        }
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.playlist_note = Some(playlists_ui::gate_note().into());
+            cx.notify();
+            return;
+        }
+        let kind = playlists::derive_kind(&path);
+        let opened = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((conn, _backup)) => {
+                match playlists::add_to_playlist_gated(&conn, &writes::WriteGate::Allowed, id, &path, "", "") {
+                    Ok(_) => {
+                        self.playlist_add.clear();
+                        self.playlist_note = Some(playlists_ui::added_note(kind, &path));
+                        self.load();
+                    }
+                    Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+                }
+            }
+            Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+        }
+        cx.notify();
+    }
+
+    /// Remove an item from the selected playlist (gated; reloads the tab).
+    fn playlist_remove_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let Some(id) = self.playlist_sel else { return };
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.playlist_note = Some(playlists_ui::gate_note().into());
+            cx.notify();
+            return;
+        }
+        let opened = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((conn, _backup)) => {
+                match playlists::remove_from_playlist_gated(&conn, &writes::WriteGate::Allowed, id, item_id) {
+                    Ok(()) => {
+                        self.playlist_note = Some(playlists_ui::removed_note().into());
+                        self.load();
+                    }
+                    Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+                }
+            }
+            Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+        }
+        cx.notify();
+    }
+
+    /// Move an item up/down the selected playlist (gated; reloads the tab).
+    fn playlist_move_item(&mut self, item_id: i64, new_position: i64, up: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.playlist_sel else { return };
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.playlist_note = Some(playlists_ui::gate_note().into());
+            cx.notify();
+            return;
+        }
+        let opened = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((conn, _backup)) => {
+                match playlists::move_playlist_item_gated(
+                    &conn,
+                    &writes::WriteGate::Allowed,
+                    id,
+                    item_id,
+                    new_position,
+                ) {
+                    Ok(()) => {
+                        self.playlist_note = Some(playlists_ui::moved_note(up).into());
+                        self.load();
+                    }
+                    Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+                }
+            }
+            Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+        }
+        cx.notify();
+    }
+
+    /// Delete the selected playlist (gated; reloads the tab).
+    fn playlist_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.playlist_sel else {
+            self.playlist_note = Some("Select a playlist first.".into());
+            cx.notify();
+            return;
+        };
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.playlist_note = Some(playlists_ui::gate_note().into());
+            cx.notify();
+            return;
+        }
+        let opened = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((conn, _backup)) => {
+                match playlists::delete_playlist_gated(&conn, &writes::WriteGate::Allowed, id) {
+                    Ok(()) => {
+                        self.playlist_sel = None;
+                        self.playlist_note = Some(playlists_ui::deleted_note().into());
+                        self.load();
+                    }
+                    Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+                }
+            }
+            Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+        }
+        cx.notify();
+    }
+
+    /// Play the selected playlist: write its `.m3u` and hand it to mpv (Next/Prev
+    /// then work natively). Ungated — no hub.db row changes.
+    fn playlist_play(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected_playlist() else {
+            self.playlist_note = Some("Select a playlist first.".into());
+            cx.notify();
+            return;
+        };
+        let dir = paths::app_data_dir()
+            .map(|d| d.join("playlists"))
+            .unwrap_or_else(|| std::env::temp_dir().join("galahub-playlists"));
+        let res = paths::default_db_path()
+            .and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string()))
+            .and_then(|conn| playlists::prepare_playlist_play(&conn, sel.id, &dir));
+        match res {
+            Ok(m3u) => {
+                self.playlist_note = Some(playlists_ui::playing_note(&sel.name));
+                self.play_path(m3u.to_string_lossy().into_owned(), cx);
+                return; // play_path already notified
+            }
+            Err(e) => {
+                self.playlist_note = Some(format!("Playlist play: nothing played — {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Export the selected playlist to JSON (ungated — writes only a file).
+    fn playlist_export(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected_playlist() else {
+            self.playlist_note = Some("Select a playlist first.".into());
+            cx.notify();
+            return;
+        };
+        let app_dir = paths::app_data_dir().unwrap_or_else(std::env::temp_dir);
+        let dest = playlists_ui::resolve_export_path(&app_dir, &sel.name, &self.playlist_export);
+        let res = paths::default_db_path()
+            .and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string()))
+            .and_then(|conn| playlists::export_playlist(&conn, sel.id, &dest));
+        match res {
+            Ok(p) => self.playlist_note = Some(playlists_ui::exported_note(&p.display().to_string())),
+            Err(e) => self.playlist_note = Some(format!("Export: nothing written — {e}")),
+        }
+        cx.notify();
+    }
+
+    /// Import a playlist from a JSON file (gated; reloads the tab).
+    fn playlist_import(&mut self, cx: &mut Context<Self>) {
+        let p = self.playlist_import.trim().to_string();
+        if p.is_empty() {
+            self.playlist_note = Some("Enter a path to a playlist .json first.".into());
+            cx.notify();
+            return;
+        }
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.playlist_note = Some(playlists_ui::gate_note().into());
+            cx.notify();
+            return;
+        }
+        let path = std::path::PathBuf::from(p.as_str());
+        let opened = paths::default_db_path().and_then(|d| {
+            writes::open_write_session(&d, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((conn, _backup)) => {
+                match playlists::import_playlist_gated(&conn, &writes::WriteGate::Allowed, &path) {
+                    Ok(pl) => {
+                        self.playlist_import.clear();
+                        self.playlist_note = Some(playlists_ui::imported_note(&pl.name, pl.count));
+                        self.playlist_sel = Some(pl.id);
+                        self.load();
+                    }
+                    Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+                }
+            }
+            Err(e) => self.playlist_note = Some(playlists_ui::write_fail(&e)),
+        }
+        cx.notify();
+    }
+
+    /// The currently-selected playlist row (from the last read), if any.
+    fn selected_playlist(&self) -> Option<playlists::Playlist> {
+        let id = self.playlist_sel?;
+        self.playlists
+            .as_ref()
+            .ok()
+            .and_then(|v| v.iter().find(|p| p.id == id).cloned())
+    }
+
+    fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let tabbar = self.render_library_tabs(cx);
+
+        // Playlists sub-tab (reference Playlists.tsx embedded in Library).
+        if self.lib_tab == LibraryTab::Playlists {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(12.))
+                .child(tabbar)
+                .child(self.render_playlists_body(window, cx))
+                .into_any_element();
+        }
+
+        let items: Vec<LibraryItem> = match &self.library {
+            Ok(v) => v.clone(),
+            Err(msg) => {
+                let msg = msg.clone();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap(px(12.))
+                    .child(tabbar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .p(px(14.))
+                            .rounded(px(theme::RADIUS_CARD))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(div().text_color(t.danger).font_weight(FontWeight::SEMIBOLD).child("Could not read hub.db"))
+                            .child(div().text_size(px(12.)).text_color(t.text_dim).child(msg))
+                            .child(div().text_size(px(12.)).text_color(t.text_faint).child(format!("Path: {}", self.db_path))),
+                    )
                     .into_any_element();
             }
         };
@@ -7709,6 +8624,7 @@ impl AppView {
         }
 
         let mut col = div().flex().flex_col().flex_1().min_h(px(0.)).gap(px(12.));
+        col = col.child(tabbar);
         if let Some((cur, n)) = banner {
             col = col.child(self.render_showcase(&cur, n, cx));
         }
@@ -14525,7 +15441,7 @@ impl AppView {
         let t = self.theme.clone();
         let page = self.page;
         let content: AnyElement = if page == "library" {
-            self.render_library(cx)
+            self.render_library(window, cx)
         } else if page == "home" {
             self.render_home(cx)
         } else if page == "player" {

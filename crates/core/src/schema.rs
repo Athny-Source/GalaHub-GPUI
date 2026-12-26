@@ -91,6 +91,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
     crate::poster_store::ensure_schema(conn)?;
     crate::twitch::ensure_schema(conn)?;
     crate::iptv::init(conn)?;
+    crate::playlists::init(conn)?;
     // Column migrations for hub.db files created before those columns existed.
     // ADD COLUMN errors when the column is already there — ignored on purpose.
     for sql in [

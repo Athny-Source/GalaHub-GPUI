@@ -9,6 +9,7 @@ mod home;
 mod iptv_ui;
 mod library;
 mod player_bar;
+mod playlists_ui;
 mod prefs;
 mod releases;
 mod sources_ui;
