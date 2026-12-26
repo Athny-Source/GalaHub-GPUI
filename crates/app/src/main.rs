@@ -11,6 +11,7 @@ mod library;
 mod player_bar;
 mod prefs;
 mod releases;
+mod rss_ui;
 mod sources_ui;
 mod downloads_ui;
 mod downloads_service;
