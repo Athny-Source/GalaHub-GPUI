@@ -12,10 +12,11 @@
 //! from the on-disk poster cache when present; a tile with no art says "no
 //! poster yet" rather than faking an image.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use galahub_core::arbitration;
@@ -28,6 +29,7 @@ use galahub_core::db::{
 };
 use galahub_core::domain_probe;
 use galahub_core::iptv;
+use galahub_core::irc;
 use galahub_core::movy;
 use galahub_core::mpv_ipc::MediaPrefs;
 use galahub_core::mpv_window::{self, MpvWindow};
@@ -80,6 +82,7 @@ use crate::player_bar::{ControlAction, MpvCtl};
 use crate::playlists_ui::{self, LibraryTab, PlaylistField};
 use crate::prefs::Prefs;
 use crate::theme::{self, Theme};
+use crate::twitch_chat::{self, ChatEvent, ChatStatus};
 use crate::twitch_ui::{self, DiscoverTab};
 use crate::webview::player_ctrl::{
     self, Decision, PlayerLayout, PlayerLocation, PlayerLocationState, PlayerPrefs,
@@ -100,6 +103,18 @@ fn now_nanos() -> u128 {
 
 fn now_seed() -> u64 {
     library::seed_from_nanos(now_nanos())
+}
+
+/// Parse `#RRGGBB` (or `#RGB`) into an `Rgba` for a coloured chatter name. An
+/// unparseable string falls back to white (the chat colours originate in
+/// [`galahub_core::irc`], which only ever returns a valid hex, so this is a
+/// defensive default).
+fn hex_to_rgb(hex: &str) -> gpui_kit::Rgba {
+    let h = hex.trim().trim_start_matches('#');
+    match u32::from_str_radix(h, 16) {
+        Ok(v) if h.len() == 6 => rgb(v),
+        _ => rgb(0xffffff),
+    }
 }
 
 /// An empty [`twitch::PlaySample`] for a probe whose second sample could not be
@@ -937,6 +952,33 @@ pub struct AppView {
     twitch_ad_timer_started: bool,
     /// Whether the Shorts resolve that populated `twitch_shorts` was for a break.
     twitch_shorts_for_break: bool,
+    // ── TWITCH tab: live chat (anonymous IRC, read-only) ──
+    /// The channel the chat worker is currently joined to (a login).
+    tw_chat_channel: String,
+    /// The change-channel input buffer + focus.
+    tw_chat_channel_input: String,
+    tw_chat_input_focus: FocusHandle,
+    /// The current honest connection state.
+    tw_chat_status: ChatStatus,
+    /// The latest honest extra line (a NOTICE / a transient error), if any.
+    tw_chat_note: Option<String>,
+    /// The chat log (newest at the back), capped at `twitch_ui::CHAT_MAX_MESSAGES`.
+    tw_chat_log: VecDeque<irc::ChatMessage>,
+    /// The scroll handle for the message list (auto-scrolled to the newest).
+    tw_chat_scroll: ScrollHandle,
+    /// The channel's current chatter count (0 = the NAMES list has not arrived).
+    tw_chat_chatters: usize,
+    /// The live worker's event receiver (`None` = no worker).
+    tw_chat_rx: Option<Receiver<ChatEvent>>,
+    /// The live worker's stop flag.
+    tw_chat_stop: Option<Arc<AtomicBool>>,
+    /// Worker generation — a stale worker's events are ignored after a switch.
+    tw_chat_gen: u64,
+    /// Whether the chat drain timer loop is running.
+    tw_chat_timer_started: bool,
+    /// The generation the running drain loop belongs to (so a channel switch
+    /// starts a fresh loop for the new generation).
+    tw_chat_timer_gen: u64,
     iptv_add_url: String,
     iptv_add_url_focus: FocusHandle,
     iptv_add_file: String,
@@ -1226,6 +1268,7 @@ impl AppView {
         let twitch_add_focus = cx.focus_handle();
         let twitch_play_focus = cx.focus_handle();
         let twitch_shorts_focus = cx.focus_handle();
+        let tw_chat_input_focus = cx.focus_handle();
         let iptv_add_url_focus = cx.focus_handle();
         let iptv_add_file_focus = cx.focus_handle();
         let iptv_group_search_focus = cx.focus_handle();
@@ -1369,6 +1412,21 @@ impl AppView {
             twitch_ad_gen: 0,
             twitch_ad_timer_started: false,
             twitch_shorts_for_break: false,
+            tw_chat_channel: String::new(),
+            tw_chat_channel_input: String::new(),
+            tw_chat_input_focus,
+            tw_chat_status: ChatStatus::Disconnected {
+                reason: "No channel yet — open a channel above, or type one in the CHAT panel.".into(),
+            },
+            tw_chat_note: None,
+            tw_chat_log: VecDeque::new(),
+            tw_chat_scroll: ScrollHandle::new(),
+            tw_chat_chatters: 0,
+            tw_chat_rx: None,
+            tw_chat_stop: None,
+            tw_chat_gen: 0,
+            tw_chat_timer_started: false,
+            tw_chat_timer_gen: 0,
             iptv_add_url: iptv_ui::DEFAULT_PLAYLIST.to_string(),
             iptv_add_url_focus,
             iptv_add_file: String::new(),
@@ -7145,6 +7203,9 @@ impl AppView {
         }
         col = col.child(self.src_section("TOP STREAMS", live.into_any_element()));
 
+        // ── Live chat (anonymous IRC) ──
+        col = col.child(self.render_twitch_chat(window, cx));
+
         // ── Favourites ──
         let mut favs = div().flex().flex_col().gap(px(6.)).w(relative(1.));
         match &self.twitch_favs {
@@ -7660,6 +7721,177 @@ impl AppView {
             .into_any_element()
     }
 
+    /// The CHAT panel body: connection status, a channel input, and the
+    /// scrollable message list (newest at the bottom).
+    fn render_twitch_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let status = self.tw_chat_status.clone();
+        let chip_color = match &status {
+            ChatStatus::Connected { .. } => t.ok,
+            ChatStatus::Disconnected { .. } => t.danger,
+            _ => t.accent,
+        };
+        let status_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.bg4)
+                    .text_color(chip_color)
+                    .text_size(px(theme::TEXT_TAG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(status.label()),
+            )
+            .child(div().text_size(px(11.)).text_color(t.text_dim).child(status.detail()))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_faint)
+                    .child(twitch_ui::chatters_label(self.tw_chat_chatters)),
+            );
+
+        let mut body = div().flex().flex_col().gap(px(8.)).w(relative(1.)).child(status_row);
+        if let Some(note) = &self.tw_chat_note {
+            body = body.child(div().text_size(px(11.)).text_color(t.text_faint).child(note.clone()));
+        }
+
+        // Channel input + Join.
+        let field = self.twitch_chat_field(window, cx);
+        let join_btn = self.src_button(
+            ("disc-twitch-chatjoin", 0),
+            "Join chat".into(),
+            cx,
+            |this, cx| this.twitch_chat_set_channel(cx),
+        );
+        let input_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(field)
+            .child(join_btn)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("Anonymous, read-only (justinfan) — no login. Follows the played channel."),
+            );
+        body = body.child(input_row);
+
+        // Message list (newest at the bottom, auto-scrolled).
+        let mut list = div()
+            .id("disc-twitch-chat-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(relative(1.))
+            .h(px(260.))
+            .p(px(8.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.border)
+            .overflow_y_scroll()
+            .track_scroll(&self.tw_chat_scroll);
+        if self.tw_chat_log.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_faint)
+                    .child("No messages yet — join a channel's chat to see it live."),
+            );
+        } else {
+            for (i, m) in self.tw_chat_log.iter().enumerate() {
+                let name_color = hex_to_rgb(&irc::user_color(&m.login, m.color.as_deref()));
+                let prefix = twitch_ui::badge_prefix(&m.badges);
+                let display = if m.display.trim().is_empty() {
+                    m.login.clone()
+                } else {
+                    m.display.clone()
+                };
+                list = list.child(
+                    div()
+                        .id(("disc-twitch-chatmsg", i))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(4.))
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(name_color)
+                                .child(format!("{prefix}{display}:")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_color(t.text)
+                                .child(m.text.clone()),
+                        ),
+                );
+            }
+        }
+        body = body.child(list);
+
+        self.src_section("CHAT", body.into_any_element())
+    }
+
+    /// The CHAT panel's channel input field (Enter / the Join button switches
+    /// the joined channel).
+    fn twitch_chat_field(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let focus = self.tw_chat_input_focus.clone();
+        let focused = focus.is_focused(window);
+        let empty = self.tw_chat_channel_input.is_empty();
+        let shown = if empty {
+            "channel".to_string()
+        } else {
+            self.tw_chat_channel_input.clone()
+        };
+        div()
+            .id("disc-twitch-chat-input")
+            .track_focus(&focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(200.))
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if empty { t.text_faint } else { t.text })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.tw_chat_input_focus.clone(), cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.twitch_chat_set_channel(cx);
+                    return;
+                }
+                if edit_line(&mut this.tw_chat_channel_input, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .into_any_element()
+    }
+
     /// Resolve a channel off the UI thread; when `play`, load the winner into
     /// mpv (with the resolver headers), otherwise just record the probe result.
     fn twitch_resolve_channel(&mut self, channel: String, play: bool, cx: &mut Context<Self>) {
@@ -7723,6 +7955,8 @@ impl AppView {
                             self.twitch_tab_note = Some(note.clone());
                             // The channel now on the player — what an ad break returns to.
                             self.twitch_current_channel = store_key.clone();
+                            // Chat follows playback: join the channel's chat.
+                            self.twitch_chat_join(store_key.clone(), cx);
                             eprintln!("[twitch] PLAY {note} — {u}");
                             self.play_path_with_headers(u, headers, Some(title), cx);
                             return; // play_path already notified
@@ -7738,6 +7972,181 @@ impl AppView {
             }
         }
         cx.notify();
+    }
+
+    // ── TWITCH tab: live chat (anonymous IRC) ────────────────────────────────
+    //
+    // The worker (crates/app/src/twitch_chat.rs) owns the socket; these methods
+    // start/stop it, drain its events on the UI thread, and keep it in step with
+    // what is playing (a Play follows the channel's chat).
+
+    /// Join (or switch to) a channel's chat: stop any existing worker, start a
+    /// fresh anonymous worker, and arm the drain timer. No OAuth, read-only.
+    fn twitch_chat_join(&mut self, channel: String, cx: &mut Context<Self>) {
+        let login = irc::channel_login(&channel);
+        if login.is_empty() {
+            self.tw_chat_note = Some("Chat: enter a channel to join its chat.".into());
+            cx.notify();
+            return;
+        }
+        if login == self.tw_chat_channel && self.tw_chat_rx.is_some() {
+            // Already joined to this channel — just make sure the loop runs.
+            self.ensure_twitch_chat_timer(cx);
+            return;
+        }
+        // Stop the previous worker before starting the new one.
+        if let Some(stop) = &self.tw_chat_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.tw_chat_gen = self.tw_chat_gen.wrapping_add(1);
+        self.tw_chat_channel = login.clone();
+        self.tw_chat_channel_input = login.clone();
+        self.tw_chat_log.clear();
+        self.tw_chat_chatters = 0;
+        self.tw_chat_note = None;
+        self.tw_chat_status = ChatStatus::Connecting;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = twitch_chat::spawn(login.clone(), tx);
+        self.tw_chat_rx = Some(rx);
+        self.tw_chat_stop = Some(stop);
+        self.ensure_twitch_chat_timer(cx);
+        cx.notify();
+    }
+
+    /// Stop the chat worker with an honest reason (tab left, channel cleared, or
+    /// the followed player stopped).
+    fn twitch_chat_stop(&mut self, reason: String, cx: &mut Context<Self>) {
+        if let Some(stop) = &self.tw_chat_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.tw_chat_stop = None;
+        self.tw_chat_rx = None;
+        self.tw_chat_gen = self.tw_chat_gen.wrapping_add(1);
+        self.tw_chat_timer_started = false;
+        if self.tw_chat_status.is_active() {
+            self.tw_chat_status = ChatStatus::Disconnected { reason };
+        }
+        cx.notify();
+    }
+
+    /// Change the chat channel from the panel's input field.
+    fn twitch_chat_set_channel(&mut self, cx: &mut Context<Self>) {
+        let ch = self.tw_chat_channel_input.trim().to_string();
+        if ch.is_empty() {
+            self.tw_chat_note = Some("Chat: type a channel name to join its chat.".into());
+            cx.notify();
+            return;
+        }
+        self.twitch_chat_join(ch, cx);
+    }
+
+    /// Start the chat drain loop once (mirrors the resolver pump / ad timer):
+    /// a ~120 ms tick that applies queued worker events on the UI thread and
+    /// self-stops when the tab is left / the worker is gone.
+    fn ensure_twitch_chat_timer(&mut self, cx: &mut Context<Self>) {
+        // Run a loop for the current generation; a channel switch bumps the
+        // generation, so the old loop (which then sees a mismatch and exits)
+        // must be replaced by a fresh one for the new generation.
+        if self.tw_chat_timer_started && self.tw_chat_timer_gen == self.tw_chat_gen {
+            return;
+        }
+        self.tw_chat_timer_started = true;
+        self.tw_chat_timer_gen = self.tw_chat_gen;
+        let gen_id = self.tw_chat_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.twitch_chat_tick(gen_id, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One chat drain tick. Applies queued events and returns whether the loop
+    /// (and the worker) should keep going: it stops when the tab is left, the
+    /// followed player stops, or no worker remains.
+    fn twitch_chat_tick(&mut self, gen_id: u64, cx: &mut Context<Self>) -> bool {
+        if gen_id != self.tw_chat_gen {
+            return false;
+        }
+        if self.tw_chat_rx.is_none() {
+            return false;
+        }
+        // The tab was left — stop the socket.
+        if self.discover_tab != DiscoverTab::Twitch {
+            self.twitch_chat_stop("Chat stopped — the TWITCH tab is closed.".into(), cx);
+            return false;
+        }
+        // Chat follows playback: once it has joined, stop when the channel we're
+        // following is no longer playing (the player stopped).
+        let following_current =
+            !self.tw_chat_channel.is_empty() && self.tw_chat_channel == self.twitch_current_channel;
+        let joined = matches!(self.tw_chat_status, ChatStatus::Connected { .. });
+        let player_active = self.player_state.as_ref().map(|s| s.active).unwrap_or(false);
+        if following_current && joined && !player_active {
+            let ch = self.tw_chat_channel.clone();
+            self.twitch_chat_stop(format!("Chat stopped — @{ch} is no longer playing."), cx);
+            return false;
+        }
+        // Drain the worker's events. The receiver is taken out for the loop so
+        // `twitch_chat_apply` can borrow `self` mutably, then put back.
+        let mut got = false;
+        let mut disconnected = false;
+        if let Some(rx) = self.tw_chat_rx.take() {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        self.twitch_chat_apply(ev);
+                        got = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if !disconnected {
+                self.tw_chat_rx = Some(rx);
+            }
+        }
+        if disconnected && self.tw_chat_status.is_active() {
+            self.tw_chat_status = ChatStatus::Disconnected {
+                reason: "The chat worker ended.".into(),
+            };
+            got = true;
+        }
+        if got {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Fold one worker event into the view state.
+    fn twitch_chat_apply(&mut self, ev: ChatEvent) {
+        match ev {
+            ChatEvent::Connecting => self.tw_chat_status = ChatStatus::Connecting,
+            ChatEvent::Connected { channel } => {
+                self.tw_chat_status = ChatStatus::Connected { channel }
+            }
+            ChatEvent::Retry { reason, secs } => {
+                self.tw_chat_status = ChatStatus::Retrying { reason, secs }
+            }
+            ChatEvent::Message(m) => {
+                twitch_ui::push_message(&mut self.tw_chat_log, m);
+                // Keep the newest line in view.
+                self.tw_chat_scroll.scroll_to_bottom();
+            }
+            ChatEvent::Notice(n) => self.tw_chat_note = Some(format!("Twitch IRC: {n}")),
+            ChatEvent::Chatters(n) => self.tw_chat_chatters = n,
+        }
     }
 
     // ── TWITCH tab: commercial breaks + Shorts ──────────────────────────────
@@ -11574,6 +11983,18 @@ impl AppView {
         }
         if tab == DiscoverTab::Twitch && (self.twitch_ad_auto_check || self.twitch_in_break) {
             self.ensure_twitch_ad_timer(cx);
+        }
+        // Live chat follows the tab + the playing channel.
+        if tab == DiscoverTab::Twitch
+            && self.tw_chat_rx.is_none()
+            && !self.twitch_current_channel.is_empty()
+            && self.player_state.as_ref().map(|s| s.active).unwrap_or(false)
+        {
+            let ch = self.twitch_current_channel.clone();
+            self.twitch_chat_join(ch, cx);
+        }
+        if tab != DiscoverTab::Twitch && self.tw_chat_rx.is_some() {
+            self.twitch_chat_stop("Chat stopped — the TWITCH tab is closed.".into(), cx);
         }
         if tab == DiscoverTab::Hub && self.hub_tab == HubTab::Releases {
             self.ensure_hub_media(cx);

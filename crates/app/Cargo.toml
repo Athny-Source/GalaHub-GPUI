@@ -15,4 +15,9 @@ serde.workspace = true
 serde_json.workspace = true
 raw-window-handle = "0.6"
 wry = "0.58"
-tungstenite = "0.30"
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# Twitch IRC is wss:// only (TLS 1.2 is offered) and rustls 0.23 needs exactly
+# one crypto provider installed at the process level. Pinning these features on
+# the rustls already pulled in by reqwest/tokio-rustls (no new crates) keeps the
+# live-chat WebSocket working regardless of how reqwest's TLS features change.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

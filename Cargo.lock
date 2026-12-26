@@ -2093,6 +2093,7 @@ dependencies = [
  "galahub-core",
  "gpui-kit",
  "raw-window-handle",
+ "rustls",
  "serde",
  "serde_json",
  "tungstenite",
@@ -7874,6 +7875,9 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.5",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
 ]
