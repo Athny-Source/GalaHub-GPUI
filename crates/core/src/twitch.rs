@@ -8,7 +8,8 @@
 //!
 //! Ported, replacing `#[tauri::command]` wrappers with plain functions:
 //!   * [`twitch_resolve`]        — probe a channel/URL (live status, title, m3u8).
-//!   * [`twitch_top_streams`]    — honest "not available" (no API auth).
+//!   * [`twitch_top_streams`]    — the live top-streams directory (real
+//!     unauthenticated Twitch GQL, `gql.twitch.tv` + the public web Client-Id).
 //!   * [`twitch_add_favorite`] / [`twitch_list_favorites`] / [`twitch_remove_favorite`]
 //!     — the `twitch_favorites` table in `hub.db`; each takes `&Connection`.
 //!   * [`analyze`]               — the pure ad-break heuristic from `twitch_ad_probe`
@@ -30,6 +31,13 @@
 //! Anything requiring a live Twitch login/token does not exist in this module;
 //! the live yt-dlp probes are exercised by nothing in the test suite (no
 //! network in tests) and would be `#[ignore]` if added.
+//!
+//! Linux/parity addendum: the reference had no directory listing at all. The
+//! GPUI port adds a real **unauthenticated** directory ([`twitch_top_streams`])
+//! over Twitch's own GraphQL gateway (`gql.twitch.tv` + the public web
+//! Client-Id, the same call the Twitch web player makes) — no OAuth token or
+//! Helix Client-Secret is involved. Only the pure response parser is tested;
+//! the network call runs off the UI thread and reports an honest failure.
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -64,9 +72,32 @@ pub struct TwitchResolve {
     pub title: String,
     /// The resolved HLS (`m3u8`) URL to play, when there is one.
     pub url: Option<String>,
+    /// yt-dlp's `http_headers` for the resolved format, formatted as mpv
+    /// `http-header-fields` (`Key: Value,Key2: Value2`), when it supplied any.
+    /// `None` when yt-dlp reported none (never invented).
+    pub headers: Option<String>,
     /// An honest reason the stream is not playable (offline / subscriber-only /
     /// yt-dlp error). `None` on a clean live resolve.
     pub error: Option<String>,
+}
+
+/// One live stream from Twitch's directory, with the real fields the
+/// unauthenticated GraphQL endpoint returns. Every value below is read from
+/// Twitch's own response — nothing is synthesised.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TopStream {
+    /// Twitch's numeric stream id (as a string).
+    pub id: String,
+    /// The broadcaster's login (lower-case channel name).
+    pub login: String,
+    /// The current stream title.
+    pub title: String,
+    /// The game/category name (empty when Twitch reports none).
+    pub game: String,
+    /// Live viewer count.
+    pub viewers: u64,
+    /// The stream preview thumbnail URL (empty when Twitch reports none).
+    pub thumbnail: String,
 }
 
 /// One saved favourite channel.
@@ -76,15 +107,15 @@ pub struct TwitchFavorite {
     pub added_at: i64,
 }
 
-/// Response for `twitch_top_streams` — without Twitch API credentials there is
-/// no unauthenticated way to list the directory's top live streams, so this
-/// always reports `available: false` with a clear explanation. The UI lists
-/// the user's favourites instead.
+/// Response for `twitch_top_streams` — the directory of top live streams read
+/// from Twitch's own unauthenticated GraphQL endpoint (`gql.twitch.tv`, the
+/// public web Client-Id). `available: false` with an honest `message` when the
+/// directory could not be reached, so the UI never invents rows.
 #[derive(Debug, Clone, Serialize)]
 pub struct TwitchTopStreams {
     pub available: bool,
     pub message: String,
-    pub items: Vec<TwitchFavorite>,
+    pub items: Vec<TopStream>,
 }
 
 fn now_secs() -> i64 {
@@ -227,6 +258,7 @@ fn parse_probe_json(stdout: &str, login: &str) -> TwitchResolve {
         } else {
             None
         };
+        let headers = header_fields_from(&v);
         return TwitchResolve {
             login: login.to_string(),
             channel,
@@ -234,6 +266,7 @@ fn parse_probe_json(stdout: &str, login: &str) -> TwitchResolve {
             live_status,
             title,
             url: playable,
+            headers,
             error,
         };
     }
@@ -244,7 +277,31 @@ fn parse_probe_json(stdout: &str, login: &str) -> TwitchResolve {
         live_status: "error".into(),
         title: String::new(),
         url: None,
+        headers: None,
         error: Some("yt-dlp produced no parseable JSON".into()),
+    }
+}
+
+/// Extract yt-dlp's top-level `http_headers` into an mpv `http-header-fields`
+/// string (`Key: Value,Key2: Value2`). `None` when the field is absent/empty or
+/// carries no string values — it is never invented. Values are sanitised of
+/// CR/LF (an mpv property cannot span lines).
+pub fn header_fields_from(v: &serde_json::Value) -> Option<String> {
+    let obj = v.get("http_headers")?.as_object()?;
+    let mut parts: Vec<String> = Vec::new();
+    for (k, val) in obj {
+        if let Some(s) = val.as_str() {
+            let s = s.replace(['\r', '\n'], " ");
+            let s = s.trim();
+            if !s.is_empty() {
+                parts.push(format!("{k}: {s}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
     }
 }
 
@@ -267,6 +324,7 @@ fn probe(input: &str) -> TwitchResolve {
             live_status: "error".into(),
             title: String::new(),
             url: None,
+            headers: None,
             error: Some("no channel or URL given".into()),
         };
     }
@@ -281,6 +339,7 @@ fn probe(input: &str) -> TwitchResolve {
             live_status: "error".into(),
             title: String::new(),
             url: None,
+            headers: None,
             error: Some(e),
         };
     }
@@ -302,6 +361,7 @@ fn probe(input: &str) -> TwitchResolve {
                 live_status: "error".into(),
                 title: String::new(),
                 url: None,
+                headers: None,
                 error: Some(format!("failed to run yt-dlp: {e}")),
             };
         }
@@ -328,23 +388,206 @@ fn probe(input: &str) -> TwitchResolve {
         live_status: if offline { "offline".into() } else { "error".into() },
         title: String::new(),
         url: None,
+        headers: None,
         error: Some(err),
     }
 }
 
-/// Honest "not available": the Twitch directory's top live streams require the
-/// Helix API (Client-ID + OAuth), which this app has no credentials for. The
-/// UI adds channels to Favorites and resolves them on demand instead.
-pub fn twitch_top_streams() -> TwitchTopStreams {
-    TwitchTopStreams {
-        available: false,
-        message: "Listing Twitch's top live streams needs the Twitch Helix API \
-                  (a Client-ID + OAuth token), which isn't configured. Add \
-                  channels to Favorites and Play them — each is resolved on \
-                  demand with yt-dlp."
-            .into(),
-        items: Vec::new(),
+/// Twitch's public GraphQL gateway and the web Client-Id — the same
+/// unauthenticated directory endpoint the Twitch web player uses. No OAuth
+/// token or Helix Client-Secret is involved (this app has none).
+const TWITCH_GQL_URL: &str = "https://gql.twitch.tv/gql";
+const TWITCH_WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+/// Top live streams across the directory, with the exact fields the UI needs.
+const TOP_STREAMS_QUERY: &str = "query TopStreams($first: Int!) { streams(first: $first) { \
+    edges { node { id title viewersCount game { name } broadcaster { login } \
+    previewImageURL(width: 320, height: 180) } } } }";
+
+/// Shared blocking HTTP client for the Twitch directory call (10 s timeout).
+fn gql_client() -> &'static reqwest::blocking::Client {
+    use std::sync::OnceLock;
+    static C: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
+
+/// Fetch the top live streams from Twitch's directory. Blocking; callers run
+/// it off the UI thread. A network/HTTP/parse failure is an honest `Err`.
+fn fetch_top_streams(limit: u32) -> Result<Vec<TopStream>, String> {
+    let body = serde_json::json!({
+        "query": TOP_STREAMS_QUERY,
+        "variables": { "first": limit },
+    });
+    let resp = gql_client()
+        .post(TWITCH_GQL_URL)
+        .header("Client-Id", TWITCH_WEB_CLIENT_ID)
+        .header("User-Agent", "Mozilla/5.0 (GalaHub)")
+        .json(&body)
+        .send()
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .map_err(|e| format!("read response body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Twitch GQL returned HTTP {}: {}", status.as_u16(), truncate(&text, 160)));
     }
+    parse_top_streams(&text)
+}
+
+/// Shorten a response snippet for an honest note.
+fn truncate(s: &str, n: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= n {
+        return t.to_string();
+    }
+    let cut: String = t.chars().take(n).collect();
+    format!("{cut}…")
+}
+
+/// Parse a Twitch GQL `streams` response into [`TopStream`] rows. Pure — unit
+/// tested against a captured real response. An `errors` array or a missing
+/// `data.streams.edges` is an honest `Err`; a node without a broadcaster login
+/// is skipped rather than labelled with a made-up channel.
+pub fn parse_top_streams(body: &str) -> Result<Vec<TopStream>, String> {
+    let v: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Twitch GQL produced no parseable JSON: {e}"))?;
+    if let Some(errs) = v.get("errors").and_then(|e| e.as_array()) {
+        if !errs.is_empty() {
+            let msg = errs
+                .first()
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown error");
+            return Err(format!("Twitch GQL error: {msg}"));
+        }
+    }
+    let edges = v
+        .pointer("/data/streams/edges")
+        .and_then(|e| e.as_array())
+        .ok_or_else(|| "Twitch GQL response had no data.streams.edges".to_string())?;
+    let mut out = Vec::new();
+    for e in edges {
+        let Some(node) = e.get("node") else { continue };
+        let login = node
+            .pointer("/broadcaster/login")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if login.is_empty() {
+            continue;
+        }
+        out.push(TopStream {
+            id: node.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            login,
+            title: node.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            game: node
+                .pointer("/game/name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            viewers: node.get("viewersCount").and_then(|x| x.as_u64()).unwrap_or(0),
+            thumbnail: node
+                .get("previewImageURL")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Map a fetch result onto the honest [`TwitchTopStreams`] the UI renders.
+/// Pure — unit tested. Never invents rows: an empty or failed fetch is
+/// `available: false` with the real reason.
+pub fn top_streams_from(result: Result<Vec<TopStream>, String>) -> TwitchTopStreams {
+    match result {
+        Ok(items) if !items.is_empty() => TwitchTopStreams {
+            available: true,
+            message: format!(
+                "{} live streams from Twitch's directory (unauthenticated GQL).",
+                items.len()
+            ),
+            items,
+        },
+        Ok(_) => TwitchTopStreams {
+            available: false,
+            message: "Twitch's directory returned no live streams right now — nothing to list.".into(),
+            items: Vec::new(),
+        },
+        Err(e) => TwitchTopStreams {
+            available: false,
+            message: format!("Twitch's live directory is unavailable — {e}"),
+            items: Vec::new(),
+        },
+    }
+}
+
+/// The live directory of Twitch's top streams (real network call). The UI runs
+/// this off the main thread; a failure is an honest `available: false`.
+pub fn twitch_top_streams() -> TwitchTopStreams {
+    top_streams_from(fetch_top_streams(30))
+}
+
+// ---------------------------------------------------------------------------
+// Stream preview thumbnails (real Twitch CDN bytes -> a local file)
+// ---------------------------------------------------------------------------
+//
+// GPUI's remote image loading needs an HttpClient that this app does not wire
+// up, so the UI downloads each preview to a local file first and renders it
+// from disk. The bytes are always Twitch's own CDN response — never a stand-in.
+
+/// The on-disk path for a stream preview: `<dir>/<safe_key>.jpg`. Pure. The key
+/// is sanitised to `[A-Za-z0-9_-]` (a login already is, but defensively) and an
+/// empty result falls back to `thumb`.
+pub fn thumbnail_path(dir: &Path, key: &str) -> PathBuf {
+    let safe: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe = if safe.is_empty() { "thumb".to_string() } else { safe };
+    dir.join(format!("{safe}.jpg"))
+}
+
+/// Fetch a stream preview thumbnail to [`thumbnail_path`] using the shared
+/// client. An existing non-empty file is reused (so a reload is cheap). Writes
+/// atomically (sibling `.part` + rename) and only accepts real JPEG/PNG bytes.
+/// Honest `Err` on any failure — the caller keeps the placeholder, never art.
+pub fn fetch_thumbnail(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
+    let dest = thumbnail_path(dir, key);
+    if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(dest);
+    }
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("no thumbnail URL".into());
+    }
+    let resp = gql_client()
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0 (GalaHub)")
+        .send()
+        .map_err(|e| format!("thumbnail request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("thumbnail HTTP {}", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().map_err(|e| format!("thumbnail body: {e}"))?;
+    // JPEG (FF D8) or PNG (89 50 4E 47) — Twitch previews are JPEG.
+    let is_image = bytes.starts_with(&[0xFF, 0xD8]) || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+    if bytes.len() < 256 || !is_image {
+        return Err("thumbnail was not a usable image".into());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create thumb dir: {e}"))?;
+    }
+    let tmp = dest.with_extension("jpg.part");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write thumbnail: {e}"))?;
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("finalize thumbnail: {e}"))?;
+    Ok(dest)
 }
 
 // ---------------------------------------------------------------------------
@@ -856,6 +1099,39 @@ mod tests {
         let r = parse_probe_json(json, "shroud");
         assert!(r.url.is_none());
         assert!(r.error.as_deref().unwrap().contains("no playable stream URL"));
+        assert!(r.headers.is_none());
+    }
+
+    #[test]
+    fn parse_probe_json_extracts_http_headers_for_mpv() {
+        let json = r#"{
+            "live_status": "is_live",
+            "url": "https://x/y.m3u8",
+            "http_headers": {
+                "User-Agent": "yt-dlp/2026.01",
+                "Referer": "https://www.twitch.tv/"
+            }
+        }"#;
+        let r = parse_probe_json(json, "shroud");
+        let h = r.headers.as_deref().unwrap();
+        // Comma-joined "Key: Value" pairs, either order (object key order is not
+        // guaranteed). mpv consumes this as `http-header-fields`.
+        assert!(h.contains("User-Agent: yt-dlp/2026.01"), "got {h}");
+        assert!(h.contains("Referer: https://www.twitch.tv/"), "got {h}");
+        assert!(!h.contains('\n') && !h.contains('\r'));
+    }
+
+    #[test]
+    fn parse_probe_json_headers_sanitised_and_empty_is_none() {
+        // CR/LF in a header value cannot span an mpv property line.
+        let r = parse_probe_json(
+            r#"{"url":"u","http_headers":{"X-A":"a\r\nb"}}"#,
+            "c",
+        );
+        assert_eq!(r.headers.as_deref(), Some("X-A: a  b"));
+        // No string values -> None (never a fabricated header).
+        let r2 = parse_probe_json(r#"{"url":"u","http_headers":{}}"#, "c");
+        assert!(r2.headers.is_none());
     }
 
     #[test]
@@ -949,11 +1225,96 @@ mod tests {
     }
 
     #[test]
-    fn top_streams_is_honest_not_available() {
-        let t = twitch_top_streams();
-        assert!(!t.available);
-        assert!(t.items.is_empty());
-        assert!(t.message.contains("Helix"));
+    fn parse_top_streams_reads_real_fields() {
+        // Captured shape of a real unauthenticated GQL `streams` response.
+        let json = r#"{"data":{"streams":{"edges":[
+            {"node":{"id":"316897185521","title":"RTA in Japan Winter 2026",
+             "viewersCount":26844,"game":{"name":"Crime Crackers"},
+             "broadcaster":{"login":"rtainjapan"},
+             "previewImageURL":"https://static-cdn.jtvnw.net/previews-ttv/live_user_rtainjapan-320x180.jpg"}},
+            {"node":{"id":"2","title":"chatting","viewersCount":5,"game":null,
+             "broadcaster":{"login":"Bob"},"previewImageURL":""}}
+        ]}}}"#;
+        let rows = parse_top_streams(json).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].login, "rtainjapan");
+        assert_eq!(rows[0].game, "Crime Crackers");
+        assert_eq!(rows[0].viewers, 26844);
+        assert!(rows[0].thumbnail.ends_with("320x180.jpg"));
+        // A null game is an honest empty string, not omitted; login lower-cased.
+        assert_eq!(rows[1].game, "");
+        assert_eq!(rows[1].login, "bob");
+        assert_eq!(rows[1].thumbnail, "");
+    }
+
+    #[test]
+    fn parse_top_streams_skips_nodes_without_a_login() {
+        let json = r#"{"data":{"streams":{"edges":[
+            {"node":{"id":"1","title":"x","viewersCount":1,"broadcaster":{"login":""}}},
+            {"node":{"id":"2","title":"y","viewersCount":2,"broadcaster":{"login":"ok"}}},
+            {}
+        ]}}}"#;
+        let rows = parse_top_streams(json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].login, "ok");
+    }
+
+    #[test]
+    fn parse_top_streams_errors_and_missing_data_are_honest() {
+        assert!(parse_top_streams(r#"{"errors":[{"message":"bad query"}]}"#)
+            .unwrap_err()
+            .contains("bad query"));
+        assert!(parse_top_streams(r#"{"data":{}}"#)
+            .unwrap_err()
+            .contains("no data.streams.edges"));
+        assert!(parse_top_streams("not json")
+            .unwrap_err()
+            .contains("no parseable JSON"));
+    }
+
+    #[test]
+    fn top_streams_from_maps_every_state_honestly() {
+        let row = TopStream {
+            id: "1".into(),
+            login: "a".into(),
+            title: "t".into(),
+            game: "g".into(),
+            viewers: 9,
+            thumbnail: "u".into(),
+        };
+        let ok = top_streams_from(Ok(vec![row]));
+        assert!(ok.available && ok.items.len() == 1);
+        let empty = top_streams_from(Ok(Vec::new()));
+        assert!(!empty.available && empty.items.is_empty());
+        assert!(empty.message.contains("no live streams"));
+        let err = top_streams_from(Err("timeout".into()));
+        assert!(!err.available && err.items.is_empty());
+        assert!(err.message.contains("timeout"));
+    }
+
+    #[test]
+    fn thumbnail_path_sanitises_keys() {
+        let d = Path::new("/tmp/x");
+        assert_eq!(thumbnail_path(d, "shroud"), d.join("shroud.jpg"));
+        assert_eq!(thumbnail_path(d, "a/b c"), d.join("abc.jpg"));
+        assert_eq!(thumbnail_path(d, ""), d.join("thumb.jpg"));
+        assert_eq!(thumbnail_path(d, "..%$#"), d.join("thumb.jpg"));
+    }
+
+    #[test]
+    fn fetch_thumbnail_reuses_an_existing_file_without_network() {
+        let dir = std::env::temp_dir().join(format!("galahub_thumb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = thumbnail_path(&dir, "jynxzi");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&p, b"already here").unwrap();
+        // A bogus URL is never contacted when a non-empty file already exists.
+        let got = fetch_thumbnail("https://127.0.0.1:1/nope.jpg", &dir, "jynxzi").unwrap();
+        assert_eq!(got, p);
+        // An empty URL with no cached file is an honest error (no network).
+        let e = fetch_thumbnail("   ", &dir, "brand_new").unwrap_err();
+        assert!(e.contains("no thumbnail URL"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- ad heuristic ------------------------------------------------------

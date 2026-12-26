@@ -71,6 +71,7 @@ use crate::player_bar;
 use crate::player_bar::{ControlAction, MpvCtl};
 use crate::prefs::Prefs;
 use crate::theme::{self, Theme};
+use crate::twitch_ui::{self, DiscoverTab};
 use crate::webview::player_ctrl::{
     self, Decision, PlayerLayout, PlayerLocation, PlayerLocationState, PlayerPrefs,
     PlayerSessionGate, PlayerView, WindowMode,
@@ -629,6 +630,25 @@ pub struct AppView {
     /// Twitch page: add-a-favourite input + focus.
     twitch_add: String,
     twitch_add_focus: FocusHandle,
+    // ── Discover tab strip (NEPU · TWITCH · IPTV · HUB) ──
+    /// The Discover page's selected tab. Defaults to NEPU (the catalog).
+    discover_tab: DiscoverTab,
+    /// A live top-streams directory fetch is in flight.
+    twitch_top_loading: bool,
+    /// Per-channel on-demand probe results (login -> resolve) for the TWITCH
+    /// tab's favourite / top-stream rows.
+    twitch_probe: HashMap<String, twitch::TwitchResolve>,
+    /// Channels currently being probed / played (guards duplicate clicks).
+    twitch_probe_pending: std::collections::HashSet<String>,
+    /// The TWITCH tab's channel input buffer + focus (Play / Favourite).
+    twitch_play_input: String,
+    twitch_play_focus: FocusHandle,
+    /// Honest note from a TWITCH-tab action (playing / not live / error).
+    twitch_tab_note: Option<String>,
+    /// Downloaded preview thumbnails for the directory, keyed by login
+    /// (login -> local file path). gpui hasn't an HTTP client configured, so
+    /// previews are fetched to disk, not loaded from the URL.
+    twitch_thumbs: HashMap<String, String>,
     iptv_add_url: String,
     iptv_add_url_focus: FocusHandle,
     iptv_add_file: String,
@@ -817,6 +837,7 @@ impl AppView {
         let stremio_focus = cx.focus_handle();
         let archive_focus = cx.focus_handle();
         let twitch_add_focus = cx.focus_handle();
+        let twitch_play_focus = cx.focus_handle();
         let iptv_add_url_focus = cx.focus_handle();
         let iptv_add_file_focus = cx.focus_handle();
         let resolver_focus = cx.focus_handle();
@@ -917,6 +938,14 @@ impl AppView {
             twitch_top: None,
             twitch_add: String::new(),
             twitch_add_focus,
+            discover_tab: DiscoverTab::Nepu,
+            twitch_top_loading: false,
+            twitch_probe: HashMap::new(),
+            twitch_probe_pending: std::collections::HashSet::new(),
+            twitch_play_input: String::new(),
+            twitch_play_focus,
+            twitch_tab_note: None,
+            twitch_thumbs: HashMap::new(),
             iptv_add_url: String::new(),
             iptv_add_url_focus,
             iptv_add_file: String::new(),
@@ -5438,9 +5467,553 @@ impl AppView {
         cx.notify();
     }
 
-    /// `twitch_top_streams` (honest not-available — no Helix credentials).
+    /// Load the live top-streams directory off the UI thread (real network).
+    /// Every caller (the `source-twitch` page and the Discover TWITCH tab) goes
+    /// through here so the fetch is shared and never blocks the window.
     fn run_twitch_top(&mut self, cx: &mut Context<Self>) {
-        self.twitch_top = Some(twitch::twitch_top_streams());
+        if self.twitch_top_loading {
+            return;
+        }
+        self.twitch_top_loading = true;
+        self.twitch_tab_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move { twitch::twitch_top_streams() });
+            let top = work.await;
+            // Phase 1: show the directory at once.
+            let jobs: Vec<(String, String)> = if top.available {
+                top.items
+                    .iter()
+                    .filter(|s| !s.thumbnail.is_empty())
+                    .map(|s| (s.login.clone(), s.thumbnail.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.twitch_top = Some(top);
+                view.twitch_top_loading = false;
+                cx.notify();
+            });
+            // Phase 2: fetch each preview to disk (real Twitch CDN bytes) so the
+            // grid can render them — the app has no GPUI HTTP client.
+            let dir = paths::app_data_dir().map(|d| d.join("twitch-thumb"));
+            if let (Some(dir), false) = (dir, jobs.is_empty()) {
+                let work = cx.background_spawn(async move {
+                    let mut map: HashMap<String, String> = HashMap::new();
+                    for (login, url) in jobs {
+                        if let Ok(p) = twitch::fetch_thumbnail(&url, &dir, &login) {
+                            map.insert(login, p.to_string_lossy().to_string());
+                        }
+                    }
+                    map
+                });
+                let thumbs = work.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.twitch_thumbs = thumbs;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ── Discover tab strip (NEPU · TWITCH · IPTV · HUB) ────────────────────────
+
+    /// The Discover page's top tab strip. Clicking a tab switches the panel;
+    /// opening TWITCH lazily starts the directory fetch.
+    fn render_discover_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut strip = div().flex().flex_row().items_center().gap(px(6.));
+        for tab in DiscoverTab::ALL {
+            let active = self.discover_tab == tab;
+            strip = strip.child(
+                div()
+                    .id(tab.id())
+                    .px(px(16.))
+                    .py(px(7.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent)
+                            .text_color(t.on_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.discover_tab != tab {
+                            this.discover_tab = tab;
+                            if tab == DiscoverTab::Twitch && this.twitch_top.is_none() {
+                                this.run_twitch_top(cx);
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(tab.label()),
+            );
+        }
+        strip.into_any_element()
+    }
+
+    /// An honest "not ported yet" panel with the standard card chrome (IPTV /
+    /// HUB). No fake content — another worker fills these in.
+    fn render_not_ported_panel(&self, tab: DiscoverTab) -> AnyElement {
+        let t = self.theme.clone();
+        let msg = tab.placeholder().unwrap_or("Not ported yet.");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(16.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(msg.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_faint)
+                    .child("This tab is reserved in the Discover strip; its panel is not implemented in this build yet."),
+            )
+            .into_any_element()
+    }
+
+    /// The TWITCH tab body: the live top-streams grid, a channel Play/Favourite
+    /// input, and the favourites list — all real fields, honest empty/error
+    /// states, network work off the UI thread.
+    fn render_twitch_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let gate_open = writes::WriteGate::from_env().is_allowed();
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(12.));
+
+        if let Some(note) = &self.twitch_tab_note {
+            col = col.child(self.source_note_bar(note));
+        }
+
+        // ── Channel input: Play (resolve + mpv) / Favourite (gated write) ──
+        let input = self.twitch_play_field(window, cx);
+        let play_btn = self.src_button(("disc-twitch-play", 0), "▶ Play".into(), cx, |this, cx| {
+            let ch = this.twitch_play_input.clone();
+            this.twitch_resolve_channel(ch, true, cx);
+        });
+        let fav_btn = self.src_button(("disc-twitch-fav", 0), "★ Favourite".into(), cx, |this, cx| {
+            let ch = this.twitch_play_input.clone();
+            this.twitch_write(true, ch, cx);
+        });
+        let input_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(input)
+            .child(play_btn)
+            .child(fav_btn)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("Channel, @handle or URL — resolved live with yt-dlp, played in mpv."),
+            );
+        col = col.child(self.src_section("OPEN A CHANNEL", input_row.into_any_element()));
+
+        // ── Live top-streams directory ──
+        let mut live = div().flex().flex_col().gap(px(10.)).w(relative(1.));
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child("LIVE NOW — TWITCH DIRECTORY"),
+            )
+            .child(self.src_button(("disc-twitch-reload", 0), "↻ Reload".into(), cx, |this, cx| {
+                this.twitch_top = None;
+                this.run_twitch_top(cx);
+            }))
+            .when(self.twitch_top_loading, |d| {
+                d.child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_faint).child("loading…"))
+            });
+        live = live.child(header);
+        if let Some(top_res) = self.twitch_top.clone() {
+            live = live.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .child(top_res.message.clone()),
+            );
+            if top_res.available && !top_res.items.is_empty() {
+                let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.)).w(relative(1.));
+                for (i, s) in top_res.items.iter().enumerate() {
+                    grid = grid.child(self.twitch_stream_card(s, i, cx));
+                }
+                live = live.child(grid);
+            }
+        } else {
+            live = live.child(self.src_empty(
+                "No directory loaded yet — press Reload to fetch Twitch's live streams.",
+            ));
+        }
+        col = col.child(self.src_section("TOP STREAMS", live.into_any_element()));
+
+        // ── Favourites ──
+        let mut favs = div().flex().flex_col().gap(px(6.)).w(relative(1.));
+        match &self.twitch_favs {
+            Err(e) => {
+                favs = favs.child(self.src_empty(&format!("Twitch favourites unreadable — {e}")))
+            }
+            Ok(list) if list.is_empty() => favs = favs.child(self.src_empty(
+                "No favourites yet — add a channel above (★ Favourite) to keep it here.",
+            )),
+            Ok(list) => {
+                for (i, f) in list.clone().into_iter().enumerate() {
+                    let channel = f.channel.clone();
+                    let login = channel.clone();
+                    let probe = self.twitch_probe.get(&login).cloned();
+                    let pending = self.twitch_probe_pending.contains(&login);
+                    let status = if pending {
+                        "checking…".to_string()
+                    } else {
+                        twitch_ui::probe_label(probe.as_ref())
+                    };
+                    let status_color = if probe.as_ref().map(|p| p.live).unwrap_or(false) {
+                        t.accent
+                    } else {
+                        t.text_dim
+                    };
+                    let mut row = div()
+                        .id(("disc-twitch-fave", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .py(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("@{channel}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(11.))
+                                .text_color(status_color)
+                                .child(status),
+                        );
+                    let play_ch = login.clone();
+                    row = row.child(
+                        div()
+                            .id(("disc-twitch-fplay", i))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.accent)
+                            .text_color(t.on_accent)
+                            .text_size(px(theme::TEXT_TAG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.accent_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.twitch_resolve_channel(play_ch.clone(), true, cx)
+                            }))
+                            .child("▶ Play"),
+                    );
+                    let chk_ch = login.clone();
+                    row = row.child(
+                        div()
+                            .id(("disc-twitch-fcheck", i))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.bg3)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_dim)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.twitch_resolve_channel(chk_ch.clone(), false, cx)
+                            }))
+                            .child("⟳ Check"),
+                    );
+                    if gate_open {
+                        let rm = login.clone();
+                        row = row.child(
+                            div()
+                                .id(("disc-twitch-frm", i))
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg3)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(theme::TEXT_TAG))
+                                .text_color(t.text_dim)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(t.danger).text_color(t.danger))
+                                .on_click(cx.listener(move |this, _, _, cx| this.twitch_write(false, rm.clone(), cx)))
+                                .child("✕"),
+                        );
+                    }
+                    favs = favs.child(row);
+                }
+            }
+        }
+        col = col.child(self.src_section("FAVOURITES", favs.into_any_element()));
+        col.into_any_element()
+    }
+
+    /// One top-stream card: real preview thumbnail (loaded from Twitch's CDN),
+    /// login, game + viewer count, and the stream title. Clicking it plays.
+    fn twitch_stream_card(
+        &self,
+        s: &twitch::TopStream,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let login = s.login.clone();
+        let meta = twitch_ui::stream_meta(&s.game, s.viewers);
+        let title = if s.title.trim().is_empty() {
+            "—".to_string()
+        } else {
+            s.title.clone()
+        };
+        let mut thumb = div()
+            .w(relative(1.))
+            .h(px(158.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg3)
+            .overflow_hidden();
+        let art = self
+            .twitch_thumbs
+            .get(&s.login)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file());
+        if let Some(file) = art {
+            // Real preview bytes fetched from Twitch's CDN to disk.
+            thumb = thumb.child(
+                img(file)
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            );
+        } else {
+            thumb = thumb.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child(if s.thumbnail.is_empty() { "no preview" } else { "preview loading…" }),
+            );
+        }
+        let play_login = login.clone();
+        div()
+            .id(("disc-twitch-card", idx))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w(px(280.))
+            .p(px(8.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .hover(|d| d.border_color(t.accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.twitch_resolve_channel(play_login.clone(), true, cx)
+            }))
+            .child(thumb)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child(format!("@{login}")),
+                    )
+                    .child(div().flex_1())
+                    .child(self.src_badge("● LIVE".into(), true)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .child(meta),
+            )
+            .child(
+                div()
+                    .w(relative(1.))
+                    .overflow_hidden()
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    /// The TWITCH tab's channel input (a real text field with its own focus).
+    fn twitch_play_field(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let focus = self.twitch_play_focus.clone();
+        let focused = focus.is_focused(window);
+        let empty = self.twitch_play_input.is_empty();
+        let shown = if empty {
+            "channel or @handle".to_string()
+        } else {
+            self.twitch_play_input.clone()
+        };
+        div()
+            .id("disc-twitch-input")
+            .track_focus(&focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(280.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.input_border })
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if empty { t.text_faint } else { t.text })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.twitch_play_focus.clone(), cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    let ch = this.twitch_play_input.clone();
+                    this.twitch_resolve_channel(ch, true, cx);
+                    return;
+                }
+                if edit_line(&mut this.twitch_play_input, ev) {
+                    cx.notify();
+                }
+            }))
+            .child(shown)
+            .into_any_element()
+    }
+
+    /// Resolve a channel off the UI thread; when `play`, load the winner into
+    /// mpv (with the resolver headers), otherwise just record the probe result.
+    fn twitch_resolve_channel(&mut self, channel: String, play: bool, cx: &mut Context<Self>) {
+        let ch = channel.trim().to_string();
+        if ch.is_empty() {
+            self.twitch_tab_note = Some(if play {
+                "Twitch: enter a channel first.".into()
+            } else {
+                "Twitch: enter a channel to check.".into()
+            });
+            cx.notify();
+            return;
+        }
+        let (_, login) = twitch::normalize(&ch);
+        let key = if login.is_empty() { ch.clone() } else { login.clone() };
+        if !self.twitch_probe_pending.insert(key.clone()) {
+            return; // already probing this channel
+        }
+        self.twitch_tab_note = Some(if play {
+            format!("Resolving Twitch channel “{ch}”…")
+        } else {
+            format!("Checking @{key}…")
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ch2 = ch.clone();
+            let work = cx.background_spawn(async move { twitch::twitch_resolve(&ch2) });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.twitch_probe_finished(key, res, play, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Main-thread completion of a channel resolve. Records the probe, and on a
+    /// Play loads the stream (with yt-dlp's `http_headers`) into mpv.
+    fn twitch_probe_finished(
+        &mut self,
+        key: String,
+        res: Result<twitch::TwitchResolve, String>,
+        play: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.twitch_probe_pending.remove(&key);
+        match res {
+            Ok(r) => {
+                let note = twitch_ui::resolve_note(&r);
+                let store_key = if r.login.is_empty() { key.clone() } else { r.login.clone() };
+                let url = r.url.clone();
+                let headers = r.headers.clone();
+                let title = if r.title.trim().is_empty() {
+                    format!("@{store_key}")
+                } else {
+                    r.title.clone()
+                };
+                self.twitch_probe.insert(store_key, r);
+                if play {
+                    match url {
+                        Some(u) => {
+                            self.twitch_tab_note = Some(note.clone());
+                            eprintln!("[twitch] PLAY {note} — {u}");
+                            self.play_path_with_headers(u, headers, Some(title), cx);
+                            return; // play_path already notified
+                        }
+                        None => self.twitch_tab_note = Some(note),
+                    }
+                } else {
+                    self.twitch_tab_note = Some(note);
+                }
+            }
+            Err(e) => {
+                self.twitch_tab_note = Some(format!("Twitch resolve failed: {e}"));
+            }
+        }
         cx.notify();
     }
 
@@ -7477,6 +8050,40 @@ impl AppView {
     /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
     fn render_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
+
+        // ── DISCOVER TAB STRIP: NEPU · TWITCH · IPTV · HUB ──
+        // NEPU keeps the existing catalog behaviour; the other three render a
+        // panel of their own. (No NEPU catalog load is triggered off the NEPU
+        // tab.)
+        if self.discover_tab != DiscoverTab::Nepu {
+            let sub = self.discover_status();
+            let heading = self.page_heading("Discover", Some(sub));
+            let tabs = self.render_discover_tabs(cx);
+            let body = match self.discover_tab {
+                DiscoverTab::Twitch => {
+                    if self.twitch_top.is_none() && !self.twitch_top_loading {
+                        self.run_twitch_top(cx);
+                    }
+                    self.render_twitch_tab(window, cx)
+                }
+                DiscoverTab::Iptv | DiscoverTab::Hub => {
+                    self.render_not_ported_panel(self.discover_tab)
+                }
+                DiscoverTab::Nepu => unreachable!("handled above"),
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .gap(px(10.))
+                .child(heading)
+                .child(tabs)
+                .child(body)
+                .into_any_element();
+        }
+
         self.ensure_discover_catalog(window, cx);
         let state = self.slot_state(CatSlot::Discover).clone();
         let sub = self.discover_status();
@@ -7672,6 +8279,7 @@ impl AppView {
             .min_h(px(0.))
             .gap(px(10.))
             .child(self.page_heading("Discover", Some(sub)))
+            .child(self.render_discover_tabs(cx))
             .child(sources)
             .child(col)
             .into_any_element()

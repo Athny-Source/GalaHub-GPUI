@@ -18,6 +18,7 @@ mod settings;
 mod titles;
 mod shell;
 mod theme;
+mod twitch_ui;
 mod webview;
 
 use gpui_kit::{
