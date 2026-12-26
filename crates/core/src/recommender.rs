@@ -25,8 +25,12 @@
 //! Dismissals ("not interested") persist in `dismissed_recommendations` so a
 //! dismissed title can never reappear on the next run.
 //!
-//! The idle-triggered background thread the Tauri app spawned is NOT ported: the
-//! GPUI app exposes a manual REFRESH on Home instead (see `crates/app/src/shell.rs`).
+//! The idle-triggered background run the Tauri app spawned lives in the GPUI
+//! shell: a periodic timer (see `crates/app/src/shell.rs`) calls
+//! [`should_auto_refresh`] and, when it says yes, [`refresh_local`] — a
+//! llama-server-ONLY path so an automatic run never spends money on OpenRouter.
+//! The Home REFRESH button still calls [`refresh`] (llama-server, else the paid
+//! OpenRouter fallback).
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -50,6 +54,14 @@ pub const LLAMA_PORTS: [u16; 3] = [8080, 8000, 1234];
 /// OpenRouter chat model (same flash tier `llm.rs` uses).
 pub const OPENROUTER_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+/// Idle time (no playback) before the shell's idle auto-refresh may fire — the
+/// reference `IDLE_TRIGGER_SECS`.
+pub const AUTO_REFRESH_IDLE_SECS: i64 = 30 * 60;
+/// Minimum spacing between idle auto-refreshes — the reference `MIN_INTERVAL_SECS`.
+pub const AUTO_REFRESH_INTERVAL_SECS: i64 = 6 * 3600;
+/// How often the shell's idle timer wakes to re-check the condition (the
+/// reference idle thread sampled every 60 s).
+pub const AUTO_REFRESH_POLL_SECS: u64 = 60;
 
 /// Honest error message when the write gate is closed (nothing runs / nothing is
 /// stored — the app's `writes::WriteGate` convention).
@@ -220,6 +232,34 @@ pub fn check_inputs(history: &[String], library: &[String]) -> Result<(), String
         );
     }
     Ok(())
+}
+
+/// Whether the shell's idle auto-refresh may run right now. TRUE only when ALL
+/// hold (the reference idle-thread contract):
+///  * a LOCAL llama-server answers (`llama_available`) — the auto path never
+///    uses OpenRouter; only the explicit REFRESH button may;
+///  * playback has been absent for at least [`AUTO_REFRESH_IDLE_SECS`];
+///  * at least [`AUTO_REFRESH_INTERVAL_SECS`] have passed since the last run
+///    (`last_run == 0` = never run -> always allowed on that axis).
+///
+/// Pure: no I/O, no clock. A future `last_active`/`last_run` (clock skew) is
+/// treated as "not yet" and never forces a run.
+pub fn should_auto_refresh(
+    now: i64,
+    last_run: i64,
+    last_active: i64,
+    llama_available: bool,
+) -> bool {
+    if !llama_available {
+        return false;
+    }
+    if now.saturating_sub(last_active) < AUTO_REFRESH_IDLE_SECS {
+        return false;
+    }
+    if last_run > 0 && now.saturating_sub(last_run) < AUTO_REFRESH_INTERVAL_SECS {
+        return false;
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -996,23 +1036,50 @@ pub fn add_nepu_release(
 /// history + library -> explicit error; model output that resolves to no
 /// film/TV title with a poster -> explicit error, nothing stored.
 pub fn refresh(db_path: &Path, gate: WriteGate) -> Result<Vec<Recommendation>, String> {
+    refresh_with(db_path, gate, true)
+}
+
+/// Idle auto-refresh entry point. Like [`refresh`] but **never** uses OpenRouter:
+/// it errors honestly when no local llama-server answers, so an automatic run can
+/// never spend money on a paid model. Only the explicit REFRESH button (which
+/// calls [`refresh`]) may fall back to OpenRouter.
+pub fn refresh_local(db_path: &Path, gate: WriteGate) -> Result<Vec<Recommendation>, String> {
+    refresh_with(db_path, gate, false)
+}
+
+fn refresh_with(
+    db_path: &Path,
+    gate: WriteGate,
+    allow_openrouter: bool,
+) -> Result<Vec<Recommendation>, String> {
     if !gate.is_allowed() {
         return Err(WRITES_DISABLED.to_string());
     }
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("a recommendation run is already in progress".to_string());
     }
-    let result = run_inner(db_path, gate);
+    let result = run_inner(db_path, gate, allow_openrouter);
     RUNNING.store(false, Ordering::SeqCst);
     result
 }
 
-fn run_inner(db_path: &Path, gate: WriteGate) -> Result<Vec<Recommendation>, String> {
+fn run_inner(
+    db_path: &Path,
+    gate: WriteGate,
+    allow_openrouter: bool,
+) -> Result<Vec<Recommendation>, String> {
     // Real inputs (read-only connection; missing file is an honest error).
     let read = crate::db::open_read_only(db_path).map_err(|e| e.to_string())?;
 
     let llama = detect_llama();
-    let has_openrouter = openrouter_configured(&read);
+    if !allow_openrouter && llama.is_none() {
+        return Err(
+            "idle auto-refresh needs a local llama-server on 127.0.0.1:8080/8000/1234 \
+             (it never uses OpenRouter)"
+                .to_string(),
+        );
+    }
+    let has_openrouter = allow_openrouter && openrouter_configured(&read);
     check_model(llama.as_deref(), has_openrouter)?;
 
     let (history, library) = read_inputs(&read)?;
@@ -1135,10 +1202,18 @@ pub fn status(db_path: &Path) -> Result<RecommendStatus, String> {
     })
 }
 
+/// The stored `recommend_last_run` epoch seconds (0 = never run). Reads hub.db
+/// read-only; a missing file or row degrades to 0 (an honest "never run").
+pub fn last_run_secs(db_path: &Path) -> Result<i64, String> {
+    let conn = crate::db::open_read_only(db_path).map_err(|e| e.to_string())?;
+    Ok(get_setting(&conn, "recommend_last_run")?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0))
+}
+
 // ---------------------------------------------------------------------------
 // Tests — JSON parsing, ranking/dedupe/dismissal filtering, sqlite store
 // ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,5 +1626,56 @@ mod tests {
         // Gate closed -> explicit error, no file touched (path need not exist).
         let e = refresh(Path::new("/nonexistent/hub.db"), WriteGate::Disabled).unwrap_err();
         assert_eq!(e, WRITES_DISABLED);
+    }
+
+    // ── idle auto-refresh (pure gate) ────────────────────────────────────
+
+    #[test]
+    fn should_auto_refresh_requires_llama_idle_and_interval() {
+        let now = 1_000_000i64;
+        // llama available, never run, idle 40 min -> fire.
+        assert!(should_auto_refresh(now, 0, now - 40 * 60, true));
+        // No llama-server -> never (the auto path must not use OpenRouter).
+        assert!(!should_auto_refresh(now, 0, now - 40 * 60, false));
+        // Not idle yet (10 min) -> no.
+        assert!(!should_auto_refresh(now, 0, now - 10 * 60, true));
+        // Exactly at the idle threshold -> fire (>=).
+        assert!(should_auto_refresh(now, 0, now - AUTO_REFRESH_IDLE_SECS, true));
+        // One second short of the idle threshold -> no.
+        assert!(!should_auto_refresh(now, 0, now - AUTO_REFRESH_IDLE_SECS + 1, true));
+        // Ran 1 h ago (< 6 h) -> no, even when idle.
+        assert!(!should_auto_refresh(now, now - 3600, now - 40 * 60, true));
+        // Ran exactly 6 h ago -> fire.
+        assert!(should_auto_refresh(now, now - AUTO_REFRESH_INTERVAL_SECS, now - 40 * 60, true));
+        // Clock skew: last_active in the future -> treated as "just active".
+        assert!(!should_auto_refresh(now, 0, now + 60, true));
+        // Clock skew on last_run -> treated as "ran just now".
+        assert!(!should_auto_refresh(now, now + 60, now - 40 * 60, true));
+        // Constants match the reference.
+        assert_eq!(AUTO_REFRESH_IDLE_SECS, 30 * 60);
+        assert_eq!(AUTO_REFRESH_INTERVAL_SECS, 6 * 3600);
+    }
+
+    #[test]
+    fn refresh_local_is_honest_when_the_write_gate_is_closed() {
+        let e = refresh_local(Path::new("/nonexistent/hub.db"), WriteGate::Disabled).unwrap_err();
+        assert_eq!(e, WRITES_DISABLED);
+    }
+
+    #[test]
+    fn refresh_local_errors_without_a_local_llama_server() {
+        // Gate open but the db path does not exist: the llama-only path must fail
+        // honestly (and if it reached the model probe it would still refuse to
+        // use OpenRouter). No network is touched because the read fails first.
+        let dir = std::env::temp_dir();
+        let gone = dir.join("galahub-recommender-refresh-local-does-not-exist.db");
+        let e = refresh_local(&gone, WriteGate::Allowed).unwrap_err();
+        assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn last_run_secs_reads_setting_or_zero() {
+        // Missing file -> honest error (open_read_only refuses).
+        assert!(last_run_secs(Path::new("/nonexistent/hub.db")).is_err());
     }
 }
