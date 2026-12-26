@@ -460,7 +460,7 @@ Landed on master after the 12-23 audit (all with unit tests; `galahub-core` 604+
 - **Home** — recommender live (see above).
 - **Library** — Playlists tab.
 - **Calendar** — `⌁ Watchlist RSS` button → RSS Watch page (`crates/core/src/rss_watch.rs`, `rss_ui.rs`; feed add/poll/remove/toggle gated; title-matched against tracked releases; background 20-min poller + torrent dispatch not ported).
-- **Auto-download (`autodl`)** — see worklog/commit for status.
+- **Auto-download (`autodl`)** — `crates/core/src/autodl.rs` (hub.db `auto_downloads` journal, enable/cap settings, pure eviction/pick policy, gated writes) + Downloads/Settings `render_autodl_card` (journal rows, enable, cap presets, Clean up now, per-row Delete, Download top 5 picks now) + Home PICKED FOR YOU "SAVED" badge. Honest leftovers: live NEPU resolve→download episode path and `autodl_download_episode` not wired (only picks carrying a direct-URL `play_url` enqueue).
 - **Linux system** — real `statvfs` free-space probe (`system::free_bytes_for`), so the download disk-space guard is live on Linux.
 
 Still not ported (tracked above): torrent engine, IPTV recorder, Discord RPC, tray/media keys, command palette/hotkeys, Trakt/scrobble, Stremio catalog/meta, watch providers, RSS background poller + torrent dispatch, Tauri idle OpenRouter fallback.
