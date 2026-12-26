@@ -4,6 +4,7 @@
 //! is an explicit empty/unavailable state.
 
 use galahub_core::db::{HistoryEntry, Recommendation};
+use galahub_core::recommender::RecommendStatus;
 use galahub_core::system::SystemSnapshot;
 
 /// Short uppercase label for a recommendation's `source` column (reference
@@ -204,6 +205,37 @@ pub fn page_bounds(len: usize, page: usize, per: usize) -> (usize, usize) {
     (page.min(pages - 1), pages)
 }
 
+/// The recommender status line shown under PICKED FOR YOU / in the Spotlight
+/// empty state: last run (real date or "never run"), the model used, the live
+/// model availability, and the stored pick count. Everything comes from real
+/// `recommender::status` data — nothing is invented. `None` when no status has
+/// been read yet (the line is simply absent).
+pub fn rec_status_line(status: Option<&RecommendStatus>) -> Option<String> {
+    let s = status?;
+    let when = crate::library::fmt_date(s.last_run);
+    let model = if s.model_used.is_empty() {
+        "unknown model".to_string()
+    } else {
+        s.model_used.clone()
+    };
+    let avail = match (&s.llama_server, s.openrouter) {
+        (Some(base), _) => format!("llama-server {base}"),
+        (None, true) => "OpenRouter key set (no llama-server)".to_string(),
+        (None, false) => "no model reachable".to_string(),
+    };
+    Some(if when.is_empty() {
+        format!(
+            "Recommender: never run · {avail} · {} pick(s) stored",
+            s.stored_count
+        )
+    } else {
+        format!(
+            "Recommender: last run {when} · {model} · {avail} · {} pick(s) stored",
+            s.stored_count
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +402,45 @@ mod tests {
         assert_eq!(page_bounds(0, 0, 3), (0, 1));
         // per=0 is guarded (never divides by zero).
         assert_eq!(page_bounds(4, 0, 0), (0, 4));
+    }
+
+    fn status(last_run: i64, model_used: &str, llama: Option<&str>, or: bool, stored: i64) -> RecommendStatus {
+        RecommendStatus {
+            last_run,
+            model_used: model_used.into(),
+            llama_server: llama.map(|s| s.into()),
+            openrouter: or,
+            stored_count: stored,
+            suggestion_count: 0,
+        }
+    }
+
+    #[test]
+    fn rec_status_line_reports_real_values_or_never_run() {
+        assert_eq!(rec_status_line(None), None);
+        // Never run, no model reachable, zero stored — honest, nothing invented.
+        let s = status(0, "", None, false, 0);
+        assert_eq!(
+            rec_status_line(Some(&s)).unwrap(),
+            "Recommender: never run · no model reachable · 0 pick(s) stored"
+        );
+        // A real run via a local llama-server.
+        let s = status(
+            1_700_000_000,
+            "llama-server (http://127.0.0.1:8080)",
+            Some("http://127.0.0.1:8080"),
+            false,
+            7,
+        );
+        assert_eq!(
+            rec_status_line(Some(&s)).unwrap(),
+            "Recommender: last run 2023-11-14 · llama-server (http://127.0.0.1:8080) · llama-server http://127.0.0.1:8080 · 7 pick(s) stored"
+        );
+        // A real run via the OpenRouter fallback; unknown model is stated honestly.
+        let s = status(1_700_000_000, "", None, true, 3);
+        assert_eq!(
+            rec_status_line(Some(&s)).unwrap(),
+            "Recommender: last run 2023-11-14 · unknown model · OpenRouter key set (no llama-server) · 3 pick(s) stored"
+        );
     }
 }
