@@ -87,6 +87,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("init hub.db schema: {e}"))?;
     // Per-module schemas already ported in galahub-core.
     crate::arbitration::ensure_schema(conn)?;
+    crate::autodl::ensure_schema(conn)?;
     crate::posters::ensure_schema(conn)?;
     crate::poster_store::ensure_schema(conn)?;
     crate::twitch::ensure_schema(conn)?;

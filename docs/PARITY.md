@@ -177,8 +177,14 @@ or `crates/app/src/`.
 - archiveorg_resolve → `core::archiveorg::archiveorg_resolve`
 - archiveorg_play → `core::archiveorg::archiveorg_play`
 
-### autodl.rs (7) — N 7
-- autodl_delete, autodl_download_episode, autodl_get, autodl_list, autodl_set, autodl_sweep, autodl_top_picks → N
+### autodl.rs (7) — P 6, N 1
+- autodl_get → `core::autodl::config` + app AUTO-DOWNLOAD card (P)
+- autodl_list → `core::autodl::list_all` + journal view (P)
+- autodl_set → `core::autodl::set_config` (gated) (P)
+- autodl_delete → `core::autodl::delete_item` (gated; `is_deletable_path` guard) (P)
+- autodl_sweep → `core::autodl::sweep_core` (gated) (P)
+- autodl_top_picks → `core::autodl` journal/CRUD + app action; enqueues stored direct-URL picks, NEPU picks reported honestly (P, resolver download path not wired)
+- autodl_download_episode → N (needs the live NEPU resolver download path)
 
 ### cinejoy.rs (4) — P 2, N 2
 - cinejoy_lanes → `core::cinejoy::fetch_lanes` (P)
@@ -392,9 +398,15 @@ or `crates/app/src/`.
   DOWNLOADS card reads the real queue snapshot. **Updated 2026-12-24 closeout:** the
   runner is **proven live end to end** (real yt-dlp, ≥1080p, no `--limit-rate`,
   ~3.3–3.7 MiB/s, 2.84 MB mkv on disk), but the GPUI page has **no manual URL +
-  quality + Start row** yet (a worker is adding it this round). Still not ported: the
-  Tauri auto-download watcher (`autodl`) — its hub.db `auto_downloads` journal is
-  **separate** from the manual Downloads queue — and per-episode season queueing UI.
+  quality + Start row** yet (a worker is adding it this round). **Auto-download
+  (`autodl`) ported** (2026-12-26): `core::autodl` owns the separate hub.db
+  `auto_downloads` journal + the `autodl_enabled`/`autodl_cap_gb` settings, the
+  pure policy (`is_deletable_path`/`eviction_plan`/`is_watched_finished`/
+  `canon_title`/`pick_state`) and gated writes; the GPUI Downloads + Settings
+  pages show the real journal with enable/cap/cleanup/delete. **Leftover:** the
+  live NEPU *download* path (resolve a pick/episode to an inline manifest and
+  enqueue) is not wired — `autodl_top_picks` enqueues stored direct-URL picks
+  and reports NEPU picks honestly; `autodl_download_episode` is not ported.
 - **Stremio catalog/meta/player/subs.** 9 commands not ported (only addon list +
   streams are).
 - **Clip recorder + screenshot.** 11 commands not ported.

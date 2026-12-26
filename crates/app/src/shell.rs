@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use galahub_core::arbitration;
 use galahub_core::archiveorg;
+use galahub_core::autodl;
 use galahub_core::downloads;
 use galahub_core::downloads_runner::STATUS_PAUSED;
 use galahub_core::db::{
@@ -54,6 +55,7 @@ use gpui_kit::{
 };
 
 use crate::art;
+use crate::autodl_ui;
 use crate::browse::{self, AnimeChip, TvChip};
 use crate::catalog::{self, CatalogState, CatalogTab, CatalogView};
 use crate::catalog_filters::{self, CatalogSelection};
@@ -820,6 +822,12 @@ pub struct AppView {
     settings_map: Result<BTreeMap<String, String>, String>,
     /// Honest note from a read-only Settings control click (U7 note).
     settings_note: Option<String>,
+    /// Auto-download (autodl): the real `auto_downloads` journal + `autodl_*`
+    /// config read from hub.db (a separate journal from the manual Downloads
+    /// queue — see docs/PARITY.md).
+    autodl: autodl_ui::AutodlModel,
+    /// Honest note from the last auto-download action (toggle/cap/cleanup/delete).
+    autodl_note: Option<String>,
     /// U8b poster art: the data dir holding `posters/` (`posters/w342`,
     /// `posters/w780`), the hub.db `path -> TMDB key` maps from
     /// `poster_cache` / `backdrop_cache`, and the bounded decoded-texture LRU.
@@ -1301,6 +1309,8 @@ impl AppView {
             player_idle_ticks: 0,
             settings_map: Ok(BTreeMap::new()),
             settings_note: None,
+            autodl: autodl_ui::AutodlModel::default(),
+            autodl_note: None,
             art_root: std::path::PathBuf::new(),
             art_keys: db::ArtKeys::default(),
             art_cache: art::ArtCache::new_entity(art::TEXTURE_BUDGET_BYTES, cx),
@@ -1692,6 +1702,22 @@ impl AppView {
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
                 self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
                 self.settings_map = db::settings_all(&conn).map_err(|e| e.to_string());
+                // Auto-download journal + config (separate from the manual queue).
+                // A missing `auto_downloads` table (an old hub.db) is an honest
+                // empty state, never an error.
+                self.autodl = match autodl::config(&conn) {
+                    Ok(cfg) => match autodl::list_all(&conn, false) {
+                        Ok(items) => autodl_ui::AutodlModel::loaded(cfg, items),
+                        Err(e) if e.contains("no such table") => {
+                            autodl_ui::AutodlModel::loaded(cfg, Vec::new())
+                        }
+                        Err(e) => autodl_ui::AutodlModel::unavailable(e),
+                    },
+                    Err(e) if e.contains("no such table") => {
+                        autodl_ui::AutodlModel::loaded(autodl::default_config(), Vec::new())
+                    }
+                    Err(e) => autodl_ui::AutodlModel::unavailable(e),
+                };
                 // Hub → STATS: real watch-history aggregates from hub.db.
                 self.hub_stats =
                     watch_stats::compute(&conn, writes::now_unix()).map_err(|e| e.to_string());
@@ -1752,6 +1778,7 @@ impl AppView {
                 self.speeds = Err(e.clone());
                 self.watchlist = Err(e.clone());
                 self.settings_map = Err(e.clone());
+                self.autodl = autodl_ui::AutodlModel::unavailable(e.clone());
                 self.hub_stats = Err(e);
             }
         }
@@ -9800,6 +9827,9 @@ impl AppView {
                     let hovered = self.home_hover.as_deref() == Some(key.as_str());
                     let play_url = r.play_url.clone().unwrap_or_default();
                     let title = r.title.clone();
+                    // The autodl journal marks a pick already downloaded/saving
+                    // (reference `Recommended.tsx` "Saved" badge).
+                    let saved = autodl::pick_is_saved(&r.title, &self.autodl.items);
                     let mut poster = div()
                         .relative()
                         .w(relative(1.))
@@ -9894,6 +9924,21 @@ impl AppView {
                                             .text_color(t.accent)
                                             .child(home::rec_source_label(&r.source)),
                                     )
+                                    .when(saved, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_PILL))
+                                                .bg(t.bg3)
+                                                .border_1()
+                                                .border_color(t.accent)
+                                                .text_size(px(theme::TEXT_TAG))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .child("SAVED"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -14684,6 +14729,247 @@ impl AppView {
         cx.notify();
     }
 
+    // ── Auto-download (autodl): the `auto_downloads` journal + `autodl_*` config ──
+    //
+    // Writes go through `galahub_core::autodl`'s gate + backup (the same
+    // `writes::WriteGate` the Settings page uses). A closed gate = an honest
+    // note and hub.db is untouched. The journal is a separate store from the
+    // manual Downloads queue (docs/PARITY.md).
+
+    /// Enable/disable the feature (gated). Reloads the journal from hub.db.
+    fn autodl_toggle(&mut self, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.autodl_note = Some(format!("Auto-download: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let want = !self.autodl.is_enabled();
+        let cap = self
+            .autodl
+            .config
+            .as_ref()
+            .map(|c| c.cap_gb)
+            .unwrap_or(autodl::DEFAULT_CAP_GB);
+        let note = match autodl::open() {
+            Ok(conn) => match autodl::set_config(&conn, &writes::WriteGate::Allowed, want, cap) {
+                Ok(cfg) => format!(
+                    "Auto-download {} · storage cap {} GB",
+                    if cfg.enabled { "enabled" } else { "disabled" },
+                    cfg.cap_gb
+                ),
+                Err(e) => format!("nothing saved — {e}"),
+            },
+            Err(e) => format!("nothing saved — {e}"),
+        };
+        self.autodl_note = Some(note);
+        self.load();
+        cx.notify();
+    }
+
+    /// Set the storage cap (GB) through the gate. Reloads the journal.
+    fn autodl_set_cap(&mut self, gb: u32, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.autodl_note = Some(format!("Auto-download: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let enabled = self.autodl.is_enabled();
+        let note = match autodl::open() {
+            Ok(conn) => match autodl::set_config(&conn, &writes::WriteGate::Allowed, enabled, gb) {
+                Ok(cfg) => format!("Storage cap set to {} GB.", cfg.cap_gb),
+                Err(e) => format!("nothing saved — {e}"),
+            },
+            Err(e) => format!("nothing saved — {e}"),
+        };
+        self.autodl_note = Some(note);
+        self.load();
+        cx.notify();
+    }
+
+    /// Delete one journal row (and its file when it lives inside the downloads
+    /// dir — `is_deletable_path` guards every `remove_file`).
+    fn autodl_delete(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.autodl_note = Some(format!("Auto-download: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let dir = match autodl::app_downloads_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                self.autodl_note = Some(format!("nothing deleted — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let note = match autodl::open() {
+            Ok(conn) => {
+                match autodl::delete_item(&conn, &writes::WriteGate::Allowed, id, true, &dir) {
+                    Ok(()) => format!("Deleted auto-download #{id} (its file too when it was inside the downloads dir)."),
+                    Err(e) => format!("nothing deleted — {e}"),
+                }
+            }
+            Err(e) => format!("nothing deleted — {e}"),
+        };
+        self.autodl_note = Some(note);
+        self.load();
+        cx.notify();
+    }
+
+    /// One sweep: delete-on-finish (>= 95% watched) then cap enforcement.
+    fn autodl_cleanup(&mut self, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.autodl_note = Some(format!("Auto-download: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        let dir = match autodl::app_downloads_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                self.autodl_note = Some(format!("cleanup skipped — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let note = match autodl::open() {
+            Ok(conn) => match autodl::sweep_core(&conn, &writes::WriteGate::Allowed, &dir) {
+                Ok(rep) => {
+                    let mut parts = Vec::new();
+                    if rep.freed_bytes > 0 {
+                        parts.push(format!("freed {}", autodl::human_bytes(rep.freed_bytes)));
+                    } else {
+                        parts.push("nothing needed cleaning up".to_string());
+                    }
+                    for t in &rep.deleted_watched {
+                        parts.push(format!("removed watched file: {t}"));
+                    }
+                    for t in &rep.evicted {
+                        parts.push(format!("evicted (over cap): {t}"));
+                    }
+                    parts.join(" · ")
+                }
+                Err(e) => format!("cleanup skipped — {e}"),
+            },
+            Err(e) => format!("cleanup skipped — {e}"),
+        };
+        self.autodl_note = Some(note);
+        self.load();
+        cx.notify();
+    }
+
+    /// "Download top 5 picks now": enqueue the stored picks that already carry a
+    /// direct downloadable URL through the manual queue and journal each as a
+    /// `movie-pick`. A pick that still needs the live NEPU resolver (its stored
+    /// URL is a page, not a media stream) is reported honestly — the resolver
+    /// download path is not wired in this build, so nothing is invented for it.
+    fn autodl_top_picks(&mut self, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.autodl_note = Some(format!("Auto-download: {}", settings::WRITES_DISABLED_NOTE));
+            cx.notify();
+            return;
+        }
+        if !self.autodl.is_enabled() {
+            self.autodl_note = Some("Auto-download is off — enable it first.".to_string());
+            cx.notify();
+            return;
+        }
+        self.ensure_downloads(cx);
+        let picks: Vec<Recommendation> = match &self.recs {
+            Ok(v) => v.clone(),
+            Err(_) => Vec::new(),
+        };
+        // De-duplicate by canonical title, keep the newest 5 (reference cap).
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut top: Vec<Recommendation> = Vec::new();
+        for p in picks {
+            let key = autodl::canon_title(&p.title);
+            let key = if key.is_empty() { p.title.trim().to_lowercase() } else { key };
+            if !seen.insert(key) {
+                continue;
+            }
+            top.push(p);
+            if top.len() >= autodl::MAX_MOVIE_PICKS {
+                break;
+            }
+        }
+        let dir = autodl::app_downloads_dir().ok();
+        let conn = match autodl::open() {
+            Ok(c) => c,
+            Err(e) => {
+                self.autodl_note = Some(format!("nothing queued — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let mut queued: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for p in &top {
+            match downloads_ui::download_action(p.play_url.as_deref()) {
+                DownloadAction::NeedsResolver => skipped.push(format!(
+                    "{}: needs the live NEPU resolver (resolver download path not wired yet)",
+                    p.title
+                )),
+                DownloadAction::Queue => {
+                    let url = p.play_url.clone().unwrap_or_default();
+                    let stream_id = p.play_stream_id.clone().unwrap_or_default();
+                    match &self.downloads {
+                        DownloadsState::Ready(svc) => {
+                            let mut job = ResolvedJob::url(url.clone());
+                            job.title = Some(p.title.clone());
+                            job.quality = Some("1080p".to_string());
+                            match svc.enqueue_resolved(job) {
+                                Ok(job_id) => match autodl::insert_journal(
+                                    &conn,
+                                    &writes::WriteGate::Allowed,
+                                    &p.title,
+                                    "movie-pick",
+                                    &stream_id,
+                                    &url,
+                                    job_id,
+                                ) {
+                                    Ok(_) => queued.push(p.title.clone()),
+                                    Err(e) => skipped.push(format!("{}: journal failed: {e}", p.title)),
+                                },
+                                Err(e) => skipped.push(format!("{}: enqueue failed: {e}", p.title)),
+                            }
+                        }
+                        DownloadsState::Unavailable(e) => {
+                            skipped.push(format!("{}: {e}", p.title))
+                        }
+                        DownloadsState::Idle => {
+                            skipped.push(format!("{}: downloads are not available right now", p.title))
+                        }
+                    }
+                }
+            }
+        }
+        // Keep at most MAX_MOVIE_PICKS auto-downloaded movie picks.
+        if let Some(dir) = &dir {
+            if let Ok(removed) =
+                autodl::enforce_movie_pick_cap(&conn, &writes::WriteGate::Allowed, dir)
+            {
+                for t in removed {
+                    skipped.push(format!("{t}: over the 5-pick limit (removed)"));
+                }
+            }
+        }
+        let mut note = if queued.is_empty() {
+            "No picks were queued.".to_string()
+        } else {
+            format!("Queued {} download(s): {}", queued.len(), queued.join(", "))
+        };
+        for s in &skipped {
+            note.push_str(&format!(" · Skipped: {s}"));
+        }
+        if top.is_empty() {
+            note = "No stored picks to download (run the recommender first).".to_string();
+        }
+        self.autodl_note = Some(note);
+        self.load();
+        self.refresh_downloads();
+        cx.notify();
+    }
+
     /// Apply a Settings edit through the U7 write gate: env check -> backup ->
     /// set/unset -> reload from hub.db. Every outcome is an honest note.
     fn settings_apply(&mut self, key: &'static str, value: Option<&str>, cx: &mut Context<Self>) {
@@ -15869,6 +16155,9 @@ impl AppView {
         }
         col = col.child(self.settings_card("DOWNLOADS & SOURCE ARBITRATION", dl.into_any_element()));
 
+        // Auto-download: the real `auto_downloads` journal + gated controls.
+        col = col.child(self.render_autodl_card(cx));
+
         // Remaining stored sections (only when they have rows).
         for (sec, title) in settings::SECTIONS {
             if matches!(sec, settings::Section::Appearance | settings::Section::Downloads) {
@@ -16954,6 +17243,320 @@ impl AppView {
     /// The Downloads tab (concept `prompt-i4-downloads`): real header chips, the
     /// Auto pill, and the four sections built from the live queue. A service-less
     /// state shows the honest reason, never fake rows.
+    /// The AUTO-DOWNLOAD card: the real `auto_downloads` journal rows + the
+    /// gated enable / cap / cleanup / delete controls, plus the "Download top 5
+    /// picks now" action. Shown on the Downloads page and in Settings. Nothing
+    /// is invented — an empty journal, a disabled feature, or a read error is an
+    /// explicit honest state.
+    fn render_autodl_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let gate_open = writes::WriteGate::from_env().is_allowed();
+        let enabled = self.autodl.is_enabled();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border);
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TAG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_faint)
+                        .child("AUTO-DOWNLOAD"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg3)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(10.))
+                        .text_color(if gate_open { t.accent } else { t.text_dim })
+                        .child(if gate_open {
+                            "writes enabled"
+                        } else {
+                            "read-only (GALAHUB_ALLOW_WRITES unset)"
+                        }),
+                ),
+        );
+        card = card.child(
+            div()
+                .text_size(px(11.))
+                .text_color(t.text_dim)
+                .child(
+                    "Picks can be downloaded automatically from NEPU, and the next \
+                     episode of a series can be fetched. Only files this feature \
+                     downloaded are ever deleted — your own library is never touched. \
+                     This journal is separate from the manual Downloads queue.",
+                ),
+        );
+
+        // Read error -> honest, no controls (nothing to act on).
+        if let Some(e) = &self.autodl.error {
+            card = card.child(self.src_empty(&format!("Auto-download unavailable — {e}")));
+            return card.into_any_element();
+        }
+
+        // Enable toggle.
+        card = card.child(
+            div()
+                .id(("autodl-enable", 0usize))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.autodl_toggle(cx)))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if enabled { t.accent } else { t.border })
+                        .bg(if enabled { t.accent } else { t.bg3 })
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if enabled { t.bg } else { t.text_dim })
+                        .child(if enabled { "ON" } else { "OFF" }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.text)
+                        .child("Enable auto-download"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_faint)
+                        .child(if gate_open {
+                            "click to toggle"
+                        } else {
+                            "enable writes to change"
+                        }),
+                ),
+        );
+
+        // Usage bar + line.
+        let pct = self.autodl.usage_pct();
+        let hot = self.autodl.usage_hot();
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w(relative(1.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(t.bg3)
+                        .child(
+                            div()
+                                .h(px(6.))
+                                .rounded(px(3.))
+                                .w(relative(pct as f32 / 100.0))
+                                .bg(if hot { t.danger } else { t.accent }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_dim)
+                        .child(self.autodl.usage_line()),
+                ),
+        );
+
+        // Cap presets (the reference number input becomes pill presets in GPUI).
+        let cur_cap = self.autodl.config.as_ref().map(|c| c.cap_gb).unwrap_or(0);
+        let mut caps = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(t.text_faint)
+                    .child("Storage cap:"),
+            );
+        for (i, gb) in [10u32, 25, 50, 100].iter().enumerate() {
+            let gb = *gb;
+            let active = gb == cur_cap;
+            caps = caps.child(
+                div()
+                    .id(("autodl-cap", i))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(if active { t.accent } else { t.bg3 })
+                    .border_1()
+                    .border_color(if active { t.accent } else { t.border })
+                    .text_size(px(10.5))
+                    .text_color(if active { t.bg } else { t.text_dim })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.autodl_set_cap(gb, cx)))
+                    .child(format!("{gb} GB")),
+            );
+        }
+        card = card.child(caps);
+
+        // Actions.
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id(("autodl-top", 0usize))
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg3)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(10.5))
+                        .text_color(t.text_dim)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                        .on_click(cx.listener(|this, _, _, cx| this.autodl_top_picks(cx)))
+                        .child("Download top 5 picks now"),
+                )
+                .child(
+                    div()
+                        .id(("autodl-cleanup", 0usize))
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(theme::RADIUS_PILL))
+                        .bg(t.bg3)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(10.5))
+                        .text_color(t.text_dim)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                        .on_click(cx.listener(|this, _, _, cx| this.autodl_cleanup(cx)))
+                        .child("Clean up now"),
+                ),
+        );
+
+        if let Some(note) = &self.autodl_note {
+            card = card.child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(10.5))
+                    .text_color(t.text)
+                    .child(note.clone()),
+            );
+        }
+
+        // Journal rows (real, newest first).
+        if self.autodl.items.is_empty() {
+            card = card.child(self.src_empty(&self.autodl.empty_text()));
+        } else {
+            let mut list = div().flex().flex_col().gap(px(4.));
+            for (i, it) in self.autodl.items.iter().enumerate() {
+                let kind = autodl_ui::kind_label(&it.kind);
+                let status = autodl_ui::status_label(&it.status);
+                let size = if it.size_bytes > 0 {
+                    autodl_ui::human_bytes(it.size_bytes as u64)
+                } else {
+                    "—".to_string()
+                };
+                let id = it.id;
+                list = list.child(
+                    div()
+                        .id(("autodl-item", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(8.))
+                        .bg(t.bg3)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(t.bg2)
+                                .text_size(px(9.5))
+                                .text_color(t.text_dim)
+                                .child(kind),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.5))
+                                .text_color(t.text)
+                                .child(it.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(t.text_faint)
+                                .child(status),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(t.text_faint)
+                                .child(size),
+                        )
+                        .child(
+                            div()
+                                .id(("autodl-del", i))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.bg2)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(9.5))
+                                .text_color(t.text_dim)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(t.danger).text_color(t.danger))
+                                .on_click(cx.listener(move |this, _, _, cx| this.autodl_delete(id, cx)))
+                                .child("Delete"),
+                        ),
+                );
+            }
+            card = card.child(list);
+        }
+
+        card.into_any_element()
+    }
+
     fn render_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_downloads(cx);
         self.ensure_downloads_tick(cx);
@@ -17109,6 +17712,7 @@ impl AppView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
+        body = body.child(self.render_autodl_card(cx));
         if let Some(note) = &self.discover_note {
             body = body.child(
                 div()
