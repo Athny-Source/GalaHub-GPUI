@@ -378,14 +378,13 @@ or `crates/app/src/`.
 - **Torrent engine.** `torrent.rs` and `stremio_torrent.rs` are Tauri-only; no core
   port. Stremio's torrent streams carry the honest note "needs a debrid service (not
   integrated)". 9 commands not ported.
-- **IPTV recorder.** 4 recorder commands not ported (SRC5 note).
+- **IPTV recorder.** 4 recorder commands not ported (SRC5 note; no core recorder API exists, so the IPTV tab omits scheduled recording honestly).
 - **Discord RPC.** 2 commands dropped intentionally (no core module planned).
 - **Tray / media keys.** `mediakeys.rs` (2) not ported; no tray icon in the GPUI shell.
 - **Command palette / hotkeys / window-show.** `palette.rs` (2) not ported.
 - **Scrobble (last.fm) + Trakt.** 3 + 8 commands not ported (no core module).
-- **Playlists.** 10 commands not ported either as core or UI.
-- **Recommender.** 5 commands not ported; GPUI's Home *reads* the `recommendations`
-  table but nothing writes/refreshes it.
+- ~~**Playlists.**~~ **Ported (2026-12-26):** `crates/core/src/playlists.rs` (10 reference commands; writes gated) + Library page **Library | Playlists** sub-tab (`playlists_ui.rs`, two-pane UI: create/import/add/remove/reorder/play/export/delete). Rename exists in core but has no UI affordance (same as the reference).
+- ~~**Recommender.**~~ **Ported (2026-12-26):** `crates/core/src/recommender.rs` (LLM = llama-server probe else OpenRouter with hub.db `openrouter_api_key`; TMDB grounding; max 12 stored / 5 shown; dismissals). Home has REFRESH, per-pick "Not interested", "Restore dismissed (N)", a status line, and a local-only idle auto-refresh (`refresh_local`, 30 min idle + 6 h spacing). The Tauri idle thread's OpenRouter fallback is intentionally not auto-run (no surprise spend).
 - ~~**Downloads queue UI.**~~ **Ported (M4b):** `downloads_ui.rs` (QueueView view-model) +
   `downloads_service.rs` (DownloadsService facade) + the Downloads tab in `shell.rs`
   (lazy spawn, 500 ms poll, real pause/resume/cancel/retry/prioritize, honest
@@ -432,3 +431,24 @@ or `crates/app/src/`.
   fn is the pure half only, and the UI wiring may still be pending (see the "partial"
   pages and W2 wave). Such rows are marked `P` for the logic but the page status
   reflects the missing wiring. No row is marked ported on the strength of a plan.
+
+
+---
+
+## Update 2026-12-26 — Linux parity wave (Discover tabs / NEPU / Playlists / RSS / autodl)
+
+Landed on master after the 12-23 audit (all with unit tests; `galahub-core` 604+ pass, `galahub-gpui` 368+ pass):
+
+- **Linux resolver** — CDP-driven headed-offscreen Chromium host (`webview_linux.rs`); NEPU + full Cinejoy→Movy→NEPU resolve live-verified (`crates/app/src/shell.rs` ignored live tests).
+- **Discover** — 4-tab strip **NEPU · TWITCH · IPTV · HUB**.
+  - TWITCH: real top streams (public GQL), channel play via yt-dlp headers, favourites, COMMERCIAL BREAKS ad-probe (honest unverified heuristic) + SHORTS.
+  - IPTV: playlist URL/file load, groups/channels/search, favourites, play with header fields; scheduled recording not ported (no core recorder).
+  - HUB: STATS (real `watch_stats` from hub.db) + RELEASES (TMDB upcoming with `tmdb_api_key`, tracked hearts, "Run now" NEPU release watcher writing `nepu-release` picks).
+- **NEPU catalog** — search box + results wall (`CatSlot::Search`), title detail (movie streams / series season+episode play).
+- **Home** — recommender live (see above).
+- **Library** — Playlists tab.
+- **Calendar** — `⌁ Watchlist RSS` button → RSS Watch page (`crates/core/src/rss_watch.rs`, `rss_ui.rs`; feed add/poll/remove/toggle gated; title-matched against tracked releases; background 20-min poller + torrent dispatch not ported).
+- **Auto-download (`autodl`)** — see worklog/commit for status.
+- **Linux system** — real `statvfs` free-space probe (`system::free_bytes_for`), so the download disk-space guard is live on Linux.
+
+Still not ported (tracked above): torrent engine, IPTV recorder, Discord RPC, tray/media keys, command palette/hotkeys, Trakt/scrobble, Stremio catalog/meta, watch providers, RSS background poller + torrent dispatch, Tauri idle OpenRouter fallback.
