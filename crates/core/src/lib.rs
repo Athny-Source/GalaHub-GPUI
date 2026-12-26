@@ -25,6 +25,7 @@ pub mod player;
 pub mod plutotv;
 pub mod poster_store;
 pub mod posters;
+pub mod recommender;
 pub mod releases;
 pub mod schema;
 pub mod stremio;

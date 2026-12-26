@@ -36,6 +36,7 @@ use galahub_core::player::{PlayerSession, PlayState};
 use galahub_core::plutotv;
 use galahub_core::posters;
 use galahub_core::poster_store;
+use galahub_core::recommender;
 use galahub_core::stremio;
 use galahub_core::system::{self, SystemSnapshot};
 use galahub_core::twitch;
@@ -489,6 +490,14 @@ pub struct AppView {
     rec: Result<Option<Recommendation>, String>,
     /// ALL stored picks, newest run first — the Home "PICKED FOR YOU" lane.
     recs: Result<Vec<Recommendation>, String>,
+    /// Recommender status line: last run / model used / live model availability
+    /// (from `recommender::status`). `None` until the first background probe.
+    rec_status: Option<recommender::RecommendStatus>,
+    /// Honest text for the Home PICKED FOR YOU status/refresh line ("Asking the
+    /// model…", a result summary, or a failure).
+    rec_note: Option<String>,
+    /// Whether a background recommender refresh is in flight (guards a dup click).
+    rec_refreshing: bool,
     /// Real unfinished `watch_history` rows, newest per path (Home).
     continue_rows: Result<Vec<HistoryEntry>, String>,
     /// Real `source_speed` rows for the Discover lane pane (empty when the
@@ -905,6 +914,9 @@ impl AppView {
             showcase: Showcase::default(),
             rec: Ok(None),
             recs: Ok(Vec::new()),
+            rec_status: None,
+            rec_note: None,
+            rec_refreshing: false,
             continue_rows: Ok(Vec::new()),
             speeds: Ok(Vec::new()),
             discover_chip: DiscoverChip::Movie,
@@ -1057,6 +1069,7 @@ impl AppView {
         view.ensure_posters(cx);
         view.ensure_release_posters(cx);
         view.ensure_library_posters(cx);
+        view.ensure_rec_status(cx);
         view
     }
 
@@ -1303,6 +1316,228 @@ impl AppView {
         if n != self.showcase.len() {
             self.showcase.reshape(n, now_seed());
         }
+    }
+
+    // ── Recommender (Home picks): background refresh + status ────────────
+
+    /// Fill the recommender status line once, off the UI thread (the status read
+    /// probes the local llama-server ports, so it must not block the first frame).
+    /// A failure leaves the line absent (honest — nothing invented).
+    fn ensure_rec_status(&mut self, cx: &mut Context<Self>) {
+        let Ok(dbp) = paths::default_db_path() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move { recommender::status(&dbp) });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(s) = res {
+                    view.rec_status = Some(s);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask the model for fresh picks on a background thread, then reload the
+    /// stored rows. Honest: a closed write gate, no reachable model, or empty
+    /// watch history + library all surface the recommender's own error text and
+    /// store nothing.
+    fn refresh_recommendations(&mut self, cx: &mut Context<Self>) {
+        if self.rec_refreshing {
+            return;
+        }
+        let dbp = match paths::default_db_path() {
+            Ok(p) => p,
+            Err(e) => {
+                self.rec_note = Some(format!("Recommender: nothing ran — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let gate = writes::WriteGate::from_env();
+        if !gate.is_allowed() {
+            self.rec_note = Some(recommender::WRITES_DISABLED.to_string());
+            cx.notify();
+            return;
+        }
+        self.rec_refreshing = true;
+        self.rec_note = Some("Asking the model…".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let res = recommender::refresh(&dbp, gate);
+                let status = recommender::status(&dbp).ok();
+                (res, status)
+            });
+            let (res, status) = work.await;
+            let _ = this.update(cx, |view, cx| view.rec_refresh_finished(res, status, cx));
+        })
+        .detach();
+    }
+
+    /// Apply a finished recommender refresh: reload the stored picks (so the
+    /// Spotlight + PICKED FOR YOU rows show the new run), refresh the status line,
+    /// and set an honest note.
+    fn rec_refresh_finished(
+        &mut self,
+        res: Result<Vec<Recommendation>, String>,
+        status: Option<recommender::RecommendStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rec_refreshing = false;
+        if let Some(s) = status {
+            self.rec_status = Some(s);
+        }
+        match res {
+            Ok(_) => {
+                let model = self
+                    .rec_status
+                    .as_ref()
+                    .map(|s| s.model_used.clone())
+                    .unwrap_or_default();
+                self.rec_note = Some(if model.is_empty() {
+                    "Recommender stored fresh picks.".to_string()
+                } else {
+                    format!("Recommender stored fresh picks using {model}.")
+                });
+                self.hero_slide = 0;
+                self.load();
+            }
+            Err(e) => {
+                self.rec_note = Some(format!("Recommender: nothing stored — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The honest status line for the Home status area: last run, model used, and
+    /// the live model availability (a real llama-server probe + the OpenRouter
+    /// setting). Delegates the formatting to the pure [`home::rec_status_line`];
+    /// `None` until the first background probe lands.
+    fn rec_status_line(&self) -> Option<String> {
+        home::rec_status_line(self.rec_status.as_ref())
+    }
+
+    /// The Home REFRESH button (near PICKED FOR YOU / in the Spotlight empty
+    /// state). Greyed while a run is in flight; the click runs the recommender on
+    /// a background thread.
+    fn rec_refresh_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let label = if self.rec_refreshing {
+            "Asking the model…"
+        } else {
+            "REFRESH"
+        };
+        div()
+            .id("picked-refresh")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent)
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.accent)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent).text_color(t.on_accent))
+            .on_click(cx.listener(move |this, _, _, cx| this.refresh_recommendations(cx)))
+            .child(label)
+            .into_any_element()
+    }
+
+    /// PICKED FOR YOU section header: the title, the REFRESH button and the
+    /// honest status/refresh note line above the pick row.
+    fn picked_section(&self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let line = self.rec_note.clone().or_else(|| self.rec_status_line());
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w(relative(1.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_dim)
+                            .child("PICKED FOR YOU"),
+                    )
+                    .child(self.rec_refresh_button(cx)),
+            );
+        if let Some(note) = line {
+            col = col.child(
+                div()
+                    .text_size(px(theme::TEXT_TAG))
+                    .text_color(t.text_faint)
+                    .child(note),
+            );
+        }
+        col.child(body).into_any_element()
+    }
+
+    /// An honest empty card for the recommender rows (LIBRARY SPOTLIGHT hero):
+    /// the message, the REFRESH button and the status line. Nothing is faked.
+    fn home_rec_empty_card(
+        &self,
+        title: &'static str,
+        msg: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let line = self.rec_note.clone().or_else(|| self.rec_status_line());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w(relative(1.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .when(!title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child(title),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(t.text_dim)
+                    .child(msg.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(self.rec_refresh_button(cx))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_TAG))
+                            .text_color(t.text_faint)
+                            .child(line.unwrap_or_default()),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn showcase_count(&self) -> usize {
@@ -6786,9 +7021,10 @@ impl AppView {
         let hero: AnyElement = if slides.is_empty() {
             match &self.rec {
                 Err(msg) => self.home_error_card("Could not read recommendations", msg),
-                _ => self.home_empty_card(
+                _ => self.home_rec_empty_card(
                     "LIBRARY SPOTLIGHT",
-                    "No picks stored yet. The recommender writes to the `recommendations` table in hub.db when it runs in the Tauri app; until then there is nothing to spotlight.",
+                    "No picks stored yet. The recommender is built into this GalaHub app — press REFRESH to ask the model for picks grounded in your real watch history and library. Results are stored in the `recommendations` table in hub.db.",
+                    cx,
                 ),
             }
         } else {
@@ -6933,7 +7169,7 @@ impl AppView {
         let picked: AnyElement = match &self.recs {
             Ok(recs) if recs.is_empty() => self.home_empty_card(
                 "",
-                "No picks stored yet. The recommender writes to the `recommendations` table in hub.db; until then there is nothing to suggest.",
+                "No picks stored yet. Press REFRESH to ask the model for suggestions grounded in your real watch history and library.",
             ),
             Ok(recs) => {
                 let mut row = div().flex().flex_row().gap(px(12.)).w(relative(1.));
@@ -7056,7 +7292,7 @@ impl AppView {
             }
             Err(msg) => self.home_error_card("Could not read recommendations", msg),
         };
-        col = col.child(self.home_section("PICKED FOR YOU", picked));
+        col = col.child(self.picked_section(picked, cx));
 
         // WATCHLIST — the real `releases_watchlist` rows flagged `watched`
         // (tracked), same single-row arrow-paged card layout as Continue
