@@ -563,6 +563,135 @@ fn check_hearted_core(
     out
 }
 
+// ---------------------------------------------------------------------------
+// No-TMDB recommender enrichment: resolve each model pick through the SAME
+// off-screen NEPU host the catalog / RELEASES use (mirror of
+// `check_hearted_core`). A pick survives when it is genuinely on NEPU (real
+// poster URL + playable page target) OR already in the user's library; a pick
+// in neither is dropped and reported. Nothing is fabricated — an unmatched or
+// source-less title is dropped, never invented.
+// ---------------------------------------------------------------------------
+
+/// What a no-TMDB NEPU enrichment run produced.
+#[derive(Default)]
+struct NepuPickReport {
+    /// The rows to store (owned library picks + genuine NEPU matches).
+    rows: Vec<galahub_core::recommender::EnrichedRow>,
+    /// Titles dropped: neither in the library nor resolvable on NEPU.
+    dropped: Vec<String>,
+    /// Per-title NEPU errors (search failures) — surfaced honestly, first only.
+    errors: Vec<String>,
+    /// How many model picks were considered.
+    total: usize,
+}
+
+/// The blocking core of the no-TMDB recommender enrichment. For each model pick
+/// it runs a real NEPU search, requires a genuine title match (canonical
+/// equality, the same rule the release watcher uses), and resolves the matched
+/// detail page for a real stream id. A pick already in the library survives even
+/// without a NEPU card. Runs off the UI thread over an already bridged
+/// [`ResolverService`] (only `String`/`Path` data crosses back, so it is `Send`).
+fn nepu_enrich_picks_core(
+    svc: &mut ResolverService,
+    plan: &galahub_core::recommender::NepuPlan,
+    poster_dir: Option<&std::path::Path>,
+) -> NepuPickReport {
+    let base = nepu::DEFAULT_DOMAIN;
+    let mut out = NepuPickReport::default();
+    let mut prefetch: Vec<poster_store::PrefetchItem> = Vec::new();
+    let mut seen_posters: HashSet<String> = HashSet::new();
+    for pick in &plan.picks {
+        out.total += 1;
+        let in_library = galahub_core::recommender::title_in_library(&pick.title, &plan.library);
+        let query = galahub_core::recommender::clean_title(&pick.title);
+        let query = if query.is_empty() { pick.title.clone() } else { query };
+
+        let mut poster: Option<String> = None;
+        let mut play_url: Option<String> = None;
+        let mut play_stream_id: Option<String> = None;
+        let mut nepu_resolved = false;
+        match svc.nepu_search(&query, base) {
+            Ok(page) => {
+                let items: Vec<galahub_core::release_watch::NepuCandidate> = page
+                    .items
+                    .iter()
+                    .map(|i| galahub_core::release_watch::NepuCandidate {
+                        title: i.title.clone(),
+                        href: i.href.clone(),
+                        year: i.year.clone(),
+                    })
+                    .collect();
+                if let Some(idx) =
+                    galahub_core::release_watch::best_match_index(&pick.title, &items)
+                {
+                    let item = &page.items[idx];
+                    nepu_resolved = true;
+                    play_url = Some(item.href.clone());
+                    // The card's own poster URL is a real image; prefetch it into
+                    // the on-disk store exactly like the catalog browse does.
+                    if !item.poster_url.trim().is_empty() {
+                        poster = Some(item.poster_url.clone());
+                        if let Some(key) = poster_store::key_from_url(&item.poster_url)
+                            && seen_posters.insert(key.clone())
+                        {
+                            prefetch.push(poster_store::PrefetchItem {
+                                key,
+                                kind: poster_store::ArtKind::Poster,
+                                url: item.poster_url.clone(),
+                            });
+                        }
+                    }
+                    // The detail page carries the real stream id (play target).
+                    if let Ok(detail) = svc.nepu_browse(&item.href)
+                        && let Some(s) = detail.streams.first()
+                    {
+                        play_stream_id = Some(s.stream_id.clone());
+                    }
+                }
+            }
+            Err(e) => out
+                .errors
+                .push(format!("{}: NEPU search failed: {e}", pick.title)),
+        }
+
+        match galahub_core::recommender::pick_source(in_library, nepu_resolved) {
+            Some(source) => out.rows.push(galahub_core::recommender::EnrichedRow {
+                title: pick.title.clone(),
+                reason: pick.reason.clone(),
+                source: source.to_string(),
+                poster,
+                play_url,
+                play_stream_id,
+            }),
+            None => out.dropped.push(pick.title.clone()),
+        }
+    }
+    if !prefetch.is_empty()
+        && let Some(dir) = poster_dir
+        && let Ok(idx) = poster_store::ArtIndex::open(
+            &poster_store::index_db_path(dir),
+            &poster_store::posters_root(dir),
+        )
+    {
+        let _ = poster_store::prefetch(
+            &idx,
+            &prefetch,
+            poster_store::DEFAULT_WORKERS,
+            poster_store::now(),
+        );
+    }
+    out
+}
+
+/// The full no-TMDB run result handed back to the main thread: rows stored, the
+/// honest per-outcome report, and a fresh recommender status (for the status line).
+struct NepuRun {
+    stored: usize,
+    report: NepuPickReport,
+    status: Option<recommender::RecommendStatus>,
+}
+
+
 
 /// Rewrite a NEPU URL's `nepu.us` host to the prefs domain override (when one
 /// is set) so a moved NEPU domain is honoured for catalog browsing. Only the
@@ -1109,6 +1238,11 @@ pub struct AppView {
     cal_upcoming_loading: Option<(i32, u32)>,
     /// Honest loading/error note for the all-releases fetch.
     cal_upcoming_note: Option<String>,
+    /// The real `source = 'nepu-release'` recommendation rows (the HUB > RELEASES
+    /// watcher's genuine NEPU new-release picks). Surfaced on the Calendar as an
+    /// "On NEPU now" list when no TMDB key is configured — the honest stand-in for
+    /// the all-releases calendar that needs a TMDB key.
+    cal_nepu_releases: Vec<Recommendation>,
     /// Scroll handle for the release list (drives the month flip at the bounds).
     cal_scroll: ScrollHandle,
     // ── Wave 2b: Discover catalog filters + Settings prefs ──
@@ -1490,6 +1624,7 @@ impl AppView {
             cal_upcoming: HashMap::new(),
             cal_upcoming_loading: None,
             cal_upcoming_note: None,
+            cal_nepu_releases: Vec::new(),
             cal_scroll: ScrollHandle::new(),
             prefs,
             discover_sel: CatalogSelection::new(catalog_filters::DEFAULT_TAB),
@@ -1741,6 +1876,14 @@ impl AppView {
                         let (watched, owned) = recommender::read_seen_sets(&conn);
                         let dismissed = recommender::read_dismissed_keys(&conn);
                         self.dismissed_count = dismissed.len();
+                        // The real `nepu-release` rows (the HUB > RELEASES
+                        // watcher's genuine picks) drive the Calendar's no-TMDB
+                        // "On NEPU now" list.
+                        self.cal_nepu_releases = raw
+                            .iter()
+                            .filter(|r| r.source == "nepu-release")
+                            .cloned()
+                            .collect();
                         self.recs = Ok(recommender::rank_picks(
                             raw,
                             &watched,
@@ -1751,6 +1894,7 @@ impl AppView {
                     }
                     Err(e) => {
                         self.recs = Err(e.to_string());
+                        self.cal_nepu_releases.clear();
                         self.dismissed_count = 0;
                     }
                 }
@@ -1839,6 +1983,7 @@ impl AppView {
                 self.continue_rows = Err(e.clone());
                 self.speeds = Err(e.clone());
                 self.watchlist = Err(e.clone());
+                self.cal_nepu_releases.clear();
                 self.settings_map = Err(e.clone());
                 self.autodl = autodl_ui::AutodlModel::unavailable(e.clone());
                 self.hub_stats = Err(e);
@@ -1878,7 +2023,14 @@ impl AppView {
     /// stored rows. Honest: a closed write gate, no reachable model, or empty
     /// watch history + library all surface the recommender's own error text and
     /// store nothing.
-    fn refresh_recommendations(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// The enrichment path depends on the configured TMDB key: with one, today's
+    /// TMDB-validated poster gate runs ([`recommender::refresh`]); without one,
+    /// the model's picks are resolved through the SAME off-screen NEPU host the
+    /// catalog/RELEASES use ([`nepu_enrich_picks_core`]) so the row gets a real
+    /// NEPU poster URL + playable page target, and owned library titles still
+    /// stand. Picks in neither are dropped and the count reported honestly.
+    fn refresh_recommendations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rec_refreshing {
             return;
         }
@@ -1896,6 +2048,18 @@ impl AppView {
             cx.notify();
             return;
         }
+        // Decide the enrichment path from the configured TMDB key (read-only).
+        let tmdb = db::open_read_only(&dbp)
+            .ok()
+            .and_then(|c| recommender::tmdb_key(&c));
+        match recommender::enrichment_for(tmdb.as_deref()) {
+            recommender::Enrichment::Tmdb => self.refresh_tmdb(dbp, gate, cx),
+            recommender::Enrichment::Nepu => self.refresh_nepu(window, dbp, gate, cx),
+        }
+    }
+
+    /// The TMDB-validated refresh path (a `tmdb_api_key` is configured).
+    fn refresh_tmdb(&mut self, dbp: std::path::PathBuf, gate: writes::WriteGate, cx: &mut Context<Self>) {
         self.rec_refreshing = true;
         self.rec_note = Some("Asking the model…".to_string());
         cx.notify();
@@ -1907,6 +2071,67 @@ impl AppView {
             });
             let (res, status) = work.await;
             let _ = this.update(cx, |view, cx| view.rec_refresh_finished(res, status, cx));
+        })
+        .detach();
+    }
+
+    /// The no-TMDB refresh path: ask the model, resolve each pick through the
+    /// off-screen NEPU host, then store the survivors through the write gate.
+    fn refresh_nepu(
+        &mut self,
+        window: &mut Window,
+        dbp: std::path::PathBuf,
+        gate: writes::WriteGate,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.resolver_gate.begin() {
+            self.rec_note = Some(
+                "Recommender: a resolve/browse is already running — try again shortly.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.rec_note = Some(format!("Recommender: resolver host unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.rec_note =
+                    Some("Recommender: the webview host was not available — nothing ran.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let dir = dbp.parent().map(|d| d.to_path_buf());
+        self.rec_refreshing = true;
+        self.rec_note = Some("Asking the model, then resolving picks on NEPU…".to_string());
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                // Stage 1: the model, grounded on real watch history + library
+                // (no TMDB key / no TMDB seed needed).
+                let plan = recommender::refresh_plan(&dbp, gate)?;
+                // Stage 2: NEPU enrichment over the same off-screen host.
+                let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
+                svc.nepu_host = Some(Box::new(bridge));
+                let report = nepu_enrich_picks_core(&mut svc, &plan, dir.as_deref());
+                // Stage 3: store the survivors (gated; keeps nepu-release rows)
+                // and stamp last_run / model_used.
+                let now = writes::now_unix();
+                let stored =
+                    recommender::save_enriched(&dbp, gate, &plan.model_used, &report.rows, now)?;
+                let status = recommender::status(&dbp).ok();
+                Ok::<_, String>(NepuRun { stored, report, status })
+            });
+            let out = work.await;
+            let _ = this.update(cx, |view, cx| view.rec_nepu_finished(out, cx));
         })
         .detach();
     }
@@ -1938,6 +2163,52 @@ impl AppView {
                 });
                 self.hero_slide = 0;
                 self.load();
+            }
+            Err(e) => {
+                self.rec_note = Some(format!("Recommender: nothing stored — {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Apply a finished no-TMDB NEPU refresh: clear the resolve gate, reload the
+    /// stored picks, refresh the status line, and set an honest note that carries
+    /// the real stored + dropped counts.
+    fn rec_nepu_finished(&mut self, out: Result<NepuRun, String>, cx: &mut Context<Self>) {
+        self.resolver_gate.finish();
+        self.rec_refreshing = false;
+        match out {
+            Ok(run) => {
+                if let Some(s) = run.status {
+                    self.rec_status = Some(s);
+                }
+                if run.stored > 0 {
+                    let mut note = format!(
+                        "Recommender stored {} pick(s) via NEPU (no TMDB key).",
+                        run.stored
+                    );
+                    if !run.report.dropped.is_empty() {
+                        note += &format!(
+                            " Dropped {} (not in your library and not on NEPU).",
+                            run.report.dropped.len()
+                        );
+                    }
+                    if let Some(e) = run.report.errors.first() {
+                        note += &format!(" Note: {e}");
+                    }
+                    self.rec_note = Some(note);
+                    self.hero_slide = 0;
+                    self.load();
+                } else {
+                    let mut note = format!(
+                        "Recommender: no picks stored — none of the {} model pick(s) are in your library or on NEPU.",
+                        run.report.total
+                    );
+                    if let Some(e) = run.report.errors.first() {
+                        note += &format!(" Note: {e}");
+                    }
+                    self.rec_note = Some(note);
+                }
             }
             Err(e) => {
                 self.rec_note = Some(format!("Recommender: nothing stored — {e}"));
@@ -2192,7 +2463,7 @@ impl AppView {
             .text_color(t.accent)
             .cursor_pointer()
             .hover(|s| s.bg(t.accent).text_color(t.on_accent))
-            .on_click(cx.listener(move |this, _, _, cx| this.refresh_recommendations(cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.refresh_recommendations(window, cx)))
             .child(label)
             .into_any_element()
     }
@@ -10433,7 +10704,7 @@ impl AppView {
             Err(msg) => self.home_error_card("Could not read releases_watchlist", msg),
             Ok(_) if wl_rows.is_empty() => self.home_empty_card(
                 "",
-                "Nothing on your watchlist yet — track a release from Calendar.",
+                "Nothing on your watchlist yet — track a release from Calendar, or run HUB > RELEASES “Run now” to check your hearted titles on NEPU and add new-on-NEPU picks.",
             ),
             Ok(_) => {
                 let (page, pages) = home::page_bounds(wl_rows.len(), self.watchlist_page, WATCHLIST_PER_PAGE);
@@ -14160,6 +14431,16 @@ impl AppView {
     /// toggles write in U7).
     fn render_calendar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
+        // Whether a TMDB key is configured decides how the release grid is fed:
+        // with one, the month's TMDB releases; without one, the real `nepu-release`
+        // picks stored by HUB > RELEASES (the honest "On NEPU now" list).
+        let tmdb_configured = self
+            .settings_map
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get("tmdb_api_key"))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
         let rows: Vec<WatchItem> = match &self.watchlist {
             Ok(v) => v.clone(),
             Err(msg) => {
@@ -14496,6 +14777,114 @@ impl AppView {
                         if outside == 1 { "row is" } else { "rows are" }
                     )),
             );
+        }
+        // No TMDB key: the all-releases calendar cannot be fetched, so surface the
+        // REAL `nepu-release` picks the HUB > RELEASES watcher stored — an honest
+        // "On NEPU now" list. Nothing is fabricated: an empty list simply leaves
+        // the note above (which points at HUB > RELEASES Run now).
+        if !tmdb_configured && !self.cal_nepu_releases.is_empty() {
+            let art_root = self.art_root.clone();
+            let nepu_rows = self.cal_nepu_releases.clone();
+            let mut sec = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(t.bg2)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child(format!("ON NEPU NOW — {} release(s)", nepu_rows.len())),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.text_faint)
+                        .child("The full all-releases calendar needs a TMDB API key in Settings. These are the real new-on-NEPU picks stored by HUB > RELEASES."),
+                );
+            for (i, r) in nepu_rows.into_iter().take(12).enumerate() {
+                let play_url = r.play_url.clone().unwrap_or_default();
+                let title = r.title.clone();
+                let click_title = title.clone();
+                let reason = r.reason.clone();
+                let poster_file = r
+                    .poster
+                    .as_deref()
+                    .and_then(|u| art::poster_for_url(&art_root, u));
+                let thumb = match poster_file {
+                    Some(file) => div()
+                        .flex_none()
+                        .w(px(26.))
+                        .h(px(40.))
+                        .rounded(px(5.))
+                        .overflow_hidden()
+                        .child(
+                            img(file)
+                                .w(relative(1.))
+                                .h(relative(1.))
+                                .object_fit(ObjectFit::Cover)
+                                .image_cache(&self.art_cache),
+                        ),
+                    None => div()
+                        .flex_none()
+                        .w(px(26.))
+                        .h(px(40.))
+                        .rounded(px(5.))
+                        .bg(linear_gradient(
+                            160.,
+                            linear_color_stop(t.bg3, 0.),
+                            linear_color_stop(t.bg2, 1.),
+                        )),
+                };
+                sec = sec.child(
+                    div()
+                        .id(("cal-nepu", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .p(px(7.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.play_target(window, &play_url, &click_title, cx)
+                        }))
+                        .child(thumb)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .overflow_hidden()
+                                        .child(title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(t.text_dim)
+                                        .overflow_hidden()
+                                        .child(reason),
+                                ),
+                        ),
+                );
+            }
+            right_col = right_col.child(sec);
         }
         let mut list = div()
             .id("cal-scroll")
@@ -14969,7 +15358,8 @@ impl AppView {
                 Err("no TMDB API key in hub.db settings ('tmdb_api_key')".to_string()),
             );
             self.cal_upcoming_note = Some(
-                "All-releases list needs a TMDB API key (hub.db settings 'tmdb_api_key').".into(),
+                "The full all-releases calendar needs a TMDB API key in Settings ('tmdb_api_key'). Meanwhile HUB > RELEASES “Run now” checks your hearted titles on NEPU and lists the real new-on-NEPU picks here."
+                    .into(),
             );
             return;
         }
@@ -18888,5 +19278,91 @@ mod tests {
         assert_eq!(HubTab::ALL.map(|t| t.label()), ["STATS", "RELEASES"]);
         assert_eq!(ReleaseKind::Movie.as_str(), "movie");
         assert_eq!(ReleaseKind::Tv.as_str(), "tv");
+    }
+
+    // ── no-TMDB NEPU enrichment (scripted page host; never the network) ──
+
+    /// A scripted [`crate::resolver_host::PageHost`]: replays queued eval results
+    /// in order (a ready poll, a page HTML, a browse JSON, ...). Reused shape from
+    /// the resolver_host tests, kept local so the shell's enrichment core is
+    /// exercised offline.
+    struct FakeHost {
+        replies: std::collections::VecDeque<Result<String, String>>,
+    }
+    impl FakeHost {
+        fn new(replies: Vec<Result<String, String>>) -> Self {
+            Self { replies: replies.into() }
+        }
+    }
+    impl crate::resolver_host::PageHost for FakeHost {
+        fn navigate(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn eval(&mut self, _js: &str, _timeout: Duration) -> Result<String, String> {
+            self.replies.pop_front().unwrap_or(Ok("null".to_string()))
+        }
+        fn title(&mut self) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    fn ready_reply() -> Result<String, String> {
+        Ok(r#"{"ready":true,"blocked":false,"kind":"","title":"","href":""}"#.to_string())
+    }
+
+    #[test]
+    fn nepu_enrich_keeps_matches_drops_unresolved_and_flags_owned() {
+        use galahub_core::recommender::{ModelPick, NepuPlan};
+
+        // Search "Alpha" -> one card that genuinely matches; its detail page
+        // exposes stream id 9. Search "Ghost" -> only an unrelated card (no match).
+        let alpha_html = r#"<div class="list-movie"><a class="list-media" href="/movie/a">A</a><div class="list-caption"><a class="list-title" href="/movie/a">Alpha</a><div class="list-year">2020</div></div></div>"#;
+        let ghost_html = r#"<div class="list-movie"><a class="list-media" href="/movie/b">B</a><div class="list-caption"><a class="list-title" href="/movie/b">Beta</a></div></div>"#;
+        let detail = serde_json::json!({
+            "ok": true, "kind": "detail", "blocked": false,
+            "streams": [{"stream_id": "9", "label": "Full HD"}],
+            "items": [], "seasons": []
+        })
+        .to_string();
+        let host = FakeHost::new(vec![
+            // Alpha: search (ready + matching card), then detail (ready + streams).
+            ready_reply(),
+            Ok(serde_json::to_string(alpha_html).unwrap()),
+            ready_reply(),
+            Ok(detail),
+            // Owned Film: search returns an unrelated card (no match) -> owned kept.
+            ready_reply(),
+            Ok(serde_json::to_string(ghost_html).unwrap()),
+            // Ghost: search returns an unrelated card (no match) -> dropped.
+            ready_reply(),
+            Ok(serde_json::to_string(ghost_html).unwrap()),
+        ]);
+        let mut svc = ResolverService::default();
+        svc.nepu_host = Some(Box::new(host));
+
+        let plan = NepuPlan {
+            picks: vec![
+                ModelPick { title: "Alpha".into(), reason: "r1".into(), source: "tmdb".into() },
+                // Owned title with no NEPU hit: kept as a library pick.
+                ModelPick { title: "Owned Film".into(), reason: "r2".into(), source: "library".into() },
+                // Neither owned nor on NEPU: dropped honestly.
+                ModelPick { title: "Ghost".into(), reason: "r3".into(), source: "tmdb".into() },
+            ],
+            library: vec!["Owned Film".to_string()],
+            model_used: "test".to_string(),
+        };
+        let report = nepu_enrich_picks_core(&mut svc, &plan, None);
+        assert_eq!(report.total, 3);
+        // Alpha (taste) + Owned Film (library) survive.
+        assert_eq!(report.rows.len(), 2);
+        let alpha = report.rows.iter().find(|r| r.title == "Alpha").unwrap();
+        assert_eq!(alpha.source, "taste");
+        assert_eq!(alpha.play_url.as_deref(), Some("https://nepu.us/movie/a"));
+        assert_eq!(alpha.play_stream_id.as_deref(), Some("9"));
+        let owned = report.rows.iter().find(|r| r.title == "Owned Film").unwrap();
+        assert_eq!(owned.source, "library");
+        assert!(owned.play_url.is_none(), "an owned pick has no NEPU target");
+        // Ghost was dropped (not owned, not on NEPU).
+        assert_eq!(report.dropped, vec!["Ghost".to_string()]);
     }
 }
