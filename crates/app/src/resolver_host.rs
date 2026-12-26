@@ -314,11 +314,18 @@ fn tag_of(msg: &str) -> Option<String> {
 // PageBridge + ResolverPump — the non-blocking transport (A2-01/A2-02)
 // ---------------------------------------------------------------------------
 
-/// Which hidden resolver page a request targets. NEPU gets one host; Movy needs
-/// two (seed + lane) by design; Cinejoy needs none.
+/// Which hidden resolver page a request targets. NEPU gets two hosts (one for
+/// the Discover catalog + resolves, one dedicated to the Anime catalog so the two
+/// catalog tabs never serialize on a single shared page); Movy needs two (seed +
+/// lane) by design; Cinejoy needs none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostId {
     Nepu,
+    /// A second NEPU page host dedicated to the Anime catalog tab. It shares the
+    /// same browser process (and thus Cloudflare clearance) as [`HostId::Nepu`],
+    /// but is its own tab, so an Anime browse runs in parallel with a Discover
+    /// browse/resolve instead of being rejected by the shared gate.
+    NepuAnime,
     MovySeed,
     MovyLane,
 }
@@ -424,7 +431,7 @@ impl PageHost for PageBridge {
     }
 }
 
-/// The main-thread pump that owns the three hidden resolver WebView2 hosts and
+/// The main-thread pump that owns the hidden resolver WebView2 hosts and
 /// drains the [`HostRequest`] queue **without blocking** (A2-01/A2-02).
 ///
 /// The shell calls [`ResolverPump::drain`] from a short GPUI timer while a
@@ -438,11 +445,13 @@ impl PageHost for PageBridge {
 /// only through `cx`/`this.update`.
 pub struct ResolverPump {
     nepu: Rc<crate::webview::WebviewHost>,
+    nepu_anime: Rc<crate::webview::WebviewHost>,
     movy_seed: Rc<crate::webview::WebviewHost>,
     movy_lane: Rc<crate::webview::WebviewHost>,
     // Kept alive so the page→host IPC handlers (wired into `WebviewOpts::ipc`)
     // stay valid; not otherwise used by the eval path.
     _nepu_inbox: IpcInbox,
+    _nepu_anime_inbox: IpcInbox,
     _movy_seed_inbox: IpcInbox,
     _movy_lane_inbox: IpcInbox,
     tx: Sender<HostRequest>,
@@ -450,21 +459,25 @@ pub struct ResolverPump {
 }
 
 impl ResolverPump {
-    /// Assemble the pump from the three hidden hosts (plus their IPC inboxes).
+    /// Assemble the pump from the hidden hosts (plus their IPC inboxes).
     pub fn new(
         nepu: Rc<crate::webview::WebviewHost>,
+        nepu_anime: Rc<crate::webview::WebviewHost>,
         movy_seed: Rc<crate::webview::WebviewHost>,
         movy_lane: Rc<crate::webview::WebviewHost>,
         nepu_inbox: IpcInbox,
+        nepu_anime_inbox: IpcInbox,
         movy_seed_inbox: IpcInbox,
         movy_lane_inbox: IpcInbox,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             nepu,
+            nepu_anime,
             movy_seed,
             movy_lane,
             _nepu_inbox: nepu_inbox,
+            _nepu_anime_inbox: nepu_anime_inbox,
             _movy_seed_inbox: movy_seed_inbox,
             _movy_lane_inbox: movy_lane_inbox,
             tx,
@@ -481,6 +494,7 @@ impl ResolverPump {
     fn host(&self, id: HostId) -> &Rc<crate::webview::WebviewHost> {
         match id {
             HostId::Nepu => &self.nepu,
+            HostId::NepuAnime => &self.nepu_anime,
             HostId::MovySeed => &self.movy_seed,
             HostId::MovyLane => &self.movy_lane,
         }

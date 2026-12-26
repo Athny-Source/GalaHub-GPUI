@@ -354,7 +354,9 @@ fn wait_devtools(port: u16, timeout: Duration) -> Result<(), String> {
                 timeout.as_secs()
             ));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        // Chromium's endpoint usually appears in ~300-600 ms; poll tightly so
+        // this adds milliseconds, not the granularity of the sleep, to startup.
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -628,6 +630,16 @@ fn worker_main(init: WorkerInit, rx: Receiver<Cmd>) {
         return set_init_err(&init, e);
     }
 
+    // Track the last URL this tab was navigated to, and the page-load count at
+    // that moment, so a re-navigate to the SAME page that has already finished
+    // loading is a no-op. A resolver browses a detail page and then re-resolves
+    // the SAME page (and a catalog tab can be re-selected); reloading would throw
+    // away the cleared Cloudflare state and the parsed DOM for nothing, and pay
+    // another full page load. The `ResolverHost::navigate` contract explicitly
+    // permits this no-op. A page that never loaded (count unchanged) is NOT
+    // skipped, so a genuine retry still re-issues the navigation.
+    let mut nav_url: Option<String> = None;
+    let mut nav_loads_at: u64 = 0;
     loop {
         cdp.pump();
         if cdp.dead {
@@ -647,12 +659,17 @@ fn worker_main(init: WorkerInit, rx: Receiver<Cmd>) {
                 });
             }
             Ok(Cmd::Navigate(url)) => {
-                let _ = cdp.request(
-                    "Page.navigate",
-                    json!({ "url": url }),
-                    cdp.session.clone().as_deref(),
-                    REQ_TIMEOUT,
-                );
+                let loaded = cdp.page_loads.load(Ordering::SeqCst);
+                if !nav_is_noop(nav_url.as_deref(), &url, loaded, nav_loads_at) {
+                    let _ = cdp.request(
+                        "Page.navigate",
+                        json!({ "url": url }),
+                        cdp.session.clone().as_deref(),
+                        REQ_TIMEOUT,
+                    );
+                    nav_url = Some(url);
+                    nav_loads_at = cdp.page_loads.load(Ordering::SeqCst);
+                }
             }
             Ok(Cmd::ClearData) => {
                 let s = cdp.session.clone();
@@ -777,6 +794,16 @@ fn extract_eval_value(res: &Value) -> String {
         // resolver transport treats "null" as a null value, matching WebView2.
         None => "null".to_string(),
     }
+}
+
+/// Whether a `Cmd::Navigate` to `url` can be skipped because this tab is already
+/// showing that exact page and it has finished loading (`loaded` load events
+/// observed, more than the `nav_loads_at` count when it was last issued). Pure
+/// so the skip rule is unit-testable without a browser. A different URL — or the
+/// same URL that never finished loading — must NOT be skipped (a genuine retry
+/// re-issues the navigation).
+fn nav_is_noop(nav_url: Option<&str>, url: &str, loaded: u64, nav_loads_at: u64) -> bool {
+    nav_url == Some(url) && loaded > nav_loads_at
 }
 
 /// Whether a caller-supplied user-agent declares a **desktop platform other
@@ -1094,6 +1121,18 @@ mod tests {
         assert!(!ua_conflicts_with_host("GalaHubResolver/1.0"));
     }
 
+    #[test]
+    fn nav_is_noop_skips_only_an_already_loaded_page() {
+        // Never navigated -> always issue.
+        assert!(!nav_is_noop(None, "https://nepu.us/movies", 0, 0));
+        // Same URL, load fired since it was issued -> skip (the win).
+        assert!(nav_is_noop(Some("https://nepu.us/movies"), "https://nepu.us/movies", 2, 1));
+        // Same URL, still loading (no new load event) -> retry, do NOT skip.
+        assert!(!nav_is_noop(Some("https://nepu.us/movies"), "https://nepu.us/movies", 1, 1));
+        // A different URL -> always issue.
+        assert!(!nav_is_noop(Some("https://nepu.us/movies"), "https://nepu.us/anime", 9, 1));
+    }
+
     // -----------------------------------------------------------------------
     // Live test — launches a real Chromium and loads the real NEPU page.
     // Ignored by default (needs a display + network). Run with:
@@ -1182,4 +1221,5 @@ mod tests {
         assert!(host.page_loads() > 0, "no page-load events observed");
         eprintln!("[live] page_loads = {}", host.page_loads());
     }
+
 }

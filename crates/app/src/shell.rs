@@ -998,9 +998,18 @@ pub struct AppView {
     /// One-resolve-at-a-time gate (guards against a duplicate resolve from a
     /// second click while one is still running).
     resolver_gate: ResolveGate,
+    /// The gate guarding the dedicated Anime-catalog NEPU host
+    /// ([`HostId::NepuAnime`]). Kept separate from [`Self::resolver_gate`] so the
+    /// Anime catalog never waits for a Discover browse/resolve (a different page
+    /// host) — a tab switch during a load starts immediately instead of being
+    /// rejected.
+    anime_catalog_gate: ResolveGate,
     /// Whether the resolver pump timer is running (started per resolve, stopped
     /// when the resolve finishes).
     resolver_pump_tick_started: bool,
+    /// Whether the one-time startup pre-warm (build the resolver hosts so the
+    /// shared Chromium spawns in the background) has been attempted.
+    resolver_prewarm_attempted: bool,
     /// The shared resolve query buffer (NEPU/Movy/Cinejoy pages).
     resolver_query: String,
     resolver_focus: FocusHandle,
@@ -1401,7 +1410,9 @@ impl AppView {
             downloads_url_focus,
             resolver_pump: None,
             resolver_gate: ResolveGate::new(),
+            anime_catalog_gate: ResolveGate::new(),
             resolver_pump_tick_started: false,
+            resolver_prewarm_attempted: false,
             resolver_query: String::new(),
             resolver_focus,
             hero_slide: 0,
@@ -2879,6 +2890,23 @@ impl AppView {
         self.source_note = Some(note);
     }
 
+    /// One-time startup pre-warm: build the shared resolver hosts on the first
+    /// render so the shared Chromium process is spawned and its startup cost is
+    /// paid in the background, instead of on the user's first NEPU catalog click.
+    /// [`WebviewHost::build`] is non-blocking (it spawns a CDP worker that
+    /// connects and spawns the browser off the UI thread), so this never stalls a
+    /// frame. Idempotent; a failure is silent here — the first real use surfaces
+    /// the honest error.
+    fn prewarm_resolver(&mut self, window: &mut Window) {
+        if self.resolver_prewarm_attempted {
+            return;
+        }
+        self.resolver_prewarm_attempted = true;
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            eprintln!("[resolver] prewarm skipped: {e}");
+        }
+    }
+
     /// Build the hidden WebView2 resolver hosts once, on the GPUI main thread
     /// (their `!Send` `wry::WebView`s must be created here — same constraint as the
     /// mpv child window), and wrap them in a [`ResolverPump`] drained by
@@ -2925,13 +2953,16 @@ impl AppView {
             Ok((Rc::new(host), inbox))
         };
         let (nepu, nepu_inbox) = build("nepu", galahub_core::nepu::INIT_JS)?;
+        let (nepu_anime, nepu_anime_inbox) = build("nepu-anime", galahub_core::nepu::INIT_JS)?;
         let (movy_seed, movy_seed_inbox) = build("movy-seed", galahub_core::movy::INIT_JS)?;
         let (movy_lane, movy_lane_inbox) = build("movy-lane", galahub_core::movy::INIT_JS)?;
         self.resolver_pump = Some(ResolverPump::new(
             nepu,
+            nepu_anime,
             movy_seed,
             movy_lane,
             nepu_inbox,
+            nepu_anime_inbox,
             movy_seed_inbox,
             movy_lane_inbox,
         ));
@@ -2970,7 +3001,11 @@ impl AppView {
         if let Some(pump) = &self.resolver_pump {
             pump.drain();
         }
-        if self.resolver_gate.is_running() {
+        // Keep pumping while ANY resolver work is in flight: the primary NEPU
+        // host is shared by resolves + the Discover catalog (resolver_gate), and
+        // the Anime catalog has its own gate + host (anime_catalog_gate). Either
+        // gate being live means a browse/resolve still needs its evals pumped.
+        if self.resolver_gate.is_running() || self.anime_catalog_gate.is_running() {
             true
         } else {
             self.resolver_pump_tick_started = false;
@@ -3189,6 +3224,27 @@ impl AppView {
         self.slot_state(CatSlot::from(tab))
     }
 
+    /// The resolver page host a catalog browse for `tab` uses. The Anime tab has
+    /// its own dedicated NEPU page host ([`HostId::NepuAnime`]) so it loads in
+    /// parallel with the Discover catalog (whose browsers/resolves share
+    /// [`HostId::Nepu`]); every other tab shares the primary NEPU host.
+    fn catalog_host(tab: CatalogTab) -> HostId {
+        match tab {
+            CatalogTab::Anime => HostId::NepuAnime,
+            _ => HostId::Nepu,
+        }
+    }
+
+    /// The gate guarding the host [`Self::catalog_host`] returns. The Anime tab's
+    /// gate is independent, so the two catalog tabs never block each other;
+    /// `Nepu`'s gate is shared with the resolve paths that use the same page.
+    fn catalog_gate(&mut self, tab: CatalogTab) -> &mut ResolveGate {
+        match tab {
+            CatalogTab::Anime => &mut self.anime_catalog_gate,
+            _ => &mut self.resolver_gate,
+        }
+    }
+
     /// The view mode (library rows vs NEPU catalog) for a tab.
     #[allow(dead_code)] // retained for the retired TV tab surface
     fn catalog_view(&self, tab: CatalogTab) -> CatalogView {
@@ -3241,10 +3297,12 @@ impl AppView {
     /// Load the live NEPU catalog for a TV/Anime tab through the off-screen
     /// WebView2 host. Non-blocking: the browse runs on `cx.background_spawn`
     /// over a [`resolver_host::PageBridge`], pumped by the same ~30 ms timer the
-    /// movie resolver uses. The shared [`ResolveGate`] keeps the pump alive
-    /// until the browse finishes (and stops a duplicate click).
+    /// movie resolver uses. The tab's own [`ResolveGate`] (see
+    /// [`Self::catalog_gate`]) keeps the pump alive until the browse finishes
+    /// (and stops a duplicate click); the Anime tab uses a dedicated host + gate
+    /// so it never waits for a Discover browse/resolve.
     fn load_catalog(&mut self, tab: CatalogTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.resolver_gate.begin() {
+        if !self.catalog_gate(tab).begin() {
             self.set_resolver_note(
                 "NEPU catalog: a resolve/browse is already running — wait for it to finish.".to_string(),
             );
@@ -3252,15 +3310,15 @@ impl AppView {
             return;
         }
         if let Err(e) = self.ensure_resolver_hosts(window) {
-            self.resolver_gate.finish();
+            self.catalog_gate(tab).finish();
             self.set_catalog_state(tab, CatalogState::Error(format!("resolver host unavailable — {e}")));
             cx.notify();
             return;
         }
         let bridge = match &self.resolver_pump {
-            Some(pump) => pump.bridge(HostId::Nepu),
+            Some(pump) => pump.bridge(Self::catalog_host(tab)),
             None => {
-                self.resolver_gate.finish();
+                self.catalog_gate(tab).finish();
                 self.set_catalog_state(
                     tab,
                     CatalogState::Error("the webview hosts were not available".to_string()),
@@ -3273,7 +3331,7 @@ impl AppView {
         let req = self.next_catalog_req();
         self.set_catalog_note(tab, None);
         self.set_catalog_state(tab, CatalogState::Loading { req });
-        self.set_resolver_note(format!("Loading NEPU catalog (catalog::short_source(&url))…"));
+        self.set_resolver_note(format!("Loading NEPU catalog ({})…", catalog::short_source(&url)));
         cx.notify();
         self.ensure_resolver_pump_tick(cx);
         cx.spawn(async move |this, cx| {
@@ -3300,7 +3358,7 @@ impl AppView {
         res: Result<nepu::NepuPage, String>,
         cx: &mut Context<Self>,
     ) {
-        self.resolver_gate.finish();
+        self.catalog_gate(tab).finish();
         if self.catalog_state(tab).req() != req {
             eprintln!("[catalog] {} stale response (req {req}) dropped", tab.label());
             cx.notify();
@@ -4118,7 +4176,7 @@ impl AppView {
             CatalogState::Loaded(p) if catalog::has_more(&p) && !p.appending => p,
             _ => return,
         };
-        if !self.resolver_gate.begin() {
+        if !self.catalog_gate(tab).begin() {
             self.set_catalog_note(
                 tab,
                 Some("Load more: a resolve/browse is already running — wait for it to finish.".to_string()),
@@ -4127,15 +4185,15 @@ impl AppView {
             return;
         }
         if let Err(e) = self.ensure_resolver_hosts(window) {
-            self.resolver_gate.finish();
+            self.catalog_gate(tab).finish();
             self.set_catalog_note(tab, Some(format!("Load more: resolver host unavailable — {e}")));
             cx.notify();
             return;
         }
         let bridge = match &self.resolver_pump {
-            Some(pump) => pump.bridge(HostId::Nepu),
+            Some(pump) => pump.bridge(Self::catalog_host(tab)),
             None => {
-                self.resolver_gate.finish();
+                self.catalog_gate(tab).finish();
                 self.set_catalog_note(tab, Some("Load more: the webview hosts were not available.".to_string()));
                 cx.notify();
                 return;
@@ -4172,7 +4230,7 @@ impl AppView {
         res: Result<nepu::NepuPage, String>,
         cx: &mut Context<Self>,
     ) {
-        self.resolver_gate.finish();
+        self.catalog_gate(tab).finish();
         let existing = match self.catalog_state(tab).clone() {
             CatalogState::Loaded(p) if p.req == req => p,
             _ => {
@@ -17851,6 +17909,9 @@ impl Drop for AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_video_host(window, cx);
+        // Pre-warm the resolver browser on the first frame so the first NEPU
+        // catalog click does not pay Chromium's spawn cost.
+        self.prewarm_resolver(window);
         // `galahub-gpui <file>`: start the requested file once mounted.
         if self.startup_play.is_some() {
             self.spawn_startup_play(cx);
@@ -17936,9 +17997,10 @@ mod tests {
             (std::rc::Rc::new(host), inbox)
         };
         let (nepu_h, nepu_i) = mk(galahub_core::nepu::INIT_JS);
+        let (anime_h, anime_i) = mk(galahub_core::nepu::INIT_JS);
         let (seed_h, seed_i) = mk(galahub_core::movy::INIT_JS);
         let (lane_h, lane_i) = mk(galahub_core::movy::INIT_JS);
-        let pump = ResolverPump::new(nepu_h, seed_h, lane_h, nepu_i, seed_i, lane_i);
+        let pump = ResolverPump::new(nepu_h, anime_h, seed_h, lane_h, nepu_i, anime_i, seed_i, lane_i);
         let nepu = pump.bridge(HostId::Nepu);
         let movy_seed = pump.bridge(HostId::MovySeed);
         let movy_lane = pump.bridge(HostId::MovyLane);
@@ -17999,9 +18061,10 @@ mod tests {
             (std::rc::Rc::new(host), inbox)
         };
         let (nepu_h, nepu_i) = mk(galahub_core::nepu::INIT_JS);
+        let (anime_h, anime_i) = mk(galahub_core::nepu::INIT_JS);
         let (seed_h, seed_i) = mk(galahub_core::movy::INIT_JS);
         let (lane_h, lane_i) = mk(galahub_core::movy::INIT_JS);
-        let pump = ResolverPump::new(nepu_h, seed_h, lane_h, nepu_i, seed_i, lane_i);
+        let pump = ResolverPump::new(nepu_h, anime_h, seed_h, lane_h, nepu_i, anime_i, seed_i, lane_i);
         let nepu = pump.bridge(HostId::Nepu);
 
         let done = Arc::new(AtomicBool::new(false));
