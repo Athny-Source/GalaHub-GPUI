@@ -423,3 +423,10 @@ Owner DISCOVER(1–5)/RAIL/SETTINGS/ANIME feedback. Files (this lane): `crates/a
 - Tests: galahub-gpui 315 → 321, galahub-core 509 → 510, cargo check 0 warnings.
 - LIVE: NOT exercised after this change — the PiP/playback live check was stopped mid-run because test audio played out loud (owner instruction: no playback tests). Autofetch live click and PiP rect remain unverified.
 - Follow-up: docs/MANUAL-TEST-CHECKLIST.md "domain-override resolver-side application" line should now read wired (unit-tested, live-untested).
+
+## 2026-12-26 — Discover tab strip + IPTV tab (feat/iptv worker)
+
+- New `crates/app/src/iptv_ui.rs` (pure, 10 unit tests): the `NEPU | TWITCH | IPTV | HUB` tab enum, `IptvView`, `PAGE_SIZE`/`RARE_MIN`, the category-sidebar derivations (favourites-first sort, case-insensitive filter, the rare-category fold matching reference `mainGroups`/`rareGroups`), honest count/empty/load-more copy, and the logo cache layout (`logo_key` FNV-16hex, `logo_ext` magic-byte sniff, `logo_file`).
+- `shell.rs`: a 4-tab strip atop the Discover (Movies) page. NEPU = the unchanged live NEPU catalog (the old `render_discover` renamed to `render_discover_nepu`); TWITCH / HUB = honest "not ported yet" cards; IPTV = the M3U playlist browser (reference `Iptv.tsx`).
+- IPTV tab: load a playlist by URL (default `iptv-org` catalogue) or local file through the gated core doors (`iptv_load_*_gated`, off the UI thread), a source chip row, a category sidebar (pinned Favorites entry + starred categories + rare-category fold), a searchable channel grid (logo tile + name + group), group & channel favourites (gated `iptv_toggle_fav_*_gated`), and click-to-play via `iptv_play` → `play_path_with_headers` (mpv `http-header-fields`). Honest loading / empty / error states; no invented rows. Channel logos are best-effort downloaded (core `HttpFetcher`, deduped, bounded) with the 📺 placeholder fallback.
+- Tests: galahub-gpui 330 → 340 (+10 iptv_ui); galahub-core 510 unchanged. LIVE-UNVERIFIED (unit/build only; no GUI automation, no network exercised).

@@ -6,6 +6,7 @@ mod catalog;
 mod catalog_filters;
 mod discover;
 mod home;
+mod iptv_ui;
 mod library;
 mod player_bar;
 mod prefs;
