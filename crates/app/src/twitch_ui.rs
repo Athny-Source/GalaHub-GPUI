@@ -7,6 +7,7 @@
 //! `discover_tab` so other workers can plug IPTV/HUB panels into the same
 //! strip.
 
+use galahub_core::irc;
 use galahub_core::twitch::{AdProbe, TwitchResolve};
 
 /// The four tabs the Discover (Movies) page hosts, in strip order.
@@ -218,6 +219,53 @@ pub fn short_playing_note(idx: usize, len: usize, title: &str) -> String {
     format!("▶ Short {}/{}: {}", idx + 1, len, name)
 }
 
+// ── Live chat (anonymous IRC) formatting ───────────────────────────────────
+//
+// The IRC parsing lives in `galahub_core::irc`. Everything below is the pure
+// presentation layer for the CHAT panel: how many messages are kept, how a
+// chatter's badges render as plain text, and how the log is capped/de-duped.
+
+/// The most chat messages kept in memory (newest at the back); older ones drop.
+pub const CHAT_MAX_MESSAGES: usize = 200;
+
+/// The plain-text badge prefix for a chat line (`[MOD SUB] `) — badges are drawn
+/// as text, never images. Empty when the chatter carries no badges.
+pub fn badge_prefix(badges: &[String]) -> String {
+    if badges.is_empty() {
+        return String::new();
+    }
+    let labels: Vec<&str> = badges.iter().map(|b| irc::badge_label(b)).collect();
+    format!("[{}] ", labels.join(" "))
+}
+
+/// Append a chat message to the log, dropping the oldest when over
+/// [`CHAT_MAX_MESSAGES`]. A message whose `id` tag is already present is
+/// ignored (Twitch can resend; de-dupe keeps the panel faithful).
+pub fn push_message(log: &mut std::collections::VecDeque<irc::ChatMessage>, msg: irc::ChatMessage) {
+    if let Some(id) = &msg.id {
+        let dup = log
+            .iter()
+            .any(|m| m.id.as_deref() == Some(id.as_str()));
+        if dup {
+            return;
+        }
+    }
+    log.push_back(msg);
+    while log.len() > CHAT_MAX_MESSAGES {
+        log.pop_front();
+    }
+}
+
+/// The chatter-count line for the status row. Honest when unknown (the NAMES
+/// list has not arrived yet).
+pub fn chatters_label(n: usize) -> String {
+    if n == 0 {
+        "chatters —".to_string()
+    } else {
+        format!("{n} chatters")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +445,64 @@ mod tests {
         assert_eq!(short_playing_note(0, 3, "funny cat"), "▶ Short 1/3: funny cat");
         // An untitled Short is named honestly, not left blank.
         assert_eq!(short_playing_note(1, 3, "   "), "▶ Short 2/3: untitled");
+    }
+
+    // ── live chat formatting ────────────────────────────────────────────────
+
+    fn cmsg(id: &str, login: &str, text: &str) -> irc::ChatMessage {
+        irc::ChatMessage {
+            login: login.into(),
+            display: login.into(),
+            color: None,
+            badges: Vec::new(),
+            text: text.into(),
+            id: Some(id.into()),
+            ts: None,
+            channel: "chan".into(),
+        }
+    }
+
+    #[test]
+    fn badge_prefix_renders_plain_labels() {
+        assert_eq!(badge_prefix(&[]), "");
+        assert_eq!(badge_prefix(&["moderator".into()]), "[MOD] ");
+        assert_eq!(
+            badge_prefix(&["broadcaster".into(), "subscriber".into()]),
+            "[STREAMER SUB] "
+        );
+        // Unknown badge keys fall back to the raw key (never invented).
+        assert_eq!(badge_prefix(&["custombadge".into()]), "[custombadge] ");
+    }
+
+    #[test]
+    fn push_message_dedupes_and_caps() {
+        let mut log: std::collections::VecDeque<irc::ChatMessage> =
+            std::collections::VecDeque::new();
+        push_message(&mut log, cmsg("a", "alice", "hi"));
+        push_message(&mut log, cmsg("a", "alice", "hi"));
+        // Same id -> ignored.
+        assert_eq!(log.len(), 1);
+        push_message(&mut log, cmsg("b", "bob", "yo"));
+        assert_eq!(log.len(), 2);
+        // A message with no id is never treated as a duplicate.
+        let mut noid = cmsg("x", "carol", "hey");
+        noid.id = None;
+        push_message(&mut log, noid.clone());
+        push_message(&mut log, noid.clone());
+        assert_eq!(log.len(), 4);
+
+        // Fill past the cap: the oldest drop, the newest remain at the back.
+        for i in 0..CHAT_MAX_MESSAGES + 20 {
+            push_message(&mut log, cmsg(&format!("m{i}"), "u", "x"));
+        }
+        assert_eq!(log.len(), CHAT_MAX_MESSAGES);
+        assert_eq!(log.back().unwrap().id.as_deref(), Some(format!("m{}", CHAT_MAX_MESSAGES + 19).as_str()));
+    }
+
+    #[test]
+    fn chatters_label_unknown_vs_known() {
+        assert_eq!(chatters_label(0), "chatters —");
+        assert_eq!(chatters_label(1), "1 chatters");
+        assert_eq!(chatters_label(1234), "1234 chatters");
     }
 }

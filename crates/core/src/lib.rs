@@ -16,6 +16,7 @@ pub mod downloads;
 pub mod downloads_glue;
 pub mod downloads_runner;
 pub mod iptv;
+pub mod irc;
 pub mod movy;
 pub mod mpv_ipc;
 pub mod mpv_window;

@@ -22,6 +22,7 @@ mod settings;
 mod titles;
 mod shell;
 mod theme;
+mod twitch_chat;
 mod twitch_ui;
 mod webview;
 
