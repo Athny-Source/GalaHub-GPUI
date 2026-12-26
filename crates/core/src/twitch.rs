@@ -961,18 +961,26 @@ pub fn twitch_shorts_resolve(source: Option<String>, limit: Option<u32>) -> Resu
     shorts_list(source, limit.unwrap_or(24))
 }
 
-/// The real Shorts worker behind [`twitch_shorts_resolve`].
-fn shorts_list(source: Option<String>, limit: u32) -> Result<ShortsList, String> {
+/// Build the yt-dlp query for a Shorts source. A URL (`contains "://"`) or an
+/// explicit `ytsearchN:` query passes through verbatim; any other bare phrase
+/// becomes `ytsearch<limit>:<phrase>`; an empty/blank source falls back to
+/// [`DEFAULT_SHORTS_SOURCE`]. Pure — unit-tested below.
+pub fn shorts_query(source: Option<&str>, limit: u32) -> String {
     let src = source
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_SHORTS_SOURCE.to_string());
-    let limit = limit.clamp(1, 60);
-    let query = if src.contains("://") || src.starts_with("ytsearch") {
-        src.clone()
+        .unwrap_or(DEFAULT_SHORTS_SOURCE);
+    if src.contains("://") || src.starts_with("ytsearch") {
+        src.to_string()
     } else {
         format!("ytsearch{limit}:{src}")
-    };
+    }
+}
+
+/// The real Shorts worker behind [`twitch_shorts_resolve`].
+fn shorts_list(source: Option<String>, limit: u32) -> Result<ShortsList, String> {
+    let limit = limit.clamp(1, 60);
+    let query = shorts_query(source.as_deref(), limit);
     // Security #1: reject an option-looking query and terminate the positional
     // list with `--` before handing it to yt-dlp.
     crate::downloads::validate_ytdlp_input(&query)?;
@@ -1166,6 +1174,22 @@ mod tests {
     fn parse_shorts_entries_empty_is_error() {
         let e = parse_shorts_entries(r#"{"entries": []}"#, "ytsearch3:cats", 24).unwrap_err();
         assert!(e.contains("no entries"));
+    }
+
+    #[test]
+    fn shorts_query_passthrough_search_and_default() {
+        // Blank/None -> the built-in default source, verbatim.
+        assert_eq!(shorts_query(None, 24), DEFAULT_SHORTS_SOURCE);
+        assert_eq!(shorts_query(Some("   "), 5), DEFAULT_SHORTS_SOURCE);
+        // A URL passes through unchanged (no ytsearch wrapping).
+        assert_eq!(
+            shorts_query(Some("  https://www.youtube.com/@x/shorts "), 24),
+            "https://www.youtube.com/@x/shorts"
+        );
+        // An explicit ytsearchN: query is left as-is.
+        assert_eq!(shorts_query(Some("ytsearch3:cats"), 9), "ytsearch3:cats");
+        // A bare phrase becomes ytsearch<limit>:<phrase>.
+        assert_eq!(shorts_query(Some("funny cats"), 7), "ytsearch7:funny cats");
     }
 
     // --- favourites (in-memory hub.db stand-in) ----------------------------

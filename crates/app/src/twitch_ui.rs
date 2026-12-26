@@ -7,7 +7,7 @@
 //! `discover_tab` so other workers can plug IPTV/HUB panels into the same
 //! strip.
 
-use galahub_core::twitch::TwitchResolve;
+use galahub_core::twitch::{AdProbe, TwitchResolve};
 
 /// The four tabs the Discover (Movies) page hosts, in strip order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,6 +133,102 @@ pub fn resolve_note(r: &TwitchResolve) -> String {
     }
 }
 
+// ── Commercial breaks / ad-probe (honest heuristic, parity with Twitch.tsx) ──
+//
+// Twitch gives an unauthenticated viewer no reliable ad signal. The core
+// [`galahub_core::twitch::analyze`] scores mpv's playback timelines into an
+// [`AdProbe`] that is always `detection: "unverified"`. Everything below is the
+// pure presentation + the break/auto-switch decisions, kept here so the shell
+// only owns the live mpv/timer plumbing.
+
+/// Safety cap on a single ad break — never get stuck showing Shorts (5 min).
+pub const MAX_BREAK_MS: u128 = 5 * 60 * 1000;
+
+/// Auto-switch fires only after this many consecutive suspected-ad probes.
+pub const AUTO_CONFIRMATIONS: u32 = 3;
+
+/// Honest label for an [`AdProbe::state`] (mirrors Twitch.tsx `adStateLabel`).
+/// An unrecognised state is "inconclusive", never a fabricated guess.
+pub fn ad_state_label(state: &str) -> &'static str {
+    match state {
+        "playing" => "playing (no ad signal)",
+        "suspected_ad" => "SUSPECTED ad (heuristic)",
+        "buffering" => "buffering / stall",
+        "paused" => "paused",
+        "no_media" => "nothing loaded",
+        _ => "inconclusive",
+    }
+}
+
+/// The primary detection line: `Detection: <detection> — <state label>` when a
+/// probe has run, otherwise the idle prompt. The detector is always named as
+/// what it is (`unverified`), never as a confirmed ad.
+pub fn ad_detection_line(p: Option<&AdProbe>) -> String {
+    match p {
+        Some(p) => format!("Detection: {} — {}", p.detection, ad_state_label(&p.state)),
+        None => "Detection: idle (press “Check now” or enable auto-check)".to_string(),
+    }
+}
+
+/// The timeline metrics line for a probe that actually loaded media, or `None`
+/// when nothing is loaded (there are no timelines to show).
+pub fn ad_metrics_line(p: &AdProbe) -> Option<String> {
+    if !p.loaded {
+        return None;
+    }
+    Some(format!(
+        "video-pts {:.2}s • audio-pts {:.2}s • fps {:.1} • {} {}",
+        p.video_pts,
+        p.audio_pts,
+        p.estimated_fps,
+        if p.video_advancing { "video ▶" } else { "video ⏸" },
+        if p.audio_advancing { "audio ▶" } else { "audio ⏸" },
+    ))
+}
+
+/// True when the current probe is a suspected ad (drives the danger colour).
+pub fn ad_suspected(p: Option<&AdProbe>) -> bool {
+    matches!(p, Some(p) if p.state == "suspected_ad")
+}
+
+/// Whether an automatic switch should fire after `streak` consecutive
+/// suspected-ad probes: only while auto-switch is armed, not already in a
+/// break, and with a channel to return to.
+pub fn auto_switch_fires(streak: u32, auto_switch: bool, in_break: bool, has_channel: bool) -> bool {
+    auto_switch && !in_break && has_channel && streak >= AUTO_CONFIRMATIONS
+}
+
+/// Whether the ad-break safety cap has elapsed.
+pub fn break_capped(elapsed_ms: u128) -> bool {
+    elapsed_ms >= MAX_BREAK_MS
+}
+
+/// The next Shorts index, or `None` when the queue is exhausted (the break
+/// then returns to the stream). An empty queue is always exhausted.
+pub fn next_short_index(idx: usize, len: usize) -> Option<usize> {
+    let next = idx + 1;
+    if next < len {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+/// The honest note after a Shorts resolve.
+pub fn shorts_ready_note(n: usize, source: &str) -> String {
+    format!("Shorts ready ({n}) from {source} — starting…")
+}
+
+/// The honest note once a Short is playing (1-based index + title/id).
+pub fn short_playing_note(idx: usize, len: usize, title: &str) -> String {
+    let name = if title.trim().is_empty() {
+        "untitled"
+    } else {
+        title.trim()
+    };
+    format!("▶ Short {}/{}: {}", idx + 1, len, name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +320,104 @@ mod tests {
         );
         let noc = resolve(false, "error", None, None);
         assert_eq!(resolve_note(&noc), "Nothing played (@shroud): the channel is not live.");
+    }
+
+    // --- commercial breaks / ad probe -------------------------------------
+
+    fn probe(state: &str, loaded: bool) -> AdProbe {
+        AdProbe {
+            loaded,
+            state: state.into(),
+            detection: "unverified".into(),
+            confidence: 0.55,
+            note: "note".into(),
+            video_advancing: true,
+            audio_advancing: false,
+            video_pts: 10.25,
+            audio_pts: 11.5,
+            estimated_fps: 30.0,
+            paused_for_cache: false,
+            paused: false,
+            eof: false,
+            time_pos: 10.25,
+            duration: 0.0,
+        }
+    }
+
+    #[test]
+    fn ad_state_label_maps_every_state_and_unknown() {
+        assert_eq!(ad_state_label("playing"), "playing (no ad signal)");
+        assert_eq!(ad_state_label("suspected_ad"), "SUSPECTED ad (heuristic)");
+        assert_eq!(ad_state_label("buffering"), "buffering / stall");
+        assert_eq!(ad_state_label("paused"), "paused");
+        assert_eq!(ad_state_label("no_media"), "nothing loaded");
+        // Never a fabricated guess for an unrecognised state.
+        assert_eq!(ad_state_label("weird"), "inconclusive");
+    }
+
+    #[test]
+    fn ad_detection_line_idle_and_probed() {
+        assert_eq!(
+            ad_detection_line(None),
+            "Detection: idle (press “Check now” or enable auto-check)"
+        );
+        let p = probe("suspected_ad", true);
+        assert_eq!(
+            ad_detection_line(Some(&p)),
+            "Detection: unverified — SUSPECTED ad (heuristic)"
+        );
+    }
+
+    #[test]
+    fn ad_metrics_line_only_when_loaded() {
+        let p = probe("playing", true);
+        let line = ad_metrics_line(&p).unwrap();
+        assert!(line.contains("video-pts 10.25s"), "got {line}");
+        assert!(line.contains("audio-pts 11.50s"), "got {line}");
+        assert!(line.contains("fps 30.0"), "got {line}");
+        assert!(line.contains("video ▶") && line.contains("audio ⏸"), "got {line}");
+        // Nothing loaded -> no timelines to show.
+        assert!(ad_metrics_line(&probe("no_media", false)).is_none());
+    }
+
+    #[test]
+    fn ad_suspected_only_for_suspected_state() {
+        assert!(!ad_suspected(None));
+        assert!(ad_suspected(Some(&probe("suspected_ad", true))));
+        assert!(!ad_suspected(Some(&probe("playing", true))));
+    }
+
+    #[test]
+    fn auto_switch_needs_streak_arm_absence_of_break_and_channel() {
+        // Needs AUTO_CONFIRMATIONS consecutive suspicions.
+        assert!(!auto_switch_fires(AUTO_CONFIRMATIONS - 1, true, false, true));
+        assert!(auto_switch_fires(AUTO_CONFIRMATIONS, true, false, true));
+        // Not armed / already in a break / no channel -> never fires.
+        assert!(!auto_switch_fires(5, false, false, true));
+        assert!(!auto_switch_fires(5, true, true, true));
+        assert!(!auto_switch_fires(5, true, false, false));
+    }
+
+    #[test]
+    fn break_cap_boundary_and_next_short_index() {
+        assert!(!break_capped(0));
+        assert!(!break_capped(MAX_BREAK_MS - 1));
+        assert!(break_capped(MAX_BREAK_MS));
+        assert!(break_capped(MAX_BREAK_MS + 1));
+        // Queue walk: index advanced while entries remain, None when exhausted.
+        assert_eq!(next_short_index(0, 3), Some(1));
+        assert_eq!(next_short_index(2, 3), None);
+        assert_eq!(next_short_index(0, 0), None); // empty queue
+    }
+
+    #[test]
+    fn shorts_notes_are_honest() {
+        assert_eq!(
+            shorts_ready_note(4, "https://www.youtube.com/@x/shorts"),
+            "Shorts ready (4) from https://www.youtube.com/@x/shorts — starting…"
+        );
+        assert_eq!(short_playing_note(0, 3, "funny cat"), "▶ Short 1/3: funny cat");
+        // An untitled Short is named honestly, not left blank.
+        assert_eq!(short_playing_note(1, 3, "   "), "▶ Short 2/3: untitled");
     }
 }
