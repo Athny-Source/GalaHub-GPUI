@@ -1081,7 +1081,8 @@ pub fn wait_ready(host: &mut dyn ResolverHost, to: &Timeouts) -> Result<(), Stri
     let mut last = String::new();
     let mut last_kind = String::new();
     let mut reloads = 0u32;
-    let mut next_reload = Instant::now();
+    // Give the challenge script a moment to solve itself before re-rolling.
+    let mut next_reload = Instant::now() + Duration::from_secs(3);
     let mut polls = 0u32;
     while start.elapsed() < to.ready && polls < MAX_POLLS {
         polls += 1;
@@ -1106,14 +1107,16 @@ pub fn wait_ready(host: &mut dyn ResolverHost, to: &Timeouts) -> Result<(), Stri
                     };
                     if !kind.is_empty() {
                         last_kind = kind.to_string();
-                        if kind == "ratelimit" {
-                            let now = Instant::now();
-                            if now >= next_reload {
-                                let _ = host.eval(reload_js(), to.eval);
-                                reloads = reloads.saturating_add(1);
-                                next_reload =
-                                    now + Duration::from_secs(retry_backoff_secs(reloads));
-                            }
+                        // Re-roll BOTH a Cloudflare challenge and a 1015 rate
+                        // limit with `location.reload()` + backoff (3s → 30s):
+                        // a fresh navigation often hands out a solvable page,
+                        // while sitting on a stuck challenge for the whole 90 s
+                        // budget just hangs the UI.
+                        let now = Instant::now();
+                        if now >= next_reload {
+                            let _ = host.eval(reload_js(), to.eval);
+                            reloads = reloads.saturating_add(1);
+                            next_reload = now + Duration::from_secs(retry_backoff_secs(reloads));
                         }
                     }
                 }
