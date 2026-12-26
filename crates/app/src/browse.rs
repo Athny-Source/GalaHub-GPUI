@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 use galahub_core::db::{LibraryItem, WatchProgress};
+use galahub_core::nepu;
 use galahub_core::organize;
 
 use crate::discover::quality_pill;
@@ -96,6 +97,13 @@ impl AnimeChip {
         }
     }
 
+    /// Whether picking this chip needs a server-side category reload (All,
+    /// Series and Movies map to NEPU anime categories; 4K/HDR only change the
+    /// local display filter).
+    pub fn category_changes_catalog(self) -> bool {
+        matches!(self, AnimeChip::All | AnimeChip::Series | AnimeChip::Movies)
+    }
+
     /// Within the anime scope: Series = looks like an episode row, Movies =
     /// everything else (anime films).
     pub fn matches(self, item: &LibraryItem) -> bool {
@@ -109,6 +117,34 @@ impl AnimeChip {
             }
             AnimeChip::FourK => library::has_4k(item),
             AnimeChip::Hdr => library::has_hdr(item),
+        }
+    }
+}
+
+/// Anime audio-track toggle (concept I2 SUB/DUB pills). NEPU's anime
+/// categories split by audio + kind (33 sub series, 35 sub movies,
+/// 36 dub movies, 37 dub series), so switching reloads the category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimeAudio {
+    Sub,
+    Dub,
+}
+
+impl AnimeAudio {
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimeAudio::Sub => "SUB",
+            AnimeAudio::Dub => "DUB",
+        }
+    }
+
+    /// The NEPU `category` filter id for this audio track + content chip.
+    pub fn category(self, chip: AnimeChip) -> &'static str {
+        match (self, chip) {
+            (AnimeAudio::Sub, AnimeChip::Movies) => nepu::CAT_ANIME_SUB_MOVIES,
+            (AnimeAudio::Sub, _) => nepu::CAT_ANIME_SUB_SERIES,
+            (AnimeAudio::Dub, AnimeChip::Movies) => nepu::CAT_ANIME_DUB_MOVIES,
+            (AnimeAudio::Dub, _) => nepu::CAT_ANIME_DUB_SERIES,
         }
     }
 }
@@ -202,4 +238,17 @@ mod tests {
         assert_eq!(ANIME_COLS, 6);
         assert_eq!(TV_COLS, 6);
     }
+    #[test]
+    fn anime_audio_maps_to_nepu_categories() {
+        assert_eq!(AnimeAudio::Sub.label(), "SUB");
+        assert_eq!(AnimeAudio::Dub.label(), "DUB");
+        assert_eq!(AnimeAudio::Sub.category(AnimeChip::All), nepu::CAT_ANIME_SUB_SERIES);
+        assert_eq!(AnimeAudio::Sub.category(AnimeChip::Series), nepu::CAT_ANIME_SUB_SERIES);
+        assert_eq!(AnimeAudio::Sub.category(AnimeChip::Movies), nepu::CAT_ANIME_SUB_MOVIES);
+        assert_eq!(AnimeAudio::Dub.category(AnimeChip::All), nepu::CAT_ANIME_DUB_SERIES);
+        assert_eq!(AnimeAudio::Dub.category(AnimeChip::Movies), nepu::CAT_ANIME_DUB_MOVIES);
+        assert!(AnimeChip::Series.category_changes_catalog());
+        assert!(!AnimeChip::FourK.category_changes_catalog());
+    }
+
 }

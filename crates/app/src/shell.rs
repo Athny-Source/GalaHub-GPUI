@@ -56,7 +56,7 @@ use gpui_kit::{
 
 use crate::art;
 use crate::autodl_ui;
-use crate::browse::{self, AnimeChip, TvChip};
+use crate::browse::{self, AnimeAudio, AnimeChip, TvChip};
 use crate::catalog::{self, CatalogState, CatalogTab, CatalogView};
 use crate::catalog_filters::{self, CatalogSelection};
 use crate::discover::{self, DiscoverChip, Sort};
@@ -755,6 +755,9 @@ pub struct AppView {
     tv_sort: Sort,
     #[allow(dead_code)]
     anime_chip: AnimeChip,
+    /// Anime audio track filter (SUB / DUB) — NEPU's anime categories split
+    /// series/movies by audio, so this is a server-side category reload.
+    anime_audio: AnimeAudio,
     #[allow(dead_code)]
     anime_sort: Sort,
     /// TV / Anime tab view mode + the live NEPU catalog browse state. Each tab
@@ -1280,6 +1283,7 @@ impl AppView {
             tv_chip: TvChip::Series,
             tv_sort: Sort::RecentlyAdded,
             anime_chip: AnimeChip::All,
+            anime_audio: AnimeAudio::Sub,
             anime_sort: Sort::RecentlyAdded,
             tv_view: CatalogView::Library,
             anime_view: CatalogView::Library,
@@ -3269,11 +3273,21 @@ impl AppView {
                 return;
             }
         };
-        let url = tab.base_url().to_string();
+        let url = if tab == CatalogTab::Anime {
+            galahub_core::nepu::filter_url(
+                tab.base_url(),
+                self.anime_audio.category(self.anime_chip),
+                "",
+                "",
+            )
+            .unwrap_or_else(|_| tab.base_url().to_string())
+        } else {
+            tab.base_url().to_string()
+        };
         let req = self.next_catalog_req();
         self.set_catalog_note(tab, None);
         self.set_catalog_state(tab, CatalogState::Loading { req });
-        self.set_resolver_note(format!("Loading NEPU catalog (catalog::short_source(&url))…"));
+        self.set_resolver_note(format!("Loading NEPU catalog ({})…", catalog::short_source(&url)));
         cx.notify();
         self.ensure_resolver_pump_tick(cx);
         cx.spawn(async move |this, cx| {
@@ -3752,7 +3766,7 @@ impl AppView {
         let req = self.next_catalog_req();
         self.discover_catalog_note = None;
         self.set_slot_state(CatSlot::Discover, CatalogState::Loading { req });
-        self.set_resolver_note(format!("Loading NEPU catalog (catalog::short_source(&url))…"));
+        self.set_resolver_note(format!("Loading NEPU catalog ({})…", catalog::short_source(&url)));
         cx.notify();
         self.ensure_resolver_pump_tick(cx);
         cx.spawn(async move |this, cx| {
@@ -3925,6 +3939,13 @@ impl AppView {
         if matches!(self.anime_catalog, CatalogState::Idle) {
             self.load_catalog(CatalogTab::Anime, window, cx);
         }
+    }
+
+    /// Re-fetch the Anime catalog after a SUB/DUB or Series/Movies switch (the
+    /// category is part of the NEPU URL). Honest note when the resolver is busy.
+    fn reload_anime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_catalog_state(CatalogTab::Anime, CatalogState::Idle);
+        self.load_catalog(CatalogTab::Anime, window, cx);
     }
 
     /// Start the Anime feature-hero auto-rotate loop once (6 s per slide).
@@ -13475,6 +13496,74 @@ impl AppView {
 
         let body = self.render_catalog_body(CatalogTab::Anime, &state, cx);
 
+        // Content chips (Series / Movies map to NEPU's anime categories) plus
+        // the SUB / DUB audio toggle (concept I2).
+        let mut chips_row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (ci, chip) in browse::ANIME_CHIPS.into_iter().enumerate() {
+            let active = self.anime_chip == chip;
+            chips_row = chips_row.child(
+                div()
+                    .id(("anime-chip", ci))
+                    .px(px(14.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent)
+                            .text_color(t.on_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|st| st.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.anime_chip != chip {
+                            this.anime_chip = chip;
+                            if chip.category_changes_catalog() {
+                                this.reload_anime(window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .child(chip.label()),
+            );
+        }
+        chips_row = chips_row.child(div().w(px(1.)).h(px(20.)).bg(t.border));
+        for (ai, audio) in [AnimeAudio::Sub, AnimeAudio::Dub].into_iter().enumerate() {
+            let active = self.anime_audio == audio;
+            chips_row = chips_row.child(
+                div()
+                    .id(("anime-audio", ai))
+                    .px(px(14.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(t.accent).text_color(t.on_accent))
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|st| st.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.anime_audio != audio {
+                            this.anime_audio = audio;
+                            this.reload_anime(window, cx);
+                        }
+                    }))
+                    .child(audio.label()),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -13483,6 +13572,7 @@ impl AppView {
             .min_h(px(0.))
             .gap(px(12.))
             .child(self.page_heading("Anime", Some(sub)))
+            .child(chips_row)
             .child(hero)
             .child(
                 div()
