@@ -14164,32 +14164,28 @@ impl AppView {
         }
         let idx = catalog::feature_slide(n, self.anime_hero_tick);
         self.anime_hero = idx;
-        let hero = if let Some(card) = slides.get(idx) {
-            self.render_anime_hero(card, n, idx, cx)
-        } else {
-            let msg = match &state {
-                CatalogState::Loaded(_) => "No anime catalog rows to feature yet.".to_string(),
-                // An honest failure placeholder: the old branch kept saying
-                // "Loading…" after the browse had already failed.
-                CatalogState::Error(e) => format!("NEPU anime catalog unavailable — {e}"),
-                _ => "Loading the NEPU anime catalog…".to_string(),
-            };
-            div()
-                .h(px(300.))
-                .w(relative(1.))
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(linear_gradient(
-                    160.,
-                    linear_color_stop(t.bg3, 0.),
-                    linear_color_stop(t.bg2, 1.),
-                ))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(theme::TEXT_UI))
-                .text_color(t.text_faint)
-                .child(msg)
-                .into_any_element()
+        // The feature hero only renders once there is a real row to feature: a
+        // 300 px empty box while loading looked broken (and the body panel
+        // already carries the honest loading/error text).
+        let hero: Option<AnyElement> = match slides.get(idx) {
+            Some(card) => Some(self.render_anime_hero(card, n, idx, cx)),
+            None if matches!(state, CatalogState::Error(_)) => Some(
+                div()
+                    .w(relative(1.))
+                    .p(px(14.))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.bg2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(t.text_dim)
+                    .child(match &state {
+                        CatalogState::Error(e) => format!("NEPU anime catalog unavailable — {e}"),
+                        _ => String::new(),
+                    })
+                    .into_any_element(),
+            ),
+            None => None,
         };
 
         let body = self.render_catalog_body(CatalogTab::Anime, &state, cx);
@@ -14271,7 +14267,7 @@ impl AppView {
             .gap(px(12.))
             .child(self.page_heading("Anime", Some(sub)))
             .child(chips_row)
-            .child(hero)
+            .when_some(hero, |d, h| d.child(h))
             .child(
                 div()
                     .text_size(px(theme::TEXT_TAG))
