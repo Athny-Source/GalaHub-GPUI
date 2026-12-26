@@ -12,7 +12,7 @@
 //! from the on-disk poster cache when present; a tile with no art says "no
 //! poster yet" rather than faking an image.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,6 +66,7 @@ use crate::sources_ui::{self, SpeedSample};
 use crate::titles;
 use crate::webview::{self, WebviewHost, WebviewOpts};
 use crate::home;
+use crate::iptv_ui::{self, IptvView};
 use crate::library::{self, CHIPS, Chip, POSTER_COLS, Showcase};
 use crate::player_bar;
 use crate::player_bar::{ControlAction, MpvCtl};
@@ -146,6 +147,14 @@ enum SourceField {
     TwitchChannel,
     IptvUrl,
     IptvFile,
+    /// IPTV tab: the URL field (adds via the tab's own reload path).
+    IptvUrlTab,
+    /// IPTV tab: the local-file field.
+    IptvFileTab,
+    /// IPTV tab: the channel-search buffer (edits reload the channel page).
+    IptvSearch,
+    /// IPTV tab: the category-sidebar filter (client-side only).
+    IptvGroupSearch,
 }
 
 /// Honest note for a gated favourite toggle (U7c). `want` is the state the
@@ -653,6 +662,32 @@ pub struct AppView {
     iptv_add_url_focus: FocusHandle,
     iptv_add_file: String,
     iptv_add_file_focus: FocusHandle,
+    // ── IPTV tab (parity with reference Iptv.tsx) ──
+    /// IPTV tab: channel browser vs the pinned Favorites view.
+    iptv_view: IptvView,
+    /// IPTV tab: the active category (None = all categories).
+    iptv_active_group: Option<String>,
+    /// IPTV tab: category-sidebar filter text + its focus handle.
+    iptv_group_search: String,
+    iptv_group_search_focus: FocusHandle,
+    /// IPTV tab: channel-search text + its focus handle.
+    iptv_search: String,
+    iptv_search_focus: FocusHandle,
+    /// IPTV tab: whether the rare-category long tail is expanded.
+    iptv_show_rare: bool,
+    /// IPTV tab: total channels matching the current source/group/search.
+    iptv_total: i64,
+    /// IPTV tab: total starred channels (Favorites view paging).
+    iptv_fav_channel_count: i64,
+    /// IPTV tab: a "load more" append is in flight.
+    iptv_loading_more: bool,
+    /// IPTV tab: honest note (write gate, load result, play error, …).
+    iptv_tab_note: Option<String>,
+    /// IPTV tab: monotonic request id so a stale page read cannot clobber a
+    /// newer filter state.
+    iptv_tab_seq: u64,
+    /// IPTV tab: channel-logo URLs whose download is in flight (dedupe).
+    iptv_logos_inflight: HashSet<String>,
     /// Pluto page: click-only channel load.
     pluto_channels: Option<Result<Vec<plutotv::PlutoChannel>, String>>,
     pluto_loading: bool,
@@ -840,6 +875,8 @@ impl AppView {
         let twitch_play_focus = cx.focus_handle();
         let iptv_add_url_focus = cx.focus_handle();
         let iptv_add_file_focus = cx.focus_handle();
+        let iptv_group_search_focus = cx.focus_handle();
+        let iptv_search_focus = cx.focus_handle();
         let resolver_focus = cx.focus_handle();
         let downloads_url_focus = cx.focus_handle();
         // Wave 2b: load the GPUI prefs store and apply the persisted theme
@@ -946,10 +983,23 @@ impl AppView {
             twitch_play_focus,
             twitch_tab_note: None,
             twitch_thumbs: HashMap::new(),
-            iptv_add_url: String::new(),
+            iptv_add_url: iptv_ui::DEFAULT_PLAYLIST.to_string(),
             iptv_add_url_focus,
             iptv_add_file: String::new(),
             iptv_add_file_focus,
+            iptv_view: IptvView::Channels,
+            iptv_active_group: None,
+            iptv_group_search: String::new(),
+            iptv_group_search_focus,
+            iptv_search: String::new(),
+            iptv_search_focus,
+            iptv_show_rare: false,
+            iptv_total: 0,
+            iptv_fav_channel_count: 0,
+            iptv_loading_more: false,
+            iptv_tab_note: None,
+            iptv_tab_seq: 0,
+            iptv_logos_inflight: HashSet::new(),
             pluto_channels: None,
             pluto_loading: false,
             archive_query: String::new(),
@@ -4499,13 +4549,19 @@ impl AppView {
             SourceField::StremioTmdb => self.stremio_focus.clone(),
             SourceField::ArchiveQuery => self.archive_focus.clone(),
             SourceField::TwitchChannel => self.twitch_add_focus.clone(),
-            SourceField::IptvUrl => self.iptv_add_url_focus.clone(),
-            SourceField::IptvFile => self.iptv_add_file_focus.clone(),
+            SourceField::IptvUrl | SourceField::IptvUrlTab => self.iptv_add_url_focus.clone(),
+            SourceField::IptvFile | SourceField::IptvFileTab => self.iptv_add_file_focus.clone(),
+            SourceField::IptvSearch => self.iptv_search_focus.clone(),
+            SourceField::IptvGroupSearch => self.iptv_group_search_focus.clone(),
         };
         let focused = focus_handle.is_focused(window);
         let empty = text.is_empty();
         let shown = if empty { placeholder.to_string() } else { text.to_string() };
         let text_color = if empty { t.text_faint } else { t.text };
+        let width = match field {
+            SourceField::IptvSearch | SourceField::IptvGroupSearch => 320.,
+            _ => 240.,
+        };
         div()
             .id(match field {
                 SourceField::StremioTmdb => "src-stremio-input",
@@ -4513,12 +4569,16 @@ impl AppView {
                 SourceField::TwitchChannel => "src-twitch-input",
                 SourceField::IptvUrl => "src-iptv-url-input",
                 SourceField::IptvFile => "src-iptv-file-input",
+                SourceField::IptvUrlTab => "iptv-tab-url-input",
+                SourceField::IptvFileTab => "iptv-tab-file-input",
+                SourceField::IptvSearch => "iptv-tab-search-input",
+                SourceField::IptvGroupSearch => "iptv-tab-group-search-input",
             })
             .track_focus(&focus_handle)
             .flex()
             .flex_row()
             .items_center()
-            .w(px(240.))
+            .w(px(width))
             .h(px(30.))
             .px(px(10.))
             .rounded(px(theme::RADIUS_PILL))
@@ -4533,8 +4593,10 @@ impl AppView {
                     SourceField::StremioTmdb => this.stremio_focus.clone(),
                     SourceField::ArchiveQuery => this.archive_focus.clone(),
                     SourceField::TwitchChannel => this.twitch_add_focus.clone(),
-                    SourceField::IptvUrl => this.iptv_add_url_focus.clone(),
-                    SourceField::IptvFile => this.iptv_add_file_focus.clone(),
+                    SourceField::IptvUrl | SourceField::IptvUrlTab => this.iptv_add_url_focus.clone(),
+                    SourceField::IptvFile | SourceField::IptvFileTab => this.iptv_add_file_focus.clone(),
+                    SourceField::IptvSearch => this.iptv_search_focus.clone(),
+                    SourceField::IptvGroupSearch => this.iptv_group_search_focus.clone(),
                 };
                 window.focus(&f, cx);
                 cx.notify();
@@ -4556,6 +4618,15 @@ impl AppView {
                             let f = this.iptv_add_file.clone();
                             this.iptv_add(false, f, cx);
                         }
+                        SourceField::IptvUrlTab => {
+                            let u = this.iptv_add_url.clone();
+                            this.iptv_load_playlist(true, u, cx);
+                        }
+                        SourceField::IptvFileTab => {
+                            let f = this.iptv_add_file.clone();
+                            this.iptv_load_playlist(false, f, cx);
+                        }
+                        SourceField::IptvSearch | SourceField::IptvGroupSearch => {}
                     }
                     return;
                 }
@@ -4563,11 +4634,20 @@ impl AppView {
                     SourceField::StremioTmdb => &mut this.stremio_tmdb,
                     SourceField::ArchiveQuery => &mut this.archive_query,
                     SourceField::TwitchChannel => &mut this.twitch_add,
-                    SourceField::IptvUrl => &mut this.iptv_add_url,
-                    SourceField::IptvFile => &mut this.iptv_add_file,
+                    SourceField::IptvUrl | SourceField::IptvUrlTab => &mut this.iptv_add_url,
+                    SourceField::IptvFile | SourceField::IptvFileTab => &mut this.iptv_add_file,
+                    SourceField::IptvSearch => &mut this.iptv_search,
+                    SourceField::IptvGroupSearch => &mut this.iptv_group_search,
                 };
                 if edit_line(buf, ev) {
-                    cx.notify();
+                    // The channel search is a server-side read (the page query
+                    // filters name/url/group); re-run it. The category filter is
+                    // purely client-side, so a repaint suffices.
+                    if matches!(field, SourceField::IptvSearch) {
+                        this.iptv_tab_reload(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             }))
             .child(shown)
@@ -5516,80 +5596,6 @@ impl AppView {
             }
         })
         .detach();
-    }
-
-    // ── Discover tab strip (NEPU · TWITCH · IPTV · HUB) ────────────────────────
-
-    /// The Discover page's top tab strip. Clicking a tab switches the panel;
-    /// opening TWITCH lazily starts the directory fetch.
-    fn render_discover_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme.clone();
-        let mut strip = div().flex().flex_row().items_center().gap(px(6.));
-        for tab in DiscoverTab::ALL {
-            let active = self.discover_tab == tab;
-            strip = strip.child(
-                div()
-                    .id(tab.id())
-                    .px(px(16.))
-                    .py(px(7.))
-                    .rounded(px(theme::RADIUS_PILL))
-                    .text_size(px(theme::TEXT_UI))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(t.accent)
-                            .text_color(t.on_accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!active, |d| {
-                        d.bg(t.bg2)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_color(t.text_dim)
-                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.discover_tab != tab {
-                            this.discover_tab = tab;
-                            if tab == DiscoverTab::Twitch && this.twitch_top.is_none() {
-                                this.run_twitch_top(cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(tab.label()),
-            );
-        }
-        strip.into_any_element()
-    }
-
-    /// An honest "not ported yet" panel with the standard card chrome (IPTV /
-    /// HUB). No fake content — another worker fills these in.
-    fn render_not_ported_panel(&self, tab: DiscoverTab) -> AnyElement {
-        let t = self.theme.clone();
-        let msg = tab.placeholder().unwrap_or("Not ported yet.");
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(16.))
-            .rounded(px(theme::RADIUS_CARD))
-            .bg(t.bg2)
-            .border_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child(msg.to_string()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.text_faint)
-                    .child("This tab is reserved in the Discover strip; its panel is not implemented in this build yet."),
-            )
-            .into_any_element()
     }
 
     /// The TWITCH tab body: the live top-streams grid, a channel Play/Favourite
@@ -8042,47 +8048,1098 @@ impl AppView {
             .into_any_element()
     }
 
+    // ── Discover tab strip (NEPU | TWITCH | IPTV | HUB) ────────────────────────
+
+    /// The Discover (Movies) page — four tabs at the top (NEPU | TWITCH | IPTV |
+    /// HUB) plus the active tab's body. NEPU keeps the existing live catalog
+    /// (`render_discover_nepu`); IPTV is the M3U playlist browser; TWITCH and HUB
+    /// are honest "not ported yet" placeholders.
+    fn render_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strip = self.render_discover_tabs(cx);
+        let body: AnyElement = match self.discover_tab {
+            DiscoverTab::Nepu => self.render_discover_nepu(window, cx),
+            DiscoverTab::Iptv => self.render_iptv_tab(window, cx),
+            DiscoverTab::Twitch => self.render_twitch_tab(window, cx),
+            DiscoverTab::Hub => self.render_unported_tab("HUB"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(strip)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The four-tab strip at the top of the Discover page.
+    fn render_discover_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut row = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, tab) in DiscoverTab::ALL.iter().enumerate() {
+            let tab = *tab;
+            let active = self.discover_tab == tab;
+            row = row.child(
+                div()
+                    .id(("disc-strip", i))
+                    .px(px(14.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_UI))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent)
+                            .text_color(t.on_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| this.set_discover_tab(tab, cx)))
+                    .child(tab.label()),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// Switch the Discover tab. Entering IPTV lazily selects the newest source
+    /// (once) and reads its page.
+    fn set_discover_tab(&mut self, tab: DiscoverTab, cx: &mut Context<Self>) {
+        self.discover_tab = tab;
+        if tab == DiscoverTab::Twitch && self.twitch_top.is_none() && !self.twitch_top_loading {
+            self.run_twitch_top(cx);
+        }
+        if tab == DiscoverTab::Iptv {
+            if self.iptv_sel.is_none() {
+                if let Ok(srcs) = &self.iptv_sources {
+                    self.iptv_sel = srcs.first().map(|s| s.id);
+                }
+            }
+            self.iptv_tab_reload(cx);
+        }
+        cx.notify();
+    }
+
+    /// Honest "not ported yet" body for the TWITCH / HUB tabs.
+    fn render_unported_tab(&self, label: &'static str) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(self.page_heading(label, Some("not ported yet".into())))
+            .child(self.src_empty(&format!(
+                "{label} is not ported yet — this tab is an honest placeholder and invents no rows. \
+                 The IPTV tab next to it is live."
+            )))
+            .into_any_element()
+    }
+
+    /// Read the active source's groups + one channel page (or the favourites
+    /// page) for the IPTV tab from hub.db, read-only, plus the favourites meta.
+    /// Called on source / group / view / search change and after a favourite
+    /// toggle. Never writes.
+    fn iptv_tab_reload(&mut self, cx: &mut Context<Self>) {
+        self.iptv_tab_seq = self.iptv_tab_seq.wrapping_add(1);
+        let source = self.iptv_sel;
+        let group = self.iptv_active_group.clone();
+        let search = self.iptv_search.clone();
+        match paths::default_db_path().and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string())) {
+            Ok(conn) => {
+                self.iptv_groups = iptv::iptv_groups(&conn, source).unwrap_or_default();
+                match self.iptv_view {
+                    IptvView::Channels => {
+                        match iptv::iptv_list_channels(
+                            &conn,
+                            source,
+                            group,
+                            Some(search),
+                            Some(iptv_ui::PAGE_SIZE),
+                            Some(0),
+                        ) {
+                            Ok(page) => {
+                                self.iptv_total = page.total;
+                                self.iptv_channels = page.items;
+                            }
+                            Err(e) => {
+                                self.iptv_tab_note = Some(format!("IPTV: channels not read — {e}"));
+                                self.iptv_channels.clear();
+                                self.iptv_total = 0;
+                            }
+                        }
+                    }
+                    IptvView::Favorites => {
+                        match iptv::iptv_fav_channels(&conn, None, Some(search), Some(iptv_ui::PAGE_SIZE), Some(0)) {
+                            Ok(page) => {
+                                self.iptv_fav_channel_count = page.total;
+                                self.iptv_fav_channels = page.items;
+                            }
+                            Err(e) => {
+                                self.iptv_tab_note = Some(format!("IPTV: favourites not read — {e}"));
+                                self.iptv_fav_channels.clear();
+                            }
+                        }
+                    }
+                }
+                self.iptv_fav_groups = iptv::iptv_fav_groups(&conn).unwrap_or_default();
+            }
+            Err(e) => {
+                self.iptv_tab_note = Some(format!("IPTV: hub.db not readable — {e}"));
+                self.iptv_groups.clear();
+                self.iptv_channels.clear();
+                self.iptv_fav_channels.clear();
+            }
+        }
+        self.iptv_fetch_logos(cx);
+        cx.notify();
+    }
+
+    /// Best-effort logo download: fetch any channel logos in the current lists
+    /// that are not yet cached under `<data>/iptv-logos`. Bounded + deduped; the
+    /// render falls back to the 📺 placeholder when a logo is absent (honest).
+    fn iptv_fetch_logos(&mut self, cx: &mut Context<Self>) {
+        let mut urls: Vec<String> = Vec::new();
+        for ch in self.iptv_channels.iter().chain(self.iptv_fav_channels.iter()) {
+            if let Some(url) = ch.logo.as_ref().filter(|u| !u.trim().is_empty()) {
+                if self.iptv_logos_inflight.contains(url) || iptv_ui::logo_file(&self.art_root, url).is_some() {
+                    continue;
+                }
+                if !urls.contains(url) {
+                    urls.push(url.clone());
+                }
+            }
+        }
+        urls.truncate(48);
+        if urls.is_empty() {
+            return;
+        }
+        for u in &urls {
+            self.iptv_logos_inflight.insert(u.clone());
+        }
+        let dir = self.art_root.clone();
+        let inflight: Vec<String> = urls.clone();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let fetcher = poster_store::HttpFetcher::new();
+                for url in urls {
+                    let key = match iptv_ui::logo_key(&url) {
+                        Some(k) => k,
+                        None => continue,
+                    };
+                    if let Ok(bytes) = poster_store::ArtFetcher::fetch(&fetcher, &url) {
+                        if let Some(ext) = iptv_ui::logo_ext(&bytes) {
+                            let d = iptv_ui::logo_dir(&dir);
+                            if std::fs::create_dir_all(&d).is_ok() {
+                                let tmp = d.join(format!("{key}.{ext}.part"));
+                                let path = d.join(format!("{key}.{ext}"));
+                                if std::fs::write(&tmp, &bytes).is_ok() {
+                                    let _ = std::fs::rename(&tmp, &path);
+                                }
+                            }
+                        }
+                    }
+                }
+                inflight
+            });
+            let done = work.await;
+            let _ = this.update(cx, |view, cx| {
+                for u in &done {
+                    view.iptv_logos_inflight.remove(u);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// IPTV tab: the Favorites entry / a category row click (switches view).
+    fn iptv_set_view(&mut self, view: IptvView, cx: &mut Context<Self>) {
+        self.iptv_view = view;
+        self.iptv_tab_reload(cx);
+    }
+
+    /// IPTV tab: pick a source (resets the category filter, back to channels).
+    fn iptv_select_source(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.iptv_sel = Some(id);
+        self.iptv_active_group = None;
+        self.iptv_view = IptvView::Channels;
+        self.iptv_show_rare = false;
+        self.iptv_tab_reload(cx);
+    }
+
+    /// IPTV tab: pick a category (`None` = all categories).
+    fn iptv_select_group(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        self.iptv_view = IptvView::Channels;
+        self.iptv_active_group = group;
+        self.iptv_tab_reload(cx);
+    }
+
+    /// IPTV tab: append the next channel (or favourites) page.
+    fn iptv_load_more(&mut self, cx: &mut Context<Self>) {
+        if self.iptv_loading_more {
+            return;
+        }
+        self.iptv_loading_more = true;
+        let source = self.iptv_sel;
+        let group = self.iptv_active_group.clone();
+        let search = self.iptv_search.clone();
+        let view = self.iptv_view;
+        let offset = match view {
+            IptvView::Channels => self.iptv_channels.len() as i64,
+            IptvView::Favorites => self.iptv_fav_channels.len() as i64,
+        };
+        let seq = self.iptv_tab_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let conn = paths::default_db_path()
+                    .and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string()))?;
+                match view {
+                    IptvView::Channels => iptv::iptv_list_channels(
+                        &conn,
+                        source,
+                        group,
+                        Some(search),
+                        Some(iptv_ui::PAGE_SIZE),
+                        Some(offset),
+                    ),
+                    IptvView::Favorites => {
+                        iptv::iptv_fav_channels(&conn, None, Some(search), Some(iptv_ui::PAGE_SIZE), Some(offset))
+                    }
+                }
+            });
+            let outcome = work.await;
+            let _ = this.update(cx, |view_state, cx| {
+                view_state.iptv_loading_more = false;
+                if view_state.iptv_tab_seq != seq {
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok(page) => {
+                        match view {
+                            IptvView::Channels => {
+                                view_state.iptv_total = page.total;
+                                view_state.iptv_channels.extend(page.items);
+                            }
+                            IptvView::Favorites => {
+                                view_state.iptv_fav_channel_count = page.total;
+                                view_state.iptv_fav_channels.extend(page.items);
+                            }
+                        }
+                        view_state.iptv_fetch_logos(cx);
+                    }
+                    Err(e) => view_state.iptv_tab_note = Some(format!("IPTV load more: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// IPTV tab: add a playlist (URL or local file) through the gated core door,
+    /// off the UI thread, then reload. Honest on a closed gate.
+    fn iptv_load_playlist(&mut self, from_url: bool, input: String, cx: &mut Context<Self>) {
+        let input = input.trim().to_string();
+        if input.is_empty() {
+            self.iptv_tab_note = Some(if from_url {
+                "IPTV: enter a playlist URL first.".into()
+            } else {
+                "IPTV: enter a path to a local .m3u file first.".into()
+            });
+            cx.notify();
+            return;
+        }
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.iptv_tab_note = Some(sources_ui::IPTV_ADD_READONLY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        self.iptv_tab_note = Some(if from_url {
+            "IPTV: downloading the playlist and writing hub.db (backup first)…".into()
+        } else {
+            "IPTV: reading the local list and writing hub.db (backup first)…".into()
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let p = paths::default_db_path().map_err(|e| e.to_string())?;
+                let (conn, backup) =
+                    writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                        .map_err(|e| e.to_string())?;
+                let res = if from_url {
+                    iptv::iptv_load_url_gated(&conn, &writes::WriteGate::Allowed, &input, None)
+                } else {
+                    iptv::iptv_load_file_gated(&conn, &writes::WriteGate::Allowed, &input, None)
+                };
+                let bak = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                Ok::<_, String>((res, bak))
+            });
+            let outcome = work.await;
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok((Ok(r), bak)) => {
+                        view.iptv_tab_note = Some(format!(
+                            "IPTV list added: “{}” — {} channels (source #{}). hub.db updated (pre-write backup {bak}).",
+                            r.name, r.channel_count, r.source_id
+                        ));
+                        view.load();
+                        view.iptv_sel = Some(r.source_id);
+                        view.iptv_active_group = None;
+                        view.iptv_view = IptvView::Channels;
+                        view.iptv_tab_reload(cx);
+                    }
+                    Ok((Err(e), _)) => {
+                        view.iptv_tab_note = Some(format!("IPTV list: nothing written — {e}"));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        view.iptv_tab_note = Some(format!("IPTV list: nothing written — {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// IPTV tab: resolve a channel to its stream URL + mpv header fields and play
+    /// it (the reference `iptv_play`, minus the mpv hand-off which is here).
+    fn iptv_play_channel(&mut self, channel_id: i64, cx: &mut Context<Self>) {
+        let play = paths::default_db_path()
+            .and_then(|p| db::open_read_only(&p).map_err(|e| e.to_string()))
+            .and_then(|conn| iptv::iptv_play(&conn, channel_id));
+        match play {
+            Ok(p) => {
+                let headers = p.header_fields();
+                let hdr = if headers.trim().is_empty() { None } else { Some(headers) };
+                self.iptv_tab_note = Some(format!("IPTV: playing “{}”…", p.name));
+                self.play_path_with_headers(p.play_url, hdr, Some(p.name), cx);
+            }
+            Err(e) => {
+                self.iptv_tab_note = Some(format!("IPTV play: nothing played — {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// IPTV tab: star / unstar a channel (gated; reloads the tab).
+    fn iptv_toggle_channel_fav(&mut self, channel_id: i64, name: String, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.iptv_tab_note = Some(sources_ui::IPTV_ADD_READONLY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let backed = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match backed {
+            Ok((conn, backup)) => {
+                let res = iptv::iptv_toggle_fav_channel_gated(&conn, &writes::WriteGate::Allowed, channel_id);
+                let bak = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                match res {
+                    Ok(t) => {
+                        self.iptv_tab_note = Some(format!(
+                            "IPTV favourite: “{name}” {} (pre-write backup {bak}).",
+                            if t.favorited { "starred" } else { "unstarred" }
+                        ));
+                        self.iptv_tab_reload(cx);
+                    }
+                    Err(e) => {
+                        self.iptv_tab_note = Some(format!("IPTV favourite: nothing written — {e}"));
+                        cx.notify();
+                    }
+                }
+            }
+            Err(e) => {
+                self.iptv_tab_note = Some(format!("IPTV favourite: nothing written — {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// IPTV tab: star / unstar a category for a source (gated; reloads the tab).
+    fn iptv_toggle_group_fav(&mut self, source_id: i64, group: String, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.iptv_tab_note = Some(sources_ui::IPTV_ADD_READONLY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let backed = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match backed {
+            Ok((conn, backup)) => {
+                let res =
+                    iptv::iptv_toggle_fav_group_gated(&conn, &writes::WriteGate::Allowed, source_id, &group);
+                let bak = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                match res {
+                    Ok(t) => {
+                        self.iptv_tab_note = Some(format!(
+                            "IPTV category: “{group}” {} (pre-write backup {bak}).",
+                            if t.favorited { "starred" } else { "unstarred" }
+                        ));
+                        self.iptv_tab_reload(cx);
+                    }
+                    Err(e) => {
+                        self.iptv_tab_note = Some(format!("IPTV category: nothing written — {e}"));
+                        cx.notify();
+                    }
+                }
+            }
+            Err(e) => {
+                self.iptv_tab_note = Some(format!("IPTV category: nothing written — {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// IPTV tab: remove a source and all its channels (gated; reloads).
+    fn iptv_remove_source_tab(&mut self, source_id: i64, cx: &mut Context<Self>) {
+        if !writes::WriteGate::from_env().is_allowed() {
+            self.iptv_tab_note = Some(sources_ui::IPTV_ADD_READONLY_NOTE.into());
+            cx.notify();
+            return;
+        }
+        let backed = paths::default_db_path().and_then(|p| {
+            writes::open_write_session(&p, writes::WriteGate::Allowed, writes::now_unix())
+                .map_err(|e| e.to_string())
+        });
+        match backed {
+            Ok((conn, backup)) => {
+                let res = iptv::iptv_remove_source_gated(&conn, &writes::WriteGate::Allowed, source_id);
+                let bak = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hub.db.bak".into());
+                match res {
+                    Ok(()) => {
+                        self.iptv_tab_note = Some(format!("IPTV source removed (pre-write backup {bak})."));
+                        if self.iptv_sel == Some(source_id) {
+                            self.iptv_sel = None;
+                        }
+                        self.load();
+                        if self.iptv_sel.is_none() {
+                            if let Ok(srcs) = &self.iptv_sources {
+                                self.iptv_sel = srcs.first().map(|s| s.id);
+                            }
+                        }
+                        self.iptv_active_group = None;
+                        self.iptv_tab_reload(cx);
+                    }
+                    Err(e) => {
+                        self.iptv_tab_note = Some(format!("IPTV remove: nothing written — {e}"));
+                        cx.notify();
+                    }
+                }
+            }
+            Err(e) => {
+                self.iptv_tab_note = Some(format!("IPTV remove: nothing written — {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Discover (Movies) → IPTV tab body. Reference `Iptv.tsx`: a playlist
+    /// loader, a source chip row, a category sidebar (with the pinned Favorites
+    /// entry and the rare-category fold), and a searchable channel grid. Every
+    /// Play resolves the channel to a stream URL + mpv header fields
+    /// (`iptv_play`). Honest loading / empty / error states; no invented rows.
+    fn render_iptv_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let sources: Vec<iptv::IptvSource> = self.iptv_sources.as_ref().map(|v| v.clone()).unwrap_or_default();
+        let active_name = self
+            .iptv_sel
+            .and_then(|id| sources.iter().find(|s| s.id == id).map(|s| s.name.clone()));
+        let fav_total = iptv_ui::fav_total(self.iptv_fav_groups.len(), self.iptv_fav_channel_count);
+        let view = self.iptv_view;
+        let active_group = self.iptv_active_group.clone();
+        let has_sources = !sources.is_empty();
+        let gate_open = writes::WriteGate::from_env().is_allowed();
+        let search_ph = iptv_ui::search_placeholder(view);
+        let count_label = match view {
+            IptvView::Favorites => iptv_ui::favorites_label(fav_total),
+            IptvView::Channels => iptv_ui::channels_label(self.iptv_total, active_name.as_deref()),
+        };
+
+        let head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(t.text).child("IPTV"))
+            .child(div().text_size(px(theme::TEXT_TAG)).text_color(t.text_dim).child(count_label));
+
+        // ── Playlist loader ──
+        let loader = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child("Load a playlist"),
+            )
+            .child(div().text_size(px(11.5)).text_color(t.text_dim).child(
+                "Paste an M3U/M3U8 URL, or load a local playlist file. The free public iptv-org catalogue works out of the box.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(self.source_field(
+                        SourceField::IptvUrlTab,
+                        &self.iptv_add_url,
+                        "https://example.com/playlist.m3u",
+                        window,
+                        cx,
+                    ))
+                    .child(self.src_button(("iptv-load-url", 0), "Load URL".into(), cx, |this, cx| {
+                        let u = this.iptv_add_url.clone();
+                        this.iptv_load_playlist(true, u, cx);
+                    }))
+                    .child(self.src_button(("iptv-sample", 0), "Sample (iptv-org)".into(), cx, |this, cx| {
+                        this.iptv_load_playlist(true, iptv_ui::DEFAULT_PLAYLIST.to_string(), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(self.source_field(
+                        SourceField::IptvFileTab,
+                        &self.iptv_add_file,
+                        "path to a local .m3u file",
+                        window,
+                        cx,
+                    ))
+                    .child(self.src_button(("iptv-load-file", 0), "Load file…".into(), cx, |this, cx| {
+                        let f = this.iptv_add_file.clone();
+                        this.iptv_load_playlist(false, f, cx);
+                    })),
+            )
+            .child(div().text_size(px(10.)).text_color(t.text_faint).child(if gate_open {
+                "Adding downloads the list and writes iptv_sources / iptv_channels through the write gate (pre-write backup of hub.db)."
+            } else {
+                "Adding needs GALAHUB_ALLOW_WRITES=1 and a restart — this build holds hub.db read-only."
+            }));
+
+        // ── Source chips ──
+        let mut chips = div().flex().flex_row().items_center().flex_wrap().gap(px(8.));
+        for (i, s) in sources.iter().enumerate() {
+            let id = s.id;
+            let active = self.iptv_sel == Some(id) && view == IptvView::Channels;
+            let name = s.name.clone();
+            let cnt = s.channel_count;
+            chips = chips.child(
+                div()
+                    .id(("iptv-chip", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .when(active, |d| {
+                        d.bg(t.accent_soft).border_1().border_color(t.accent).text_color(t.accent)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.iptv_select_source(id, cx)))
+                    .child(div().text_size(px(theme::TEXT_UI)).child(name))
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(t.bg3)
+                            .text_size(px(10.5))
+                            .text_color(t.text_dim)
+                            .child(format!("{cnt}")),
+                    )
+                    .child(
+                        div()
+                            .id(("iptv-chip-x", i))
+                            .text_size(px(11.))
+                            .text_color(t.text_faint)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(t.danger))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.iptv_remove_source_tab(id, cx);
+                            }))
+                            .child("✕"),
+                    ),
+            );
+        }
+
+        // ── Category sidebar ──
+        let mut side = div()
+            .id("iptv-sidebar")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(px(200.))
+            .flex_none()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        side = side.child(
+            div()
+                .id("iptv-fav-entry")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .when(view == IptvView::Favorites, |d| d.bg(t.accent_soft).text_color(t.accent))
+                .when(view != IptvView::Favorites, |d| {
+                    d.text_color(t.text_dim).hover(|s| s.bg(t.bg3).text_color(t.text))
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.iptv_set_view(IptvView::Favorites, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_color(t.accent).child("★"))
+                        .child("Favorites"),
+                )
+                .child(div().text_size(px(11.)).text_color(t.text_faint).child(format!("{fav_total}"))),
+        );
+
+        if view == IptvView::Favorites {
+            side = side.child(
+                div()
+                    .px(px(10.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_faint)
+                    .child("STARRED CATEGORIES"),
+            );
+            if self.iptv_fav_groups.is_empty() {
+                side = side.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .text_color(t.text_dim)
+                        .child("No starred categories"),
+                );
+            } else {
+                for (i, fg) in self.iptv_fav_groups.clone().into_iter().enumerate() {
+                    let sid = fg.source_id;
+                    let gname_click = fg.name.clone();
+                    let gname_star = fg.name.clone();
+                    let cnt = fg.count;
+                    side = side.child(
+                        div()
+                            .id(("iptv-fav-group", i))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(11.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .text_color(t.text_dim)
+                            .hover(|s| s.bg(t.bg3).text_color(t.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.iptv_select_group(Some(gname_click.clone()), cx)
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .text_size(px(12.5))
+                                    .child(fg.name.clone()),
+                            )
+                            .child(div().text_size(px(11.)).text_color(t.text_faint).child(format!("{cnt}")))
+                            .child(
+                                div()
+                                    .id(("iptv-fav-group-star", i))
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.iptv_toggle_group_fav(sid, gname_star.clone(), cx);
+                                    }))
+                                    .child("★"),
+                            ),
+                    );
+                }
+            }
+        } else {
+            side = side.child(
+                div().child(self.source_field(
+                    SourceField::IptvGroupSearch,
+                    &self.iptv_group_search,
+                    "Filter categories…",
+                    window,
+                    cx,
+                )),
+            );
+            let all_active = active_group.is_none();
+            side = side.child(
+                div()
+                    .id("iptv-all-cats")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(11.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .when(all_active, |d| d.bg(t.accent_soft).text_color(t.accent))
+                    .when(!all_active, |d| d.text_color(t.text_dim).hover(|s| s.bg(t.bg3).text_color(t.text)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.iptv_select_group(None, cx)))
+                    .child(div().flex_1().min_w(px(0.)).child("All categories"))
+                    .child(div().text_size(px(11.)).text_color(t.text_faint).child(format!("{}", self.iptv_groups.len()))),
+            );
+
+            let sorted = iptv_ui::sort_groups(&self.iptv_groups);
+            let searched = iptv_ui::filter_groups(&sorted, &self.iptv_group_search);
+            let searching = !self.iptv_group_search.trim().is_empty();
+            let (main, rare) = iptv_ui::split_groups(&searched, searching);
+            for (i, g) in main.iter().enumerate() {
+                side = side.child(self.iptv_group_row(i, g, &active_group, cx));
+            }
+            if !rare.is_empty() && !self.iptv_show_rare {
+                side = side.child(
+                    div()
+                        .id("iptv-more-groups")
+                        .px(px(11.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .text_size(px(12.))
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg3))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.iptv_show_rare = true;
+                            cx.notify();
+                        }))
+                        .child(iptv_ui::show_more_label(rare.len())),
+                );
+            }
+            if self.iptv_show_rare {
+                let base = main.len();
+                for (i, g) in rare.iter().enumerate() {
+                    side = side.child(self.iptv_group_row(base + i, g, &active_group, cx));
+                }
+                if !rare.is_empty() {
+                    side = side.child(
+                        div()
+                            .id("iptv-fewer-groups")
+                            .px(px(11.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .text_size(px(12.))
+                            .text_color(t.accent)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg3))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.iptv_show_rare = false;
+                                cx.notify();
+                            }))
+                            .child("Show fewer"),
+                    );
+                }
+            }
+        }
+
+        // ── Channel list ──
+        let mut grid = div()
+            .id("iptv-grid")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(12.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        match view {
+            IptvView::Favorites => {
+                if self.iptv_fav_channels.is_empty() {
+                    grid = grid.child(self.src_empty(iptv_ui::empty_fav_label(fav_total)));
+                } else {
+                    for (i, c) in self.iptv_fav_channels.clone().into_iter().enumerate() {
+                        grid = grid.child(self.iptv_channel_card(i, &c, cx));
+                    }
+                }
+            }
+            IptvView::Channels => {
+                if self.iptv_channels.is_empty() {
+                    grid = grid.child(self.src_empty(iptv_ui::empty_channels_label(has_sources)));
+                } else {
+                    for (i, c) in self.iptv_channels.clone().into_iter().enumerate() {
+                        grid = grid.child(self.iptv_channel_card(i, &c, cx));
+                    }
+                }
+            }
+        }
+
+        let shown = match view {
+            IptvView::Channels => self.iptv_channels.len(),
+            IptvView::Favorites => self.iptv_fav_channels.len(),
+        };
+        let total = match view {
+            IptvView::Channels => self.iptv_total,
+            IptvView::Favorites => self.iptv_fav_channel_count,
+        };
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(self.source_field(
+                SourceField::IptvSearch,
+                &self.iptv_search,
+                search_ph,
+                window,
+                cx,
+            ))
+            .child(grid);
+        if (shown as i64) < total {
+            let label = if self.iptv_loading_more {
+                "Loading more…".to_string()
+            } else {
+                iptv_ui::load_more_label(shown, total)
+            };
+            main = main.child(
+                div().py(px(8.)).flex().justify_center().child(self.src_button(
+                    ("iptv-load-more", 0),
+                    label,
+                    cx,
+                    |this, cx| this.iptv_load_more(cx),
+                )),
+            );
+        }
+
+        let body = div()
+            .flex()
+            .flex_row()
+            .gap(px(20.))
+            .flex_1()
+            .min_h(px(0.))
+            .child(side)
+            .child(main);
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(head)
+            .child(loader);
+        if let Some(note) = self.iptv_tab_note.clone() {
+            col = col.child(self.source_note_bar(&note));
+        }
+        if has_sources {
+            col = col.child(chips);
+        }
+        col = col.child(body);
+        col.into_any_element()
+    }
+
+    /// One category row in the IPTV sidebar (name + count + star toggle).
+    fn iptv_group_row(
+        &self,
+        i: usize,
+        g: &iptv::IptvGroup,
+        active_group: &Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let active = active_group.as_deref() == Some(g.name.as_str());
+        let fav = g.favorited;
+        let cnt = g.count;
+        let source_id = self.iptv_sel;
+        let name = g.name.clone();
+        let name_click = name.clone();
+        let name_star = name.clone();
+        div()
+            .id(("iptv-group", i))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(11.))
+            .py(px(8.))
+            .rounded(px(10.))
+            .when(active, |d| d.bg(t.accent_soft).text_color(t.accent).font_weight(FontWeight::SEMIBOLD))
+            .when(!active, |d| d.text_color(t.text_dim).hover(|s| s.bg(t.bg3).text_color(t.text)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.iptv_select_group(Some(name_click.clone()), cx)
+            }))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_size(px(12.5)).child(name))
+            .child(div().text_size(px(11.)).text_color(t.text_faint).child(format!("{cnt}")))
+            .child(
+                div()
+                    .id(("iptv-group-star", i))
+                    .text_size(px(13.))
+                    .text_color(if fav { t.accent } else { t.text_faint })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(sid) = source_id {
+                            this.iptv_toggle_group_fav(sid, name_star.clone(), cx);
+                        }
+                    }))
+                    .child(if fav { "★" } else { "☆" }),
+            )
+            .into_any_element()
+    }
+
+    /// The 40px logo tile for a channel: the cached real logo when downloaded,
+    /// else the honest 📺 placeholder.
+    fn iptv_logo_box(&self, ch: &iptv::IptvChannel) -> gpui_kit::Div {
+        let t = self.theme.clone();
+        let base = div()
+            .flex_none()
+            .w(px(40.))
+            .h(px(40.))
+            .rounded(px(9.))
+            .bg(t.bg3)
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden();
+        match ch.logo.as_deref().and_then(|u| iptv_ui::logo_file(&self.art_root, u)) {
+            Some(file) => base.child(
+                img(file)
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Contain)
+                    .image_cache(&self.art_cache),
+            ),
+            None => base.child(div().text_size(px(18.)).text_color(t.text_dim).child("📺")),
+        }
+    }
+
+    /// One channel card in the IPTV grid: logo + name + group, a star toggle,
+    /// and click-to-play.
+    fn iptv_channel_card(
+        &self,
+        i: usize,
+        ch: &iptv::IptvChannel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let id = ch.id;
+        let fav = ch.favorited;
+        let sub = iptv_ui::channel_sub(ch);
+        let name = ch.name.clone();
+        let name_star = ch.name.clone();
+        div()
+            .id(("iptv-card", i))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .w(px(230.))
+            .p(px(10.))
+            .rounded(px(14.))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border_strong).bg(t.bg3))
+            .on_click(cx.listener(move |this, _, _, cx| this.iptv_play_channel(id, cx)))
+            .child(self.iptv_logo_box(ch))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(div().text_size(px(12.5)).text_color(t.text).overflow_hidden().child(name))
+                    .when(!sub.is_empty(), |d| {
+                        d.child(div().text_size(px(11.)).text_color(t.text_faint).overflow_hidden().child(sub))
+                    }),
+            )
+            .child(
+                div()
+                    .id(("iptv-card-star", i))
+                    .flex_none()
+                    .text_size(px(13.))
+                    .text_color(if fav { t.accent } else { t.text_faint })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.iptv_toggle_channel_fav(id, name_star.clone(), cx);
+                    }))
+                    .child(if fav { "★" } else { "☆" }),
+            )
+            .into_any_element()
+    }
+
     /// Discover / Movies (owner wave 2b): the NEPU catalog **hub**. There are no
     /// library rows and no SOURCES pane — the live NEPU catalog is the whole
     /// page. Five tabs (Movies / Series / Cartoons / 4K / 3D) drive a filtered
     /// browse; Sort / Quality / Genre cycle as pills plus a Clear-filters pill,
     /// and an honest "Catalog sources" row names NEPU (active) and the
     /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
-    fn render_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_discover_nepu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
-
-        // ── DISCOVER TAB STRIP: NEPU · TWITCH · IPTV · HUB ──
-        // NEPU keeps the existing catalog behaviour; the other three render a
-        // panel of their own. (No NEPU catalog load is triggered off the NEPU
-        // tab.)
-        if self.discover_tab != DiscoverTab::Nepu {
-            let sub = self.discover_status();
-            let heading = self.page_heading("Discover", Some(sub));
-            let tabs = self.render_discover_tabs(cx);
-            let body = match self.discover_tab {
-                DiscoverTab::Twitch => {
-                    if self.twitch_top.is_none() && !self.twitch_top_loading {
-                        self.run_twitch_top(cx);
-                    }
-                    self.render_twitch_tab(window, cx)
-                }
-                DiscoverTab::Iptv | DiscoverTab::Hub => {
-                    self.render_not_ported_panel(self.discover_tab)
-                }
-                DiscoverTab::Nepu => unreachable!("handled above"),
-            };
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
-                .gap(px(10.))
-                .child(heading)
-                .child(tabs)
-                .child(body)
-                .into_any_element();
-        }
 
         self.ensure_discover_catalog(window, cx);
         let state = self.slot_state(CatSlot::Discover).clone();
