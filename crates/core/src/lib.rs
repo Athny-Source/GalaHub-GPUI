@@ -8,6 +8,7 @@
 pub mod adblock;
 pub mod arbitration;
 pub mod archiveorg;
+pub mod autodl;
 pub mod cinejoy;
 pub mod db;
 pub mod domain_probe;
