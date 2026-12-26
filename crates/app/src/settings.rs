@@ -422,6 +422,11 @@ pub const WRITES_DISABLED_NOTE: &str =
 pub const GATE_ON_LINE: &str = "writes enabled (GALAHUB_ALLOW_WRITES=1) — each save copies hub.db to hub.db.bak-<ts> first";
 pub const GATE_OFF_LINE: &str = "read-only — set GALAHUB_ALLOW_WRITES=1 and restart to edit";
 
+/// Honest note shown by the Hub → RELEASES grid when hub.db has no TMDB key
+/// (ReleaseWatcher.tsx's "Not connected — add a TMDB API key in Settings").
+pub const TMDB_KEY_MISSING_NOTE: &str =
+    "Not connected — add a TMDB API key in Settings to see upcoming movies & TV. (No rows are invented.)";
+
 /// Poster cache copy (U8c): one decimal MB value from real bytes.
 pub fn fmt_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)

@@ -368,6 +368,145 @@ pub fn upcoming_popular_for_month(
     Ok(all)
 }
 
+// ── Tauri `tmdb_upcoming` parity (the Releases grid's Movies & TV feed) ──────
+//
+// The reference Releases page (ReleaseWatcher.tsx) reads `/movie/upcoming` (with
+// an ISO-3166-1 `region`) and `/tv/on_the_air`, not the `/discover` month feed
+// above. These functions port that endpoint shape (media_type-aware parsing +
+// the reference `sort_and_dedupe_tmdb` ordering) so the Hub → RELEASES sub-tab
+// shows the same rows the Tauri app did.
+
+/// Parse a TMDB results array (movie/tv/multi) into [`UpcomingItem`] rows.
+/// Reference `parse_tmdb_results`: for a multi-search the `media_type` selects
+/// movie/tv (other types are dropped); otherwise a `title` implies a movie and
+/// absence implies a tv `name`. A row with no title is dropped; the date is
+/// `release_date` (movie) or `first_air_date` (tv); a non-string/absent poster
+/// is `None`.
+pub fn parse_tmdb_results(json: &str, kind: &str) -> Result<Vec<UpcomingItem>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("parse tmdb json: {e}"))?;
+    let results = v
+        .get("results")
+        .and_then(|r| r.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for r in results {
+        // A `media_type` field (multi-search) decides the kind; otherwise fall
+        // back to the requested kind (the endpoint is media-specific).
+        let media_type = r.get("media_type").and_then(|m| m.as_str()).unwrap_or("");
+        let row_kind: String = if !media_type.is_empty() {
+            match media_type {
+                "movie" => "movie".to_string(),
+                "tv" => "tv".to_string(),
+                _ => continue,
+            }
+        } else if kind == "tv" {
+            "tv".to_string()
+        } else {
+            "movie".to_string()
+        };
+        let title = r
+            .get("title")
+            .or_else(|| r.get("name"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let id = r.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        let release_date = r
+            .get("release_date")
+            .or_else(|| r.get("first_air_date"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let poster_path = r
+            .get("poster_path")
+            .and_then(|p| p.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let overview = r.get("overview").and_then(|o| o.as_str()).unwrap_or("").to_string();
+        out.push(UpcomingItem {
+            tmdb_id: id,
+            kind: row_kind,
+            title,
+            release_date,
+            poster_path,
+            overview,
+        });
+    }
+    Ok(out)
+}
+
+/// Drop duplicate `(kind, id)` rows and sort STRICTLY by release date,
+/// soonest-first (empty dates last, then by title) — the reference
+/// `sort_and_dedupe_tmdb`.
+pub fn sort_and_dedupe(mut items: Vec<UpcomingItem>) -> Vec<UpcomingItem> {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|it| seen.insert((it.kind.clone(), it.tmdb_id)));
+    items.sort_by(|a, b| {
+        let da = a.release_date.trim();
+        let db = b.release_date.trim();
+        let ta = a.title.to_lowercase();
+        let tb = b.title.to_lowercase();
+        match (da.is_empty(), db.is_empty()) {
+            (true, true) => ta.cmp(&tb),
+            (true, false) => std::cmp::Ordering::Greater, // undated rows last
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => da.cmp(db).then_with(|| ta.cmp(&tb)),
+        }
+    });
+    items
+}
+
+/// Fetch the reference `tmdb_upcoming` feed for one media type: `/movie/upcoming`
+/// (honouring an ISO-3166-1 `region` for the theatrical date) or `/tv/on_the_air`
+/// (region is ignored, as in the reference). A blank key is an honest error;
+/// rows come back sorted + deduped.
+pub fn fetch_tmdb_upcoming(
+    api_key: &str,
+    kind: &str,
+    region: &str,
+) -> Result<Vec<UpcomingItem>, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("tmdb api key is empty".to_string());
+    }
+    let region = region.trim().to_ascii_uppercase();
+    let (path, region_q) = match kind {
+        "tv" => ("/tv/on_the_air", String::new()),
+        _ => (
+            "/movie/upcoming",
+            if region.is_empty() {
+                String::new()
+            } else {
+                format!("&region={}", urlencode(&region))
+            },
+        ),
+    };
+    let url = format!(
+        "{TMDB_BASE}{path}?api_key={}&language=en-US&page=1{region_q}",
+        urlencode(key)
+    );
+    let c = client()?;
+    let resp = c
+        .get(&url)
+        .send()
+        .map_err(|e| format!("TMDB {kind} request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| format!("TMDB {kind} read body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("TMDB {kind} HTTP {}: {}", status.as_u16(), short(&body)));
+    }
+    Ok(sort_and_dedupe(parse_tmdb_results(&body, kind)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +600,44 @@ mod tests {
         assert_eq!(ranked[0].title, "Some");
         assert_eq!(ranked[1].title, "None");
         assert!(parse_popular("not json", "movie", 5).is_err());
+    }
+
+    #[test]
+    fn parse_tmdb_results_is_media_type_aware() {
+        let body = r#"{"results":[
+            {"id":1,"title":"Movie A","release_date":"2026-12-20","poster_path":"/a.jpg"},
+            {"id":2,"name":"Show B","first_air_date":"2026-12-21","poster_path":"/b.jpg","media_type":"tv"},
+            {"id":3,"name":"Person","media_type":"person"},
+            {"id":5,"release_date":"2026-12-22"},
+            {"id":0,"title":"Zero Id","release_date":"2026-12-23"}
+        ]}"#;
+        // media_type selects movie/tv (person dropped); a row without a title and
+        // a row with id 0 are dropped defensively. A media_type "tv" row is kept
+        // even when the endpoint kind is movie — exactly the reference behaviour
+        // for the multi-typed parse (the media-specific endpoint emits no
+        // media_type, so its rows fall back to the requested kind).
+        let out = parse_tmdb_results(body, "movie").unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "Movie A");
+        assert_eq!(out[0].kind, "movie");
+        assert_eq!(out[1].title, "Show B");
+        assert_eq!(out[1].kind, "tv");
+        // A tv request keeps the tv row and defaults no-media_type rows to tv.
+        let tv = parse_tmdb_results(r#"{"results":[{"id":9,"name":"Only Show","first_air_date":"2026-12-01"}]}"#, "tv").unwrap();
+        assert_eq!(tv.len(), 1);
+        assert_eq!(tv[0].kind, "tv");
+        assert!(parse_tmdb_results("not json", "movie").is_err());
+    }
+
+    #[test]
+    fn sort_and_dedupe_drops_dupes_and_orders_by_date() {
+        let items = vec![
+            UpcomingItem { tmdb_id: 1, kind: "movie".into(), title: "Later".into(), release_date: "2026-12-25".into(), poster_path: None, overview: "".into() },
+            UpcomingItem { tmdb_id: 2, kind: "movie".into(), title: "Soon".into(), release_date: "2026-12-05".into(), poster_path: None, overview: "".into() },
+            UpcomingItem { tmdb_id: 1, kind: "movie".into(), title: "Dup".into(), release_date: "2026-12-25".into(), poster_path: None, overview: "".into() },
+            UpcomingItem { tmdb_id: 3, kind: "tv".into(), title: "TBA".into(), release_date: "".into(), poster_path: None, overview: "".into() },
+        ];
+        let out = sort_and_dedupe(items);
+        assert_eq!(out.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), vec!["Soon", "Later", "TBA"]);
     }
 }

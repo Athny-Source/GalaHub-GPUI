@@ -36,6 +36,7 @@ use galahub_core::player::{PlayerSession, PlayState};
 use galahub_core::plutotv;
 use galahub_core::posters;
 use galahub_core::poster_store;
+use galahub_core::watch_stats;
 use galahub_core::recommender;
 use galahub_core::stremio;
 use galahub_core::system::{self, SystemSnapshot};
@@ -324,6 +325,202 @@ pub fn date_in_month(date: &str, y: i32, m: u32) -> bool {
         None => true,
     }
 }
+
+
+/// The Hub tab's two sub-sections (Tauri `HubTab`): STATS · RELEASES.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HubTab {
+    Stats,
+    Releases,
+}
+
+impl HubTab {
+    const ALL: [HubTab; 2] = [HubTab::Stats, HubTab::Releases];
+
+    fn label(self) -> &'static str {
+        match self {
+            HubTab::Stats => "STATS",
+            HubTab::Releases => "RELEASES",
+        }
+    }
+}
+
+/// Which TMDB upcoming feed the Hub → RELEASES grid is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReleaseKind {
+    Movie,
+    Tv,
+}
+
+impl ReleaseKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReleaseKind::Movie => "movie",
+            ReleaseKind::Tv => "tv",
+        }
+    }
+}
+
+/// How long a recently-released title stays in the "Recently released" group
+/// (reference `RECENT_WINDOW_DAYS`). Older titles are dropped entirely so stale
+/// catalogue rows never sit above the upcoming ones.
+const RELEASE_RECENT_WINDOW_DAYS: i64 = 60;
+
+/// The reference `groupMedia` split: `released` (dated ≤ today, within the
+/// recent window, newest first), `upcoming` (dated > today, soonest first), and
+/// `tba` (undated, title order). Pure: takes the two ISO day strings so it is
+/// unit-testable without the clock.
+#[derive(Debug, Default, PartialEq)]
+struct ReleaseGroups {
+    released: Vec<UpcomingItem>,
+    upcoming: Vec<UpcomingItem>,
+    tba: Vec<UpcomingItem>,
+}
+
+fn group_release_media(items: Vec<UpcomingItem>, today: &str, cutoff: &str) -> ReleaseGroups {
+    let mut g = ReleaseGroups::default();
+    for it in items {
+        let d = it.release_date.trim();
+        if d.is_empty() {
+            g.tba.push(it);
+        } else if d > today {
+            g.upcoming.push(it);
+        } else if d >= cutoff {
+            g.released.push(it);
+        }
+        // else: released before the window — intentionally omitted.
+    }
+    g.released
+        .sort_by(|a, b| b.release_date.trim().cmp(a.release_date.trim()));
+    g.upcoming
+        .sort_by(|a, b| a.release_date.trim().cmp(b.release_date.trim()));
+    g.tba
+        .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    g
+}
+
+/// A bordered honest panel (an empty/loading/error line) shared by the Hub panes.
+fn hub_panel(t: &Theme, msg: &str) -> AnyElement {
+    div()
+        .p(px(16.))
+        .rounded(px(theme::RADIUS_CARD))
+        .bg(t.bg2)
+        .border_1()
+        .border_color(t.border)
+        .text_size(px(11.5))
+        .text_color(t.text_dim)
+        .child(msg.to_string())
+        .into_any_element()
+}
+
+/// What a hearted-release → NEPU check actually produced (reference
+/// `ReleaseCheckResult`, minus the fields the GPUI grid does not show).
+#[derive(Debug, Default)]
+struct ReleaseCheckReport {
+    /// Titles newly matched on NEPU with a real stream id (ready to store).
+    found: Vec<galahub_core::release_watch::NewRelease>,
+    /// Titles NEPU searched but did not have (yet).
+    not_found: Vec<String>,
+    /// Per-title errors (NEPU unreachable / challenge not cleared, etc.).
+    errors: Vec<String>,
+}
+
+/// Minimal percent-encoding for a search query value (mirrors the reference's
+/// `releases.rs::urlencode`).
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The blocking core of the hearted-release → NEPU check (reference
+/// `check_hearted_impl`). For each hearted `(title, poster_path)` it runs a real
+/// NEPU search, requires a genuine title match, browses the matched detail page
+/// for a real stream id, and returns a `nepu-release` candidate. Nothing is
+/// fabricated: an unmatched title lands in `not_found`, a page without sources
+/// in `errors`. Runs off the UI thread over an already bridged
+/// [`ResolverService`]; only `String` data crosses back, so it is `Send`.
+fn check_hearted_core(
+    svc: &mut ResolverService,
+    hearted: &[(String, Option<String>)],
+) -> ReleaseCheckReport {
+    let mut out = ReleaseCheckReport::default();
+    for (title, poster) in hearted {
+        let query = galahub_core::release_watch::clean_release_title(title);
+        let query = if query.is_empty() { title.clone() } else { query };
+        let search_url = format!(
+            "{}/search/{}",
+            galahub_core::nepu::DEFAULT_DOMAIN,
+            urlencode(&query)
+        );
+        let page = match svc.nepu_browse(&search_url) {
+            Ok(p) => p,
+            Err(e) => {
+                out.errors.push(format!("{title}: search failed: {e}"));
+                continue;
+            }
+        };
+        let items: Vec<galahub_core::release_watch::NepuCandidate> = page
+            .items
+            .iter()
+            .map(|i| galahub_core::release_watch::NepuCandidate {
+                title: i.title.clone(),
+                href: i.href.clone(),
+                year: i.year.clone(),
+            })
+            .collect();
+        let idx = match galahub_core::release_watch::best_match_index(title, &items) {
+            Some(i) => i,
+            None => {
+                out.not_found.push(title.clone());
+                continue;
+            }
+        };
+        let item = &page.items[idx];
+        let detail = match svc.nepu_browse(&item.href) {
+            Ok(d) => d,
+            Err(e) => {
+                out.errors
+                    .push(format!("{title}: matched '{}' but detail browse failed: {e}", item.title));
+                continue;
+            }
+        };
+        let stream = match detail.streams.first() {
+            Some(s) => s,
+            None => {
+                out.errors.push(format!(
+                    "{title}: NEPU page '{}' has no playable sources",
+                    item.href
+                ));
+                continue;
+            }
+        };
+        let reason = format!(
+            "Hearted release — now on NEPU{}",
+            if item.year.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", item.year.trim())
+            }
+        );
+        out.found.push(galahub_core::release_watch::NewRelease {
+            title: title.clone(),
+            reason,
+            poster: releases::upcoming_poster_url(poster.as_deref()),
+            play_url: item.href.clone(),
+            play_stream_id: stream.stream_id.clone(),
+        });
+    }
+    out
+}
+
 
 /// Rewrite a NEPU URL's `nepu.us` host to the prefs domain override (when one
 /// is set) so a moved NEPU domain is honoured for catalog browsing. Only the
@@ -836,7 +1033,24 @@ pub struct AppView {
     domain_focus: HashMap<String, FocusHandle>,
     /// Per-source "⟳ Autofetch domains" status (the last run's honest result).
     source_autofetch: HashMap<String, AutofetchState>,
+    // ── Discover HUB tab (Stats + Releases) ──
+    /// Which Discover tab strip entry is selected (NEPU · Twitch · IPTV · Hub).
+    /// Which Hub sub-tab is selected (Stats · Releases).
+    hub_tab: HubTab,
+    /// Real watch-history stats (or its read error) for the Hub → STATS page.
+    hub_stats: Result<watch_stats::WatchStats, String>,
+    /// The Hub → RELEASES grid's TMDB feed (kind + region), loaded lazily.
+    hub_release_kind: ReleaseKind,
+    hub_release_region: String,
+    /// `None` until the first fetch; then the real rows or the honest error.
+    hub_media: Option<Result<Vec<UpcomingItem>, String>>,
+    hub_media_loading: bool,
+    /// Honest note from a Hub action (heart toggle, NEPU release check).
+    hub_note: Option<String>,
+    /// Whether the NEPU hearted-release check is running (guards a re-click).
+    hub_check_running: bool,
 }
+
 
 /// Why the shared resolver is running — decides what `resolve_finished` does
 /// with a playable stream.
@@ -1088,6 +1302,14 @@ impl AppView {
             domain_edit,
             domain_focus,
             source_autofetch: HashMap::new(),
+            hub_tab: HubTab::Stats,
+            hub_stats: Ok(watch_stats::WatchStats::empty()),
+            hub_release_kind: ReleaseKind::Movie,
+            hub_release_region: "US".to_string(),
+            hub_media: None,
+            hub_media_loading: false,
+            hub_note: None,
+            hub_check_running: false,
         };
         view.load();
         view.ensure_posters(cx);
@@ -1285,6 +1507,9 @@ impl AppView {
                 self.speeds = db::source_speeds(&conn).map_err(|e| e.to_string());
                 self.watchlist = db::watchlist_rows(&conn).map_err(|e| e.to_string());
                 self.settings_map = db::settings_all(&conn).map_err(|e| e.to_string());
+                // Hub → STATS: real watch-history aggregates from hub.db.
+                self.hub_stats =
+                    watch_stats::compute(&conn, writes::now_unix()).map_err(|e| e.to_string());
                 // Missing cache tables = empty maps -> honest placeholder tiles.
                 self.art_keys = db::art_keys_by_path(&conn).unwrap_or_default();
                 // W2: source-derived read-only data for the Sources page.
@@ -1331,7 +1556,8 @@ impl AppView {
                 self.continue_rows = Err(e.clone());
                 self.speeds = Err(e.clone());
                 self.watchlist = Err(e.clone());
-                self.settings_map = Err(e);
+                self.settings_map = Err(e.clone());
+                self.hub_stats = Err(e);
             }
         }
         self.art_stats = self.read_art_stats();
@@ -2771,6 +2997,264 @@ impl AppView {
         if matches!(self.discover_filters_catalog, CatalogState::Idle) {
             self.discover_reload(window, cx);
         }
+    }
+
+    // ── Discover HUB tab: STATS + RELEASES (parity with Tauri DiscoverHost) ──
+
+    /// Whether a tracked release (`releases_watchlist`, real hub.db rows) has
+    /// `watched = 1` for this `(kind, id)`.
+    fn is_release_tracked(&self, kind: &str, id: i64) -> bool {
+        self.watchlist
+            .as_ref()
+            .map(|rows| rows.iter().any(|w| w.kind == kind && w.id == id && w.watched))
+            .unwrap_or(false)
+    }
+
+    /// Lazily fetch the Hub → RELEASES TMDB feed for the current kind + region.
+    /// No TMDB key -> an honest "add a key" note (never sample rows).
+    fn ensure_hub_media(&mut self, cx: &mut Context<Self>) {
+        if self.hub_media.is_some() || self.hub_media_loading {
+            return;
+        }
+        let key = self
+            .settings_map
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get("tmdb_api_key"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if key.is_empty() {
+            self.hub_media = Some(Err(settings::TMDB_KEY_MISSING_NOTE.to_string()));
+            return;
+        }
+        let kind = self.hub_release_kind.as_str().to_string();
+        let region = self.hub_release_region.clone();
+        self.hub_media_loading = true;
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                galahub_core::releases::fetch_tmdb_upcoming(&key, &kind, &region)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.hub_media_loading = false;
+                if let Ok(items) = &res {
+                    view.spawn_hub_posters(items.clone(), cx);
+                }
+                view.hub_media = Some(res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switch the RELEASES grid between the Upcoming Movies and On TV feeds.
+    fn hub_set_kind(&mut self, kind: ReleaseKind, cx: &mut Context<Self>) {
+        if self.hub_release_kind == kind {
+            return;
+        }
+        self.hub_release_kind = kind;
+        self.hub_media = None;
+        self.hub_note = None;
+        self.ensure_hub_media(cx);
+        cx.notify();
+    }
+
+    /// Prefetch the TMDB posters for the loaded RELEASES rows into the on-disk
+    /// art store (no hub.db write), then repaint so real art replaces the
+    /// gradient tiles. A row with no poster keeps the honest placeholder.
+    fn spawn_hub_posters(&mut self, items: Vec<UpcomingItem>, cx: &mut Context<Self>) {
+        let dir = match paths::default_db_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            Some(d) => d,
+            None => return,
+        };
+        let mut prefetch = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for it in &items {
+            let Some(url) = releases::upcoming_poster_url(it.poster_path.as_deref()) else {
+                continue;
+            };
+            if let Some(key) = poster_store::key_from_url(&url) {
+                if seen.insert(key.clone()) {
+                    prefetch.push(poster_store::PrefetchItem {
+                        key,
+                        kind: poster_store::ArtKind::Poster,
+                        url,
+                    });
+                }
+            }
+        }
+        if prefetch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                if let Ok(idx) = poster_store::ArtIndex::open(
+                    &poster_store::index_db_path(&dir),
+                    &poster_store::posters_root(&dir),
+                ) {
+                    let _ = poster_store::prefetch(
+                        &idx,
+                        &prefetch,
+                        poster_store::DEFAULT_WORKERS,
+                        poster_store::now(),
+                    );
+                }
+            });
+            work.await;
+            let _ = this.update(cx, |_view, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Heart / un-heart a RELEASES row through the gated `writes::watchlist_toggle`
+    /// (reused from the Calendar path), then reload the real rows from hub.db.
+    fn toggle_release_heart(&mut self, item: &UpcomingItem, cx: &mut Context<Self>) {
+        let watch_item = db::WatchItem {
+            kind: item.kind.clone(),
+            id: item.tmdb_id,
+            title: item.title.clone(),
+            poster_path: item.poster_path.clone(),
+            release_date: item.release_date.clone(),
+            watched: self.is_release_tracked(&item.kind, item.tmdb_id),
+            added_at: 0,
+            notify: false,
+            notified: false,
+        };
+        self.toggle_watch(&watch_item, cx);
+        self.hub_note = self.discover_note.clone();
+        cx.notify();
+    }
+
+    /// Run the hearted-release → NEPU check now (the Hub RELEASES "Run now"
+    /// button). Reads the real hearted titles + already-surfaced NEPU titles from
+    /// hub.db (read-only), runs the searches off the UI thread over the same
+    /// off-screen NEPU host the catalog uses, then stores genuine matches through
+    /// the gated `release_watch::insert_nepu_releases`.
+    fn run_release_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hub_check_running {
+            self.hub_note = Some("A NEPU release check is already running — wait for it.".into());
+            cx.notify();
+            return;
+        }
+        // Read the real inputs from hub.db (read-only).
+        let (hearted, existing) = match paths::default_db_path().and_then(|p| {
+            db::open_read_only(&p).map_err(|e| e.to_string())
+        }) {
+            Ok(conn) => {
+                let hearted = galahub_core::release_watch::hearted_titles(&conn)
+                    .map(|rows| rows.into_iter().map(|h| (h.title, h.poster_path)).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let existing = galahub_core::release_watch::nepu_release_titles(&conn)
+                    .unwrap_or_default();
+                (hearted, existing)
+            }
+            Err(e) => {
+                self.hub_note = Some(format!("Release check: hub.db unavailable — {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        if hearted.is_empty() {
+            self.hub_note = Some("No hearted releases to check — heart a title above first.".into());
+            cx.notify();
+            return;
+        }
+        // Skip titles already surfaced as a nepu-release pick.
+        let titles: Vec<String> = hearted.iter().map(|(t, _)| t.clone()).collect();
+        let keep = {
+            let mut seen: std::collections::HashSet<String> =
+                existing.iter().map(|t| galahub_core::release_watch::norm_title(t)).collect();
+            titles
+                .iter()
+                .zip(hearted.iter())
+                .filter(|(t, _)| seen.insert(galahub_core::release_watch::norm_title(t)))
+                .map(|(_, h)| h.clone())
+                .collect::<Vec<_>>()
+        };
+        if keep.is_empty() {
+            self.hub_note = Some(format!(
+                "All {} hearted release(s) are already in Picked-for-you — nothing new to check.",
+                hearted.len()
+            ));
+            cx.notify();
+            return;
+        }
+        if !self.resolver_gate.begin() {
+            self.hub_note = Some("Release check: a resolve/browse is already running — try again shortly.".into());
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.resolver_gate.finish();
+            self.hub_note = Some(format!("Release check: resolver host unavailable — {e}"));
+            cx.notify();
+            return;
+        }
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(HostId::Nepu),
+            None => {
+                self.resolver_gate.finish();
+                self.hub_note = Some("Release check: the webview host was not available.".into());
+                cx.notify();
+                return;
+            }
+        };
+        self.hub_check_running = true;
+        self.hub_note = Some(format!("Checking NEPU for {} hearted release(s)…", keep.len()));
+        cx.notify();
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
+                svc.nepu_host = Some(Box::new(bridge));
+                check_hearted_core(&mut svc, &keep)
+            });
+            let report = work.await;
+            let _ = this.update(cx, |view, cx| view.release_check_finished(report, cx));
+        })
+        .detach();
+    }
+
+    /// Main-thread completion of the NEPU release check: store genuine matches
+    /// (gated), reload the real picks, and show an honest per-outcome summary.
+    fn release_check_finished(&mut self, report: ReleaseCheckReport, cx: &mut Context<Self>) {
+        self.resolver_gate.finish();
+        self.hub_check_running = false;
+        let mut parts: Vec<String> = Vec::new();
+        if !report.found.is_empty() {
+            let gate = writes::WriteGate::from_env();
+            let stored = paths::default_db_path().ok().map(|dbp| {
+                galahub_core::release_watch::insert_nepu_releases(&dbp, gate, &report.found, writes::now_unix())
+            });
+            match stored {
+                Some(Ok(r)) => {
+                    parts.push(format!(
+                        "{} newly on NEPU — added to Picked-for-you ({} stored, {} already there)",
+                        report.found.len(),
+                        r.inserted,
+                        r.skipped
+                    ));
+                    if r.inserted > 0 {
+                        self.load();
+                    }
+                }
+                Some(Err(e)) => parts.push(format!("{} found but nothing stored — {e}", report.found.len())),
+                None => parts.push(format!("{} found but hub.db path unavailable", report.found.len())),
+            }
+        }
+        if !report.not_found.is_empty() {
+            parts.push(format!("{} not on NEPU yet", report.not_found.len()));
+        }
+        if !report.errors.is_empty() {
+            parts.push(format!("error: {}", report.errors[0]));
+        }
+        self.hub_note = Some(if parts.is_empty() {
+            "Release check finished — nothing found.".to_string()
+        } else {
+            parts.join(" · ")
+        });
+        cx.notify();
     }
 
     /// A tab or filter changed (or the first load): (re)load Discover page 1.
@@ -9090,7 +9574,7 @@ impl AppView {
             DiscoverTab::Nepu => self.render_discover_nepu(window, cx),
             DiscoverTab::Iptv => self.render_iptv_tab(window, cx),
             DiscoverTab::Twitch => self.render_twitch_tab(window, cx),
-            DiscoverTab::Hub => self.render_unported_tab("HUB"),
+            DiscoverTab::Hub => self.render_hub(window, cx),
         };
         div()
             .flex()
@@ -9144,6 +9628,9 @@ impl AppView {
         self.discover_tab = tab;
         if tab == DiscoverTab::Twitch && self.twitch_top.is_none() && !self.twitch_top_loading {
             self.run_twitch_top(cx);
+        }
+        if tab == DiscoverTab::Hub && self.hub_tab == HubTab::Releases {
+            self.ensure_hub_media(cx);
         }
         if tab == DiscoverTab::Iptv {
             if self.iptv_sel.is_none() {
@@ -10168,6 +10655,550 @@ impl AppView {
     /// browse; Sort / Quality / Genre cycle as pills plus a Clear-filters pill,
     /// and an honest "Catalog sources" row names NEPU (active) and the
     /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
+    // ── Discover HUB tab render ──
+
+    /// The Hub tab body: a STATS / RELEASES sub-tab strip + the selected pane,
+    /// plus any honest Hub action note (heart toggle / NEPU check).
+    fn render_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        // Sub-tab strip.
+        let mut strip = div().flex().flex_row().items_center().gap(px(8.));
+        for (i, st) in HubTab::ALL.into_iter().enumerate() {
+            let active = st == self.hub_tab;
+            let p = div()
+                .id(("hub-subtab", i))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(theme::RADIUS_PILL))
+                .text_size(px(theme::TEXT_UI))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(t.accent)
+                        .text_color(t.on_accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_color(t.text_dim)
+                        .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.hub_tab != st {
+                        this.hub_tab = st;
+                        this.hub_note = None;
+                        if st == HubTab::Releases {
+                            this.ensure_hub_media(cx);
+                        }
+                        let _ = window;
+                        cx.notify();
+                    }
+                }))
+                .child(st.label());
+            strip = strip.child(p);
+        }
+
+        let body: AnyElement = match self.hub_tab {
+            HubTab::Stats => self.render_hub_stats(cx),
+            HubTab::Releases => self.render_hub_releases(window, cx),
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(strip);
+        if let Some(note) = self.hub_note.clone() {
+            col = col.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(11.5))
+                    .text_color(t.text)
+                    .line_clamp(3)
+                    .child(note),
+            );
+        }
+        col.child(body).into_any_element()
+    }
+
+    /// The Hub → STATS pane: real watch-history aggregates (or the honest empty
+    /// state), mirroring `WatchStats.tsx`.
+    fn render_hub_stats(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let mut col = div()
+            .id("hub-stats-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(14.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child("Your watch stats"),
+            );
+
+        match &self.hub_stats {
+            Err(e) => {
+                col = col.child(hub_panel(&t, &format!("Watch stats unavailable — {e}")));
+            }
+            Ok(s) if !s.has_data => {
+                col = col.child(
+                    div()
+                        .p(px(24.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(30.))
+                                .text_color(t.text_faint)
+                                .child("◔"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(t.text_dim)
+                                .child("Watch something to build your stats"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_faint)
+                                .child("Your hours, top titles and streak will appear here once you start watching."),
+                        ),
+                );
+            }
+            Ok(s) => {
+                // Hero: total hours watched.
+                col = col.child(
+                    div()
+                        .p(px(20.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(linear_gradient(
+                            120.,
+                            linear_color_stop(t.bg3, 0.),
+                            linear_color_stop(t.bg2, 1.),
+                        ))
+                        .border_1()
+                        .border_color(t.accent)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(40.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.accent)
+                                .child(watch_stats::fmt_hours(s.total_hours_watched)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text_dim)
+                                .child("hours watched"),
+                        ),
+                );
+                // Grid: items watched · hours this week · day streak.
+                let item_label = if s.items_watched_count == 1 {
+                    "item watched"
+                } else {
+                    "items watched"
+                };
+                let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.));
+                for (value, label) in [
+                    (s.items_watched_count.to_string(), item_label.to_string()),
+                    (watch_stats::fmt_hours(s.this_week_hours), "hours this week".to_string()),
+                    (s.streak_days.to_string(), "day streak".to_string()),
+                ] {
+                    grid = grid.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .p(px(14.))
+                            .rounded(px(theme::RADIUS_CARD))
+                            .bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(value),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_faint)
+                                    .child(label),
+                            ),
+                    );
+                }
+                col = col.child(grid);
+                // Top titles.
+                col = col.child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_dim)
+                        .child("Top titles"),
+                );
+                if s.top_titles.is_empty() {
+                    col = col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text_faint)
+                            .child("No library titles matched your history yet."),
+                    );
+                } else {
+                    for (i, tt) in s.top_titles.iter().enumerate() {
+                        col = col.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .bg(t.bg2)
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.accent)
+                                        .child(format!("{}", i + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(12.5))
+                                        .text_color(t.text)
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .child(tt.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.text_dim)
+                                        .child(watch_stats::fmt_duration(tt.seconds)),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+        let _ = cx;
+        col.into_any_element()
+    }
+
+    /// The Hub → RELEASES pane: the hearted-release NEPU check bar, the Upcoming
+    /// Movies / On TV toggle, and the real TMDB grid grouped into Recently
+    /// released / Upcoming / TBA (reference `ReleaseWatcher.tsx`).
+    fn render_hub_releases(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let _ = window;
+        // ── Check bar: run the hearted → NEPU check now.
+        let hearted = self
+            .watchlist
+            .as_ref()
+            .map(|rows| rows.iter().filter(|w| w.watched).count())
+            .unwrap_or(0);
+        let running = self.hub_check_running;
+        let label = if running { "Checking NEPU…" } else { "Run now — check hearted releases" };
+        let mut btn = div()
+            .id("hub-check-hearted")
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_PILL))
+            .text_size(px(theme::TEXT_TAG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label);
+        btn = if running {
+            btn.bg(t.bg2).border_1().border_color(t.border).text_color(t.text_faint)
+        } else {
+            btn.bg(t.bg2)
+                .border_1()
+                .border_color(t.border_strong)
+                .text_color(t.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.accent_soft).text_color(t.text))
+                .on_click(cx.listener(|this, _, window, cx| this.run_release_check(window, cx)))
+        };
+        let checkbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(btn)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_faint)
+                    .child(if hearted > 0 {
+                        format!("{hearted} hearted release(s) on your watchlist")
+                    } else {
+                        "No hearted releases yet — heart a title below.".to_string()
+                    }),
+            );
+
+        // ── Kind toggle (Upcoming Movies / On TV) + Refresh.
+        let mut kind_row = div().flex().flex_row().items_center().gap(px(8.));
+        for (i, (kind, klabel)) in [(ReleaseKind::Movie, "Upcoming Movies"), (ReleaseKind::Tv, "On TV")]
+            .into_iter()
+            .enumerate()
+        {
+            let active = self.hub_release_kind == kind;
+            kind_row = kind_row.child(
+                div()
+                    .id(("hub-kind", i))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .text_size(px(theme::TEXT_TAG))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.bg(t.bg2)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_dim)
+                            .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| this.hub_set_kind(kind, cx)))
+                    .child(klabel),
+            );
+        }
+        let loading = self.hub_media_loading;
+        kind_row = kind_row.child(
+            div()
+                .id("hub-refresh")
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(theme::RADIUS_PILL))
+                .bg(t.bg2)
+                .border_1()
+                .border_color(t.border)
+                .text_size(px(theme::TEXT_TAG))
+                .text_color(t.text_dim)
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.border_strong).text_color(t.text))
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.hub_media = None;
+                    this.ensure_hub_media(cx);
+                }))
+                .child(if loading { "Loading…" } else { "↻ Refresh" }),
+        );
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(checkbar)
+            .child(kind_row);
+
+        // ── Body: honest loading / not-connected / error / empty / grid.
+        match &self.hub_media {
+            None if loading => {
+                col = col.child(hub_panel(&t, "Loading releases…"));
+            }
+            Some(Err(e)) if e == settings::TMDB_KEY_MISSING_NOTE => {
+                col = col.child(
+                    div()
+                        .p(px(20.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(t.bg2)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(24.)).child("🎬"))
+                        .child(div().text_size(px(13.)).text_color(t.text).child("Not connected — add a TMDB API key in Settings"))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_faint)
+                                .child("Upcoming movies and TV shows come from The Movie Database. Add a v3 API key in Settings to see what's releasing. No rows are invented."),
+                        ),
+                );
+            }
+            Some(Err(e)) => {
+                col = col.child(hub_panel(&t, &format!("Could not load releases — {e}")));
+            }
+            Some(Ok(items)) => {
+                let now = writes::now_unix();
+                let (y, m, d) = releases::ymd_from_unix(now);
+                let today = format!("{y:04}-{m:02}-{d:02}");
+                let today_days = releases::days_from_civil(y, m, d);
+                let (cy, cm, cd) = releases::civil_from_days(today_days - RELEASE_RECENT_WINDOW_DAYS);
+                let cutoff = format!("{cy:04}-{cm:02}-{cd:02}");
+                let groups = group_release_media(items.clone(), &today, &cutoff);
+                if groups.released.is_empty() && groups.upcoming.is_empty() && groups.tba.is_empty() {
+                    col = col.child(hub_panel(
+                        &t,
+                        &format!(
+                            "No upcoming {} found on TMDB — an honest empty result.",
+                            if self.hub_release_kind == ReleaseKind::Movie { "movies" } else { "shows" }
+                        ),
+                    ));
+                } else {
+                    for (title, rows) in [
+                        ("Recently released", &groups.released),
+                        ("Upcoming", &groups.upcoming),
+                        ("Release date TBA", &groups.tba),
+                    ] {
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        col = col.child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_dim)
+                                .child(title.to_string()),
+                        );
+                        let mut wall = div().flex().flex_row().flex_wrap().gap(px(10.));
+                        for it in rows.iter() {
+                            wall = wall.child(self.render_release_card(it, cx));
+                        }
+                        col = col.child(wall);
+                    }
+                }
+            }
+            None => {
+                col = col.child(hub_panel(&t, "Loading releases…"));
+            }
+        }
+        col.into_any_element()
+    }
+
+    /// One RELEASES grid card: the real poster (or the honest gradient tile), a
+    /// ♡/♥ heart button (gated `releases_watchlist` toggle), the title + date.
+    fn render_release_card(&self, item: &UpcomingItem, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.clone();
+        let tracked = self.is_release_tracked(&item.kind, item.tmdb_id);
+        let poster_url = releases::upcoming_poster_url(item.poster_path.as_deref());
+        let art = poster_url
+            .as_deref()
+            .and_then(|u| art::poster_for_url(&self.art_root, u));
+        let poster: AnyElement = match art {
+            Some(path) => img(path)
+                .w(relative(1.))
+                .h(px(210.))
+                .object_fit(ObjectFit::Cover)
+                .rounded_t(px(theme::RADIUS_CARD))
+                .into_any_element(),
+            None => div()
+                .w(relative(1.))
+                .h(px(210.))
+                .rounded_t(px(theme::RADIUS_CARD))
+                .bg(linear_gradient(
+                    160.,
+                    linear_color_stop(t.bg3, 0.),
+                    linear_color_stop(t.bg2, 1.),
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .text_color(t.text_faint)
+                .child(if item.poster_path.is_some() { "Loading poster…" } else { "No poster" })
+                .into_any_element(),
+        };
+        let heart = div()
+            .id(("release-heart", item.tmdb_id as usize))
+            .absolute()
+            .top(px(6.))
+            .right(px(6.))
+            .w(px(26.))
+            .h(px(26.))
+            .rounded(px(13.))
+            .bg(t.bg)
+            .border_1()
+            .border_color(if tracked { t.accent } else { t.border })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.))
+            .text_color(if tracked { t.accent } else { t.text_dim })
+            .cursor_pointer()
+            .child(if tracked { "♥" } else { "♡" })
+            .on_click(cx.listener({
+                let item = item.clone();
+                move |this, _, _window, cx| this.toggle_release_heart(&item, cx)
+            }));
+        let date = if item.release_date.trim().is_empty() {
+            "Release date TBA".to_string()
+        } else {
+            item.release_date.clone()
+        };
+        div()
+            .w(px(150.))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(t.bg2)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(div().relative().child(poster).child(heart))
+            .child(
+                div()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .line_clamp(2)
+                            .child(item.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_faint)
+                            .child(date),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The Discover catalog wall (or an honest empty/loading/error panel),
+    /// reusing the shared catalog card renderer + PLAY path.
+
     fn render_discover_nepu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         // Nepu.tsx parity: an open title detail replaces the whole catalog view.
@@ -14059,5 +15090,54 @@ mod tests {
         assert_eq!(source_default_domain("cinejoy"), "cinejoy.pk");
         assert_eq!(source_default_domain("iptv"), "");
         assert_eq!(source_default_domain("archive"), "");
+    }
+
+    fn up(title: &str, date: &str) -> UpcomingItem {
+        UpcomingItem {
+            tmdb_id: title.len() as i64,
+            kind: "movie".into(),
+            title: title.into(),
+            release_date: date.into(),
+            poster_path: None,
+            overview: String::new(),
+        }
+    }
+
+    #[test]
+    fn group_release_media_splits_and_sorts_like_the_reference() {
+        // today = 2026-12-20, cutoff = 60 days earlier = 2026-10-21.
+        let items = vec![
+            up("Old", "2026-01-01"),        // before the window -> dropped
+            up("RecentLate", "2026-12-19"), // released, newest first
+            up("RecentEarly", "2026-11-01"),
+            up("UpcomingLate", "2027-03-01"),
+            up("UpcomingSoon", "2026-12-25"),
+            up("TBA b", ""),
+            up("TBA a", ""),
+        ];
+        let g = group_release_media(items, "2026-12-20", "2026-10-21");
+        assert_eq!(
+            g.released.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["RecentLate", "RecentEarly"]
+        );
+        assert_eq!(
+            g.upcoming.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["UpcomingSoon", "UpcomingLate"]
+        );
+        assert_eq!(
+            g.tba.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["TBA a", "TBA b"]
+        );
+    }
+
+    #[test]
+    fn discover_and_hub_tab_labels_match_the_reference() {
+        assert_eq!(
+            DiscoverTab::ALL.map(|t| t.label()),
+            ["NEPU", "TWITCH", "IPTV", "HUB"]
+        );
+        assert_eq!(HubTab::ALL.map(|t| t.label()), ["STATS", "RELEASES"]);
+        assert_eq!(ReleaseKind::Movie.as_str(), "movie");
+        assert_eq!(ReleaseKind::Tv.as_str(), "tv");
     }
 }
