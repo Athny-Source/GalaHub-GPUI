@@ -1042,12 +1042,20 @@ pub struct Timeouts {
     pub eval: Duration,
 }
 
+/// Default poll cadence for the readiness/flow waits (see [`Timeouts::poll`]).
+/// The wait loop's real cost is the page's own load/clearance latency, so a
+/// shorter cadence only removes dead time between the page becoming ready and
+/// the next probe — each poll is one cheap `Runtime.evaluate`, so this does not
+/// add page load. 150 ms keeps the Cloudflare-clearance and HLS-capture waits
+/// tight. Tests set `poll` to `ZERO`, so they are unaffected.
+pub const DEFAULT_POLL_MS: u64 = 150;
+
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             ready: Duration::from_secs(90),
             op: Duration::from_secs(45),
-            poll: Duration::from_millis(400),
+            poll: Duration::from_millis(DEFAULT_POLL_MS),
             eval: Duration::from_secs(10),
         }
     }
@@ -1827,6 +1835,22 @@ mod tests {
         assert!(poll_js().contains("__nepuPoll"));
         assert!(stop_js().contains("__nepuStop"));
         assert!(reload_js().contains("location.reload"));
+    }
+
+    #[test]
+    fn default_timeouts_poll_fast_but_never_zero() {
+        // The live poll cadence is intentionally short (the wait's real cost is
+        // the page's own latency), but must never be zero in production — a zero
+        // poll is a test-only setting.
+        let to = Timeouts::default();
+        assert_eq!(to.poll, Duration::from_millis(DEFAULT_POLL_MS));
+        assert!(!to.poll.is_zero());
+        assert!(
+            (100..=250).contains(&DEFAULT_POLL_MS),
+            "default poll {DEFAULT_POLL_MS}ms should be a tight-but-safe cadence"
+        );
+        assert_eq!(to.ready, Duration::from_secs(90));
+        assert_eq!(to.eval, Duration::from_secs(10));
     }
 
     #[test]
@@ -3193,7 +3217,10 @@ fn browse_value_at(host: &mut dyn ResolverHost, to: &Timeouts) -> Result<Value, 
         if complete || start.elapsed() > Duration::from_secs(10) || attempts > 40 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // A just-navigated page can be briefly DOM-empty while its listing
+        // renders. Poll tightly (150 ms) so the wait is the page's own latency,
+        // not this settle sleep. Bounded by the 10 s / 40-attempt guards above.
+        std::thread::sleep(Duration::from_millis(DEFAULT_POLL_MS));
     }
     Ok(result)
 }
