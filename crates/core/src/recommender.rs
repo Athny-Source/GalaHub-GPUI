@@ -52,7 +52,7 @@ pub const MAX_PICKS: usize = 5;
 /// llama-server ports probed, in order.
 pub const LLAMA_PORTS: [u16; 3] = [8080, 8000, 1234];
 /// OpenRouter chat model (same flash tier `llm.rs` uses).
-pub const OPENROUTER_MODEL: &str = "deepseek/deepseek-v4.1-flash";
+pub const OPENROUTER_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 /// Idle time (no playback) before the shell's idle auto-refresh may fire — the
 /// reference `IDLE_TRIGGER_SECS`.
