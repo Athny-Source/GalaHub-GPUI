@@ -1178,6 +1178,16 @@ pub struct AppView {
     /// host) — a tab switch during a load starts immediately instead of being
     /// rejected.
     anime_catalog_gate: ResolveGate,
+    /// Home feature hero: the top 10 NEPU popular movies (real browse), once
+    /// fetched. `None` until started; `Err` carries the honest browse failure.
+    home_popular: Option<Result<Vec<catalog::CatalogCard>, String>>,
+    /// Request id of the live top-10 browse (stale-response guard).
+    home_popular_req: u64,
+    /// Which of the top-10 rows the Home hero currently features (seeded random,
+    /// re-rolled by SHUFFLE).
+    home_popular_pick: usize,
+    /// True while the top-10 browse is in flight on a borrowed NEPU host/gate.
+    home_popular_inflight: bool,
     /// Whether the resolver pump timer is running (started per resolve, stopped
     /// when the resolve finishes).
     resolver_pump_tick_started: bool,
@@ -1607,6 +1617,10 @@ impl AppView {
             resolver_pump: None,
             resolver_gate: ResolveGate::new(),
             anime_catalog_gate: ResolveGate::new(),
+            home_popular: None,
+            home_popular_req: 0,
+            home_popular_pick: 0,
+            home_popular_inflight: false,
             resolver_pump_tick_started: false,
             resolver_prewarm_attempted: false,
             resolver_query: String::new(),
@@ -2530,6 +2544,7 @@ impl AppView {
 
     /// An honest empty card for the recommender rows (LIBRARY SPOTLIGHT hero):
     /// the message, the REFRESH button and the status line. Nothing is faked.
+    #[allow(dead_code)] // retained: old LIBRARY SPOTLIGHT hero / retired pane, now unused
     fn home_rec_empty_card(
         &self,
         title: &'static str,
@@ -3338,7 +3353,10 @@ impl AppView {
         // host is shared by resolves + the Discover catalog (resolver_gate), and
         // the Anime catalog has its own gate + host (anime_catalog_gate). Either
         // gate being live means a browse/resolve still needs its evals pumped.
-        if self.resolver_gate.is_running() || self.anime_catalog_gate.is_running() {
+        if self.resolver_gate.is_running()
+            || self.anime_catalog_gate.is_running()
+            || self.home_popular_gate_running()
+        {
             true
         } else {
             self.resolver_pump_tick_started = false;
@@ -10385,7 +10403,368 @@ impl AppView {
     /// FOR YOU, arrow-paged CONTINUE WATCHING and WATCHLIST rows, and the live
     /// CPU/RAM footer. The old Downloads row and the TV rail tab were removed
     /// by the owner (wave 1).
-    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the Home top-10 popular browse is in flight.
+    fn home_popular_gate_running(&self) -> bool {
+        self.home_popular_inflight
+    }
+
+    /// Fetch the top 10 NEPU popular movies for the Home hero once (non-blocking,
+    /// over the shared resolver pump). It borrows whichever NEPU page host is
+    /// idle (Anime tab's host first, else the primary) and skips when both are
+    /// busy — the next repaint retries. Nothing is fabricated: rows are the real
+    /// NEPU /movies popular listing, truncated to 10.
+    fn ensure_home_popular(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_popular.is_some() || self.home_popular_inflight {
+            return;
+        }
+        let use_anime = !self.anime_catalog_gate.is_running();
+        let use_primary = !use_anime && !self.resolver_gate.is_running();
+        if !use_anime && !use_primary {
+            return;
+        }
+        if let Err(e) = self.ensure_resolver_hosts(window) {
+            self.home_popular = Some(Err(format!("resolver host unavailable — {e}")));
+            cx.notify();
+            return;
+        }
+        if use_anime {
+            if !self.anime_catalog_gate.begin() {
+                return;
+            }
+        } else if !self.resolver_gate.begin() {
+            return;
+        }
+        let host = if use_anime { HostId::NepuAnime } else { HostId::Nepu };
+        let bridge = match &self.resolver_pump {
+            Some(pump) => pump.bridge(host),
+            None => {
+                if use_anime {
+                    self.anime_catalog_gate.finish();
+                } else {
+                    self.resolver_gate.finish();
+                }
+                self.home_popular = Some(Err("the webview hosts were not available".to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let url = apply_nepu_domain(
+            "https://nepu.us/movies?filter=%7B%22sorting%22%3A%22popular%22%7D",
+            self.nepu_domain_host().as_deref(),
+        );
+        self.home_popular_req = self.home_popular_req.wrapping_add(1);
+        let req = self.home_popular_req;
+        self.home_popular_inflight = true;
+        self.ensure_resolver_pump_tick(cx);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let mut svc = ResolverService::default();
+                svc.overrides = resolver_host::DomainOverrides::load();
+                svc.nepu_host = Some(Box::new(bridge));
+                svc.nepu_browse(&url)
+            });
+            let res = work.await;
+            let _ = this.update(cx, |view, cx| view.home_popular_finished(use_anime, req, res, cx));
+        })
+        .detach();
+    }
+
+    /// Completion of the Home top-10 browse (main thread): release the borrowed
+    /// gate, keep the first 10 real rows, pick the featured one at random from
+    /// the nanosecond clock, and prefetch their posters off the UI thread.
+    fn home_popular_finished(
+        &mut self,
+        use_anime: bool,
+        req: u64,
+        res: Result<nepu::NepuPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_popular_inflight = false;
+        if use_anime {
+            self.anime_catalog_gate.finish();
+        } else {
+            self.resolver_gate.finish();
+        }
+        if req != self.home_popular_req {
+            return;
+        }
+        match res {
+            Ok(page) => {
+                let mut cards = catalog::page_from(&page, req).cards;
+                cards.truncate(10);
+                let seed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                self.home_popular_pick = home::popular_pick_index(cards.len(), seed);
+                eprintln!(
+                    "[home] top 10 popular movies: {} row(s) from {} — featuring #{}",
+                    cards.len(),
+                    page.url,
+                    self.home_popular_pick + 1
+                );
+                let posters = cards.clone();
+                self.home_popular = Some(Ok(cards));
+                self.spawn_home_popular_posters(posters, cx);
+            }
+            Err(e) => {
+                eprintln!("[home] top 10 popular browse FAILED: {e}");
+                self.home_popular = Some(Err(e));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Download poster art for the Home top-10 cards into the shared on-disk
+    /// poster store (same rules as the catalog: card URL first, TMDB lookup only
+    /// when a key is set; a card with no art keeps the honest gradient tile).
+    fn spawn_home_popular_posters(&mut self, cards: Vec<catalog::CatalogCard>, cx: &mut Context<Self>) {
+        if cards.is_empty() {
+            return;
+        }
+        let dir = match paths::default_db_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            Some(d) => d,
+            None => return,
+        };
+        let tmdb_key = db::open_read_only(&dir.join(paths::DB_FILE))
+            .ok()
+            .and_then(|c| db::settings_get(&c, "tmdb_api_key").ok().flatten())
+            .unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move {
+                let mut items: Vec<poster_store::PrefetchItem> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for c in &cards {
+                    let mut u = c.poster_url.trim().to_string();
+                    if u.is_empty() || poster_store::key_from_url(&u).is_none() {
+                        u = posters::tmdb_poster_url_for_title(&c.title, &tmdb_key)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                    }
+                    if u.is_empty() {
+                        continue;
+                    }
+                    if let Some(key) = poster_store::key_from_url(&u) {
+                        if seen.insert(key.clone()) {
+                            items.push(poster_store::PrefetchItem {
+                                key,
+                                kind: poster_store::ArtKind::Poster,
+                                url: u,
+                            });
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    if let Ok(idx) = poster_store::ArtIndex::open(
+                        &poster_store::index_db_path(&dir),
+                        &poster_store::posters_root(&dir),
+                    ) {
+                        let _ = poster_store::prefetch(
+                            &idx,
+                            &items,
+                            poster_store::DEFAULT_WORKERS,
+                            poster_store::now(),
+                        );
+                    }
+                }
+            })
+            .await;
+            let _ = this.update(cx, |_v, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The Home feature hero: one random top-10 NEPU popular movie as a
+    /// full-bleed 340 px banner — poster cover, dark scrims, "POPULAR NOW" tag
+    /// with its rank, big title, year/NEPU meta, ▶ PLAY and ⟳ SHUFFLE (re-roll
+    /// another random top-10 title).
+    fn render_home_popular_hero(
+        &mut self,
+        card: catalog::CatalogCard,
+        idx: usize,
+        shown: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.clone();
+        let mut banner = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .flex_none()
+            .w(relative(1.))
+            .h(px(340.))
+            .rounded(px(20.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border)
+            .bg(linear_gradient(
+                115.,
+                linear_color_stop(t.bg3, 0.),
+                linear_color_stop(t.accent_soft, 1.),
+            ));
+        if let Some(file) = art::poster_for_url(&self.art_root, &card.poster_url) {
+            banner = banner.child(
+                img(file)
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .w(relative(1.))
+                    .h(relative(1.))
+                    .object_fit(ObjectFit::Cover)
+                    .image_cache(&self.art_cache),
+            );
+        }
+        banner = banner
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(t.bg.opacity(0.97), 0.),
+                        linear_color_stop(t.bg.opacity(0.0), 0.9),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(150.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(t.bg.opacity(0.0), 0.),
+                        linear_color_stop(t.bg.opacity(0.82), 1.),
+                    )),
+            );
+        let r = idx.min(9) + 1;
+        let top = shown.min(10);
+        let mut meta = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(div().text_size(px(theme::TEXT_UI)).text_color(rgb(0xd6dbe6)).child(
+                if card.year.trim().is_empty() {
+                    "NEPU · Movie".to_string()
+                } else {
+                    format!("{} · NEPU · Movie", card.year.trim())
+                },
+            ));
+        let pill = catalog::card_pill(&card);
+        if !pill.is_empty() {
+            meta = meta.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(rgba(0x00000099))
+                    .border_1()
+                    .border_color(rgba(0xffffff33))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(pill),
+            );
+        }
+        let play_card = card.clone();
+        banner = banner.child(
+            div()
+                .absolute()
+                .left(px(28.))
+                .bottom(px(24.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child(format!("POPULAR NOW · #{r} OF TOP {top}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(32.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(card.title.clone()),
+                )
+                .child(meta)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .id("home-popular-play")
+                                .px(px(20.))
+                                .py(px(9.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.catalog_play(play_card.clone(), window, cx);
+                                }))
+                                .child("▶ PLAY"),
+                        )
+                        .child(
+                            div()
+                                .id("home-popular-shuffle")
+                                .px(px(14.))
+                                .py(px(9.))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(rgba(0x00000099))
+                                .border_1()
+                                .border_color(rgba(0xffffff44))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x000000cc)))
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    let n = match &this.home_popular {
+                                        Some(Ok(cards)) => cards.len(),
+                                        _ => 0,
+                                    };
+                                    if n > 1 {
+                                        let seed = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_nanos() as u64)
+                                            .unwrap_or(0);
+                                        let mut next = home::popular_pick_index(n, seed);
+                                        if next == this.home_popular_pick % n {
+                                            next = (next + 1) % n;
+                                        }
+                                        this.home_popular_pick = next;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("⟳ SHUFFLE"),
+                        ),
+                ),
+        );
+        banner.into_any_element()
+    }
+
+    fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let mut col = div()
             // The epoch makes the scroll element a fresh id on every rail-nav to
@@ -10418,31 +10797,33 @@ impl AppView {
             );
         }
 
-        // Library Spotlight hero — a slideshow of real stored picks that have
-        // poster art on disk (home::featured, up to 5, meaningful title first).
-        // Fewer than two candidates renders as a single static slide, and an
-        // empty pick list is an honest empty state.
-        let slides: Vec<Recommendation> = self.hero_slides();
-        let hero: AnyElement = if slides.is_empty() {
-            match &self.rec {
-                Err(msg) => self.home_error_card("Could not read recommendations", msg),
-                _ => self.home_rec_empty_card(
-                    "LIBRARY SPOTLIGHT",
-                    "No picks stored yet. The recommender is built into this GalaHub app — press REFRESH to ask the model for picks grounded in your real watch history and library. Results are stored in the `recommendations` table in hub.db.",
-                    cx,
-                ),
+        // Feature hero: a RANDOM pick from the top 10 NEPU popular movies (real
+        // browse rows, seeded random per load, re-rolled by SHUFFLE). Honest
+        // loading / error states when the browse has not returned yet.
+        self.ensure_home_popular(window, cx);
+        let hero: AnyElement = match &self.home_popular {
+            None => div()
+                .h(px(120.))
+                .w(relative(1.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme::TEXT_UI))
+                .text_color(t.text_faint)
+                .child("Loading the top 10 popular movies from NEPU…")
+                .into_any_element(),
+            Some(Err(e)) => self.home_error_card("Could not load popular movies from NEPU", e),
+            Some(Ok(cards)) if cards.is_empty() => self.home_empty_card(
+                "POPULAR NOW",
+                "NEPU returned no popular movies right now.",
+            ),
+            Some(Ok(cards)) => {
+                let idx = self.home_popular_pick % cards.len();
+                let card = cards[idx].clone();
+                self.render_home_popular_hero(card, idx, cards.len(), cx)
             }
-        } else {
-            let n = slides.len();
-            let idx = self.hero_slide % n;
-            self.render_hero_slide(slides[idx].clone(), idx, n, cx)
         };
         col = col.child(hero);
-        // Auto-advance every 6 s only while Home is showing and there is more
-        // than one slide; the loop stops itself when the page changes.
-        if self.page == "home" && slides.len() >= 2 {
-            self.ensure_hero_timer(cx);
-        }
 
         // Continue Watching — a single row of cards, 3 visible at a time, paged
         // with ◀ / ▶ buttons by a page index (NOT a nested scroll container, so
@@ -10957,6 +11338,7 @@ impl AppView {
     /// scrim + bottom fade so the white title/meta/reason stay readable, a big
     /// ▶ PLAY button, and (when there is more than one slide) prev/next chevrons
     /// and dot indicators (active dot gold).
+    #[allow(dead_code)] // retained: old LIBRARY SPOTLIGHT hero / retired pane, now unused
     fn render_hero_slide(
         &mut self,
         r: Recommendation,
@@ -11162,6 +11544,7 @@ impl AppView {
 
     /// Manual hero prev/next: move the slide and restart the 6 s auto-advance so
     /// it does not immediately fire after a click.
+    #[allow(dead_code)] // retained: old LIBRARY SPOTLIGHT hero / retired pane, now unused
     fn hero_manual(&mut self, forward: bool, cx: &mut Context<Self>) {
         let n = self.hero_slides().len();
         if n == 0 {
@@ -11947,6 +12330,7 @@ impl AppView {
     /// and an honest "Catalog sources" row names NEPU (active) and the
     /// not-yet-wired Movy / Cinejoy / TMDB-popular entries.
 
+    #[allow(dead_code)] // retained: old LIBRARY SPOTLIGHT hero / retired pane, now unused
     fn render_discover_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.clone();
         let now = SystemTime::now()
@@ -18741,7 +19125,7 @@ impl AppView {
         let content: AnyElement = if page == "library" {
             self.render_library(window, cx)
         } else if page == "home" {
-            self.render_home(cx)
+            self.render_home(window, cx)
         } else if page == "player" {
             self.render_player_page(cx)
         } else if page == "movies" {

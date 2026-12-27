@@ -260,6 +260,17 @@ pub fn auto_refresh_note(n: usize) -> String {
     format!("Auto-refreshed while idle (local model) — {n} pick{plural} stored.")
 }
 
+
+/// Index into the top-N popular list for the Home hero feature. Deterministic
+/// for a given `seed` (nanosecond clock in the app) and always in bounds.
+pub fn popular_pick_index(len: usize, seed: u64) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (seed % len as u64) as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +499,22 @@ mod tests {
             auto_refresh_note(5),
             "Auto-refreshed while idle (local model) — 5 picks stored."
         );
+    }
+}
+
+#[cfg(test)]
+mod popular_pick_tests {
+    use super::popular_pick_index;
+
+    #[test]
+    fn pick_index_is_bounded_and_deterministic() {
+        assert_eq!(popular_pick_index(0, 12345), 0);
+        for len in 1..=10usize {
+            for seed in [0u64, 1, 9, 123456789012345] {
+                let i = popular_pick_index(len, seed);
+                assert!(i < len, "len {len} seed {seed} -> {i}");
+            }
+            assert_eq!(popular_pick_index(len, 42), popular_pick_index(len, 42));
+        }
     }
 }
