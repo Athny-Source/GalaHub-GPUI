@@ -24,6 +24,25 @@ cargo run -p galahub-gpui
 
 The app reads `%APPDATA%/media-hub/hub.db` **read-only** (override with `GALAHUB_DB`). It never writes the owner's database in M0–M1.
 
+## Build / run (Linux, nightly toolchain)
+
+The `linux` branch is the native Linux port (no WebView2: NEPU/Twitch/IPTV browse
+through a CDP-driven Chromium resolver host — see `docs/LINUX.md` for the full
+architecture, pacing notes and known upstream caveats).
+
+```bash
+# nightly toolchain (stable fails in gpui-macros: `-Z` flag)
+rustup toolchain install nightly && rustup override set nightly
+cargo test -p galahub-core && cargo test -p galahub-gpui
+cargo build --release -p galahub-gpui && install -Dm755 target/release/galahub-gpui ~/.local/bin/galahub-gpui
+scripts/linux/run-galahub.sh          # launch
+```
+
+Linux state lives under XDG: `$XDG_DATA_HOME/media-hub` (else `~/.local/share/media-hub`)
+with `hub.db`; the resolver browser profile is `resolver-profile/` beside it.
+Requires a Chromium-family browser for the resolver (Helium/Chromium, see docs/LINUX.md)
+and `mpv` for playback.
+
 ## Honesty rule
 
 No mock data, no invented stats: an unsupported page shows an explicit "not ported yet" card; an unreadable DB shows the error and the path.
